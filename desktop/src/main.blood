@@ -1,0 +1,138 @@
+namespace desktop
+
+extern service Supervisor {
+    fn init() -> i32 = "bd_init"
+    fn start() -> i32 = "bd_start"
+    fn poll(@ptr mut dst: [u8], capacity: u64) -> i32 = "bd_poll"
+    fn stop() = "bd_stop"
+    fn close() = "bd_close"
+    fn viewer() -> i32 = "bd_viewer"
+}
+
+@derive(Copy, Eq) priv enum Msg { Start, Stop, Reveal, Viewer, None }
+@derive(Copy, Eq) priv enum Phase { Idle, Starting, Live, Stopping }
+priv struct Session {
+    id: str = ""
+    pin: str = ""
+    code: str = ""
+    address: str = ""
+    unattended: bool = false
+}
+priv struct State {
+    pending: Msg = .None
+    phase: Phase = .Idle
+    session: Session = Session {}
+    revealed: bool = false
+    error: str = ""
+}
+
+priv fn grouped(value: str, width: u64, alphabet: str) -> bool {
+    for i in 0..value.len() {
+        let c = value.byte(i)
+        if (i + 1) % (width + 1) == 0 {
+            if c != ' ' { return false }
+        } else {
+            let found = for j in 0..alphabet.len() {
+                if alphabet.byte(j) == c { break true }
+            } else { false }
+            if !found { return false }
+        }
+    }
+    true
+}
+
+priv fn parse_ready(line: str) -> Option<Session> {
+    if line.len() >= 127 { return .None }
+    let f = std.text.split(line, "|")
+    if f.len() != 7 || f[0] != "BDK1" || f[1] != "READY" { return .None }
+    if f[2].len() != 11 || f[2].byte(0) == '0' || !grouped(f[2], 3, "0123456789") { return .None }
+    if f[3].len() != 6 || f[3].byte(0) == '0' || !grouped(f[3], 6, "0123456789") { return .None }
+    if f[4].len() != 14 || !grouped(f[4], 4, "0123456789ABCDEFGHJKMNPQRSTVWXYZ") { return .None }
+    let ip = std.sys.Ipv4Addr.parse(f[5]) catch { std.Malformed => return .None }
+    if ip.text() != f[5] || (f[6] != "true" && f[6] != "false") { return .None }
+    .Some(Session { id: f[2].clone(), pin: f[3].clone(), code: f[4].clone(), address: f[5].clone(), unattended: f[6] == "true" })
+}
+
+priv const OPEN_ERROR: str = "Open http://127.0.0.1:21118/ in your browser to view this host."
+
+priv fn stop(mut s: State, reason: str) needs { Supervisor } {
+    Supervisor.stop()
+    s = State { phase: .Stopping, error: reason.clone() }
+}
+
+priv fn poll(mut s: State) needs { Supervisor } {
+    let buf: [u8; 128] = [0; 128]
+    let n = Supervisor.poll(mut buf, 128)
+    if n == -1 && s.phase == .Idle { return }
+    if n == -1 {
+        let reason = match s.phase {
+            .Starting => "Host could not start. Check your X11 display and port 21118."
+            .Live => "Host exited unexpectedly. Start again to create a new session."
+            .Stopping | .Idle => s.error.clone()
+        }
+        s = State { error: move reason }
+    } else if n == -3 {
+        s.error = OPEN_ERROR
+    } else if n != 0 {
+        if n > 0 && n < 128 && s.phase == .Starting {
+            let text = std.text.from_utf8_slice(buf[0..n.to_u64()]) ?? ""
+            if parse_ready(text) is .Some(session) {
+                s = State { phase: .Live, session: move session }
+                return
+            }
+        }
+        stop(mut s, "No valid response. Check the host version and X11 display.")
+    }
+}
+
+// The toolkit calls a pure handler. Run process effects in the outer window loop.
+priv fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    if s.pending != .Stop { s.pending = msg }
+    move cmds
+}
+
+priv fn update(mut s: State) needs { Supervisor } {
+    let msg = s.pending
+    s.pending = .None
+    match msg {
+        .Start => if s.phase == .Idle {
+            if Supervisor.start() == 0 {
+                s = State { phase: .Starting }
+            } else {
+                s.error = "Could not launch blooddesk. Install both executables together."
+            }
+        }
+        .Stop => if s.phase == .Live || s.phase == .Starting { stop(mut s, "") }
+        .Reveal => if s.phase == .Live { s.revealed = !s.revealed }
+        .Viewer => if s.phase == .Live {
+            s.error = if Supervisor.viewer() == 0 { "" } else { OPEN_ERROR }
+        }
+        .None => {}
+    }
+    poll(mut s)
+}
+
+pub fn main() -> u8 {
+    provide { Supervisor, ui.WindowHost } {
+        if Supervisor.init() != 0 { return 1 }
+        let win = ui.Window.open(560.0, 650.0, "BloodDesk", .Dark, .Standard { min_w_pt: 410.0, min_h_pt: 380.0 })
+        if !win.is_open() { return 2 }
+        defer win.close()
+        defer Supervisor.close()
+        let scene = ui.Scene.new<Msg>(560.0, 650.0)
+        let events = std.buf.filled<ui.engine.HostEvent>(32, ui.engine.HostEvent { kind: 0, mods: 0, a: 0, b: 0, t_ns: 0 })
+        let state = State {}
+        loop {
+            let kind = scene.step_host_with(state, mut win, draw)
+            if !(kind is .Idle) { let _ = win.present(mut scene, kind, scene.wants_frame()) }
+            let batch = std.buf.slice_mut<ui.engine.HostEvent>(mut events, 0, 32)
+            if !win.poll_inputs_with(80, mut batch, mut scene, mut state, ui.OutlineText {}, draw, on) { break }
+            let phase = state.phase
+            let action = state.pending
+            let had_error = !state.error.is_empty()
+            update(mut state)
+            if action != .None || phase != state.phase || had_error != !state.error.is_empty() { scene.invalidate() }
+        }
+        0
+    }
+}

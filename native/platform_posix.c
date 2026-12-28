@@ -556,3 +556,20 @@ int32_t bd_gui_run(int32_t auto_wan) {
 void bd_win_trim_memory(void) {}
 
 #endif
+
+// Linux desktop v1 uses a private, single-write pipe, separate from console logs.
+#include <fcntl.h>
+#include <unistd.h>
+#include <errno.h>
+int32_t bd_desktop_ready(const uint8_t *data, size_t len) {
+    const int fd = 3;
+    struct stat st;
+    if (fstat(fd, &st) || !S_ISFIFO(st.st_mode) || len > 128) return -1;
+    int flags = fcntl(fd, F_GETFL);
+    if (flags < 0 || (flags & O_ACCMODE) != O_WRONLY) return -1;
+    if (!len) return fcntl(fd, F_SETFD, FD_CLOEXEC);
+    ssize_t n;
+    do { n = write(fd, data, len); } while (n < 0 && errno == EINTR);
+    close(fd);
+    return n == (ssize_t)len ? 0 : -1;
+}

@@ -1,0 +1,51 @@
+// Adapted from dazacode/bloodcn 61e18c4, shadcn/{core,button,badge,card}.blood.
+// MIT, see LICENSE.bloodcn. Keep only the variants used by the desktop.
+namespace desktop
+
+priv fn rgb(hex: u32) -> ui.Color { ui.Color.from_rgb(hex, 1.0) }
+
+priv fn text(mut v: ui.View<Msg>, key: str, value: str, size: f32, face: u8, color: u32) {
+    let font = ui.Font.sized(size, face)
+    let st = v.style(ui.Style { font, color: .Some(rgb(color)) })
+    v.text_box(key, value, .Fixed(v.measure_text(value, font) + 1.0), .Hug, st)
+}
+
+priv fn para(mut v: ui.View<Msg>, key: str, value: str, color: u32) {
+    let st = v.style(ui.Style { font: ui.Font.sized(14.0, ui.FACE_REGULAR), color: .Some(rgb(color)) })
+    v.text_box(key, value, .Fill, .Hug, st)
+}
+
+priv fn card(mut v: ui.View<Msg>, key: str, body: (mut ui.View<Msg>) -> ()) {
+    let st = v.style(ui.Style {
+        bg: .Some(rgb(0x1b1d24)), border_w: 1.0, border: .Some(rgb(0x30333c))
+        radius: 14.0, corners: .Rounded, pad: ui.Insets.all(20.0)
+    })
+    v.col(key, ui.Box { style: st, w: .Fill, gap: 16.0 }) { mut v => body(mut v) }
+}
+
+priv fn badge(mut v: ui.View<Msg>, label: str, live: bool) {
+    let fg: u32 = if live { 0x76e6b8 } else { 0xc0c4cf }
+    let st = v.style(ui.Style {
+        bg: .Some(rgb(if live { 0x163931 } else { 0x292c35 }))
+        corners: .Capsule, pad: ui.Insets.xy(12.0, 4.0), clip_children: true
+    })
+    v.row("status", ui.Box { style: st, w: .Hug, h: .Fixed(28.0), gap: 7.0, align: .Center }) { mut v =>
+        let dot = v.style(ui.Style { bg: .Some(rgb(fg)), corners: .Capsule })
+        v.rect("dot", ui.Box { style: dot, w: .Fixed(7.0), h: .Fixed(7.0) })
+        text(mut v, "label", label, 13.0, ui.FACE_MEDIUM, fg)
+    }
+}
+
+priv fn button(mut v: ui.View<Msg>, key: str, label: str, msg: Msg, primary: bool, disabled: bool) {
+    let st = v.style(ui.Style {
+        bg: .Some(rgb(if primary { 0xce224d } else { 0x292c36 }))
+        hover_bg: .Some(rgb(if primary { 0xe42a59 } else { 0x393e4c }))
+        pressed_bg: .Some(rgb(if primary { 0xaf173d } else { 0x222631 }))
+        radius: 8.0, corners: .Rounded, pad: ui.Insets.xy(16.0, 0.0)
+        opacity: if disabled { 0.48 } else { 1.0 }
+    })
+    v.row(key, ui.Box { style: st, w: if primary { .Fill } else { .Hug }, h: .Fixed(40.0), align: .Center, justify: .Center }) { mut v =>
+        if disabled { v.describe(ui.DISABLED, label) } else { v.on_click(msg) }
+        text(mut v, "label", label, 14.0, ui.FACE_SEMIBOLD, 0xffffff)
+    }
+}

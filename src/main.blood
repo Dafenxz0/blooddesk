@@ -102,7 +102,12 @@ priv fn run_cli() needs {
         }
         let target_id = blooddesk.proto.parse_device_id(raw_id)?
         blooddesk.net.probe_peer(server, target_id)?
-    } else if cmd == "host" {
+    } else if cmd == "host" || (std.os.linux() && cmd == "desktop-host-v1") {
+        // A distinct command keeps older hosts from ignoring a flag and starting anyway.
+        let desktop = cmd == "desktop-host-v1"
+        if desktop && (args.len() != 1 || !blooddesk.platform.DeskPlatform.desktop_ready("")) {
+            fail std.sys.io(.Invalid, "desktop pipe")
+        }
         let port = parse_u16_flag(args, "--port", blooddesk.net.DEFAULT_HOST_PORT)?
         let raw_fps = parse_u32_flag(args, "--fps", 60)?
         let fps = if raw_fps < 5 { 5 } else if raw_fps > 120 { 120 } else { raw_fps }
@@ -111,8 +116,8 @@ priv fn run_cli() needs {
         let pin = if !cli_pin.is_empty() { cli_pin } else { env_pin }
         let password = parse_str_flag(args, "--password", "")
         let public_host = parse_str_flag(args, "--public", "")
-        let gui_ipc = has_flag(args, "--gui-ipc")
-        let final_pin = if pin.is_empty() { generate_session_pin()? } else { pin }
+        let output: blooddesk.net.HostOutput = if desktop { .DesktopV1 } else if has_flag(args, "--gui-ipc") { .GuiIpc } else { .Console }
+        let final_pin = if desktop || pin.is_empty() { generate_session_pin()? } else { pin }
         let ident = load_or_create_identity()?
         let id_label = blooddesk.proto.format_device_id(blooddesk.crypto.device_id_from_pubkey(ident.pubkey))
         let pass_hash = if !password.is_empty() {
@@ -122,7 +127,7 @@ priv fn run_cli() needs {
         } else {
             blooddesk.platform.DeskPlatform.load_password_hash()
         }
-        blooddesk.net.run_host(port, final_pin, pass_hash, fps, id_label, public_host, gui_ipc)?
+        blooddesk.net.run_host(port, final_pin, pass_hash, fps, id_label, public_host, output)?
     } else {
         std.sys.Stdio.eprintln("Unknown subcommand: $cmd")
         print_usage()?

@@ -26,6 +26,7 @@ Package {
             "bd_h264_capture_and_encode",
             "bd_h264_close",
             "bd_gui_run",
+            "bd_desktop_ready",
             "bd_win_load_identity",
             "bd_win_save_identity",
             "bd_win_load_password_hash",

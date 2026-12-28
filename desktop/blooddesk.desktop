@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=BloodDesk
+Comment=Share your X11 desktop with a phone or browser
+Icon=preferences-desktop-remote-desktop
+Exec=blooddesk-desktop
+TryExec=blooddesk-desktop
+Terminal=false
+Categories=Network;RemoteAccess;

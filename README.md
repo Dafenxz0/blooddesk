@@ -29,6 +29,8 @@
   <img src="assets/blood-showcase.jpg" alt="BloodDesk on Desktop and Android" width="100%" />
 </p>
 
+**Linux desktop (source build)** — The [optional native X11 window](desktop/README.md) starts and stops the host, shows pairing details and opens the existing viewer. Use only on a trusted network. The viewer serves pairing information over HTTP on all interfaces.
+
 ## Why People Switch to BloodDesk
 
 - **60.0 FPS even across the planet (`240 ms` WAN, `0` freezes):** BDP-adaptive pipelining + queueing-delay bitrate control keeps video locked at 60 FPS on intercontinental links where traditional remote desktop apps stall or drop to 12–33 FPS.

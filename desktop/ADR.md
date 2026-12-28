@@ -8,7 +8,7 @@ native graphics requirements to server and Windows builds. Reusing Windows
 
 Build `blooddesk-desktop` separately with Blood `ui` and a small, attributed
 subset of bloodcn. Keep the root lockfile and Windows GUI independent. The
-Linux launcher runs its sibling `blooddesk host --desktop-v1` only on request.
+Linux launcher runs its sibling `blooddesk desktop-host-v1` only on request.
 It owns one child and reads one bounded, versioned readiness record from an
 anonymous pipe on fd 3. The host sends it after initializing the viewer and
 closes the pipe. Other diagnostics stay separate. Only the direct child may

@@ -773,3 +773,9 @@ void bd_win_trim_memory(void) {
     gdi_shutdown();
     SetProcessWorkingSetSize(GetCurrentProcess(), (SIZE_T)-1, (SIZE_T)-1);
 }
+
+// Linux-only supervisor pipe. Windows continues to use --gui-ipc.
+int32_t bd_desktop_ready(const uint8_t *data, size_t len) {
+    (void)data; (void)len;
+    return -1;
+}

@@ -1,0 +1,34 @@
+namespace desktop
+
+test "desktop v1 accepts a single canonical session" {
+    let record = "BDK1|READY|123 456 789|123456|ABCD 1234 WXYZ|192.168.1.5|true"
+    assert parse_ready(record) is .Some(_)
+    assert parse_ready("$record\n$record") is .None
+    assert parse_ready("$record|extra") is .None
+    assert parse_ready("$record$record$record") is .None
+}
+
+test "reject wrong versions, partial records, malformed fields and non-IP destinations" {
+    for line in [
+        "BDK_GUI|id=123 456 789",
+        "BDK2|READY|123 456 789|123456|ABCD 1234 WXYZ|127.0.0.1|false",
+        "BDK1|READY|123 456 789|123456",
+        "BDK1|READY|123 456-789|123456|ABCD 1234 WXYZ|127.0.0.1|false",
+        "BDK1|READY|123 456 789|12a456|ABCD 1234 WXYZ|127.0.0.1|false",
+        "BDK1|READY|123 456 789|123456|ABCD 1234 OXYZ|127.0.0.1|false",
+        "BDK1|READY|123 456 789|123456|ABCD 1234 WXYZ|example.org|false",
+        "BDK1|READY|123 456 789|123456|ABCD 1234 WXYZ|256.0.0.1|false",
+        "BDK1|READY|123 456 789|123456|ABCD 1234 WXYZ|127.0.0.1|false\n",
+    ] { assert parse_ready(line) is .None }
+}
+
+test "idle controls cannot reveal credentials or open the viewer" {
+    provide { Supervisor } {
+        let s = State { pending: .Reveal }
+        update(mut s)
+        assert !s.revealed && s.phase == .Idle
+        s.pending = .Viewer
+        update(mut s)
+        assert s.error == "" && s.session.pin == ""
+    }
+}

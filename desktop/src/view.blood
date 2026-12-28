@@ -1,0 +1,71 @@
+namespace desktop
+
+priv const INK: u32 = 0xf5f6fa
+priv const MUTED: u32 = 0xb0b5c4
+
+priv fn field(mut v: ui.View<Msg>, key: str, name: str, value: str) {
+    v.row(key, ui.Box { align: .Center }) { mut v =>
+        text(mut v, "name", name, 14.0, ui.FACE_REGULAR, MUTED)
+        v.space()
+        text(mut v, "value", value, 16.0, ui.FACE_MONO, INK)
+    }
+}
+
+priv fn draw(s: State, mut v: ui.View<Msg>) {
+    let live = s.phase == .Live
+    let status = match s.phase {
+        .Idle => "Stopped"
+        .Starting => "Starting"
+        .Live => "Hosting"
+        .Stopping => "Stopping"
+    }
+    let root = v.style(ui.Style { bg: .Some(rgb(0x101116)), pad: ui.Insets.all(24.0) })
+    v.col("root", ui.Box { style: root, h: .Fill, gap: 20.0 }) { mut v =>
+        v.row("header", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
+            let mark = v.style(ui.Style { bg: .Some(rgb(0xe72954)), radius: 5.0, corners: .Rounded })
+            v.rect("mark", ui.Box { style: mark, w: .Fixed(9.0), h: .Fixed(24.0) })
+            text(mut v, "title", "BloodDesk", 24.0, ui.FACE_BOLD, INK)
+            v.space()
+            badge(mut v, status, live)
+        }
+        v.scroll("scroll", ui.Box.fill()) { mut v =>
+            v.col("content", ui.Box { gap: 16.0 }) { mut v =>
+                card(mut v, "host") { mut v =>
+                    text(mut v, "heading", "Share this desktop", 19.0, ui.FACE_SEMIBOLD, INK)
+                    para(mut v, "warning", "Use a trusted network only. The host listens on all interfaces. Anyone who can reach port 21118 can read pairing details over HTTP and control this desktop.", 0xffcb93)
+                    if s.session.unattended { para(mut v, "password", "This host also accepts its saved unattended password.", MUTED) }
+                    if !s.error.is_empty() { para(mut v, "error", s.error, 0xff8fa4) }
+                    let action = match s.phase {
+                        .Idle => "Start host"
+                        .Starting => "Cancel startup"
+                        .Live => "Stop host"
+                        .Stopping => "Stopping host…"
+                    }
+                    button(mut v, "host-action", action, if s.phase == .Idle { .Start } else { .Stop }, true, s.phase == .Stopping)
+                }
+                card(mut v, "pair") { mut v =>
+                    v.row("head", ui.Box { align: .Center }) { mut v =>
+                        text(mut v, "title", "Pair a device", 18.0, ui.FACE_SEMIBOLD, INK)
+                        v.space()
+                        button(mut v, "reveal", if s.revealed { "Hide details" } else { "Show details" }, .Reveal, false, !live)
+                    }
+                    field(mut v, "device", "Device ID", if live { s.session.id } else { "—" })
+                    field(mut v, "pin", "Session PIN", if s.revealed { s.session.pin } else if live { "••••••" } else { "—" })
+                    field(mut v, "code", "Android access code", if s.revealed { s.session.code } else if live { "•••• •••• ••••" } else { "—" })
+                    ui.kit.divider_h(mut v, "divider", .Dark)
+                    let address = if live { "http://${s.session.address}:21118" } else { "Viewer address appears at startup." }
+                    if v.vp().w >= 530.0 {
+                        v.row("viewer", ui.Box { align: .Center }) { mut v =>
+                            para(mut v, "address", address, MUTED)
+                            button(mut v, "browser", "Open local viewer", .Viewer, false, !live)
+                        }
+                    } else {
+                        para(mut v, "address", address, MUTED)
+                        button(mut v, "browser", "Open local viewer", .Viewer, false, !live)
+                    }
+                }
+                para(mut v, "footer", "Close this window to stop hosting. Blood is pre-alpha and its cryptography is unaudited.", MUTED)
+            }
+        }
+    }
+}
