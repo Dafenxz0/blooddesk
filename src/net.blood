@@ -535,19 +535,65 @@ Waiting for browser viewer or BloodDesk Android peer (Ctrl+C to stop)...
     }
 }
 
+priv const MAX_PREAUTH_WS_BUF: u64 = 4096
+priv const MAX_AUTH_WS_BUF: u64 = 2_097_152
+priv const PREAUTH_DEADLINE_NS: u64 = 10_000_000_000
+
+priv fn ascii_lower_byte(c: u8) -> u8 {
+    if c >= 'A' && c <= 'Z' { c + 32 } else { c }
+}
+
+priv fn ascii_eq_ignore_case(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if ascii_lower_byte(a.byte(i)) != ascii_lower_byte(b.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn valid_optional_port(port: view str) -> bool {
+    if port.is_empty() || port.len() > 5 { return false }
+    let val: u64 = 0
+    for i in 0..port.len() {
+        let c = port.byte(i)
+        if c < '0' || c > '9' { return false }
+        val = val * 10 + (c - '0').to_u64()
+    }
+    val >= 1 && val <= 65_535
+}
+
+priv fn is_loopback_host(host: str) -> bool {
+    if ascii_eq_ignore_case(host, "localhost") || host == "127.0.0.1" || host == "[::1]" {
+        return true
+    }
+    if host.len() > 10 && ascii_eq_ignore_case(host[0..10], "localhost:") {
+        return valid_optional_port(host[10..])
+    }
+    if host.len() > 10 && host[0..10] == "127.0.0.1:" {
+        return valid_optional_port(host[10..])
+    }
+    if host.len() > 6 && host[0..6] == "[::1]:" {
+        return valid_optional_port(host[6..])
+    }
+    false
+}
+
+priv fn file_chunk_in_bounds(off: u64, chunk_len: u64, total: u64) -> bool {
+    off <= total && chunk_len <= total - off
+}
+
 priv fn ws_origin_allowed(req_text: str) -> bool {
     let orig_opt = blooddesk.web.find_http_header(req_text, "origin")
     if orig_opt is .None { return true } // Non-browser native clients may omit Origin
     let host_opt = blooddesk.web.find_http_header(req_text, "host")
-    if orig_opt is .Some(origin) && host_opt is .Some(host) {
-        let clean_o = blooddesk.qr.clean_public_host(origin)
-        let clean_h = host.trim()
-        if clean_o == clean_h { return true }
-        // Allow localhost / loopback dev testing
-        if clean_o.starts_with("127.0.0.1") || clean_o.starts_with("localhost") { return true }
-        return false
-    }
-    true
+    let .Some(origin) = orig_opt else { return true }
+    let .Some(host) = host_opt else { return false }
+    let clean_o = blooddesk.qr.clean_public_host(origin)
+    let clean_h = host.trim()
+    if clean_o.is_empty() || clean_h.is_empty() { return false }
+    if ascii_eq_ignore_case(clean_o, clean_h) { return true }
+    // Allow exact loopback hosts (with optional valid port) for local dev testing.
+    is_loopback_host(clean_o)
 }
 
 priv fn serve_ws_session(
@@ -693,7 +739,8 @@ priv fn serve_ws_session(
     let send_ts: [u64; 32] = [0; 32]
     let last_video_send_ns: u64 = 0
     let last_motion_ns: u64 = std.perf.now_ns()
-    let last_rx_ns: u64 = std.perf.now_ns()
+    let last_rx_ns: u64 = last_motion_ns
+    let auth_deadline_ns: u64 = last_motion_ns + PREAUTH_DEADLINE_NS
     let min_rtt_ms: u64 = 20
     let ewma_ack_ms: u64 = 40
     let frame_step_ns: u64 = 1_000_000_000 / (if target_fps > 0 { target_fps.to_u64() } else { 60 })
@@ -716,9 +763,14 @@ priv fn serve_ws_session(
                         alive = false
                         draining = false
                     } else {
-                        ws_buf.push_bytes(rx_chunk.view_of())
-                        last_rx_ns = std.perf.now_ns()
-                        if got < 4096 { draining = false }
+                        let buf_cap: u64 = if sess.can_receive_frames() { MAX_AUTH_WS_BUF } else { MAX_PREAUTH_WS_BUF }
+                        if rx_chunk.len() > buf_cap || ws_buf.len() > buf_cap - rx_chunk.len() {
+                            alive = false
+                            draining = false
+                        } else {
+                            ws_buf.push_bytes(rx_chunk.view_of())
+                            if got < 4096 { draining = false }
+                        }
                     }
                 }
                 .Err(err) => {
@@ -734,9 +786,11 @@ priv fn serve_ws_session(
         if !alive { break }
         if ws_buf.len() >= 2 {
             while ws_buf.len() >= 2 {
-                let parsed = try blooddesk.web.ws_decode_frame(ws_buf.view_of(), 1_048_576)
+                let max_frame_len: u64 = if sess.can_receive_frames() { 1_048_576 } else { MAX_PREAUTH_WS_BUF }
+                let parsed = try blooddesk.web.ws_decode_frame(ws_buf.view_of(), max_frame_len)
                 match move parsed {
                     .Ok(frame) => {
+                        last_rx_ns = std.perf.now_ns()
                         let rest = ws_buf.slice(frame.consumed, ws_buf.len())
                         ws_buf = move rest
                         if frame.opcode == blooddesk.web.OP_CLOSE {
@@ -792,6 +846,11 @@ priv fn serve_ws_session(
 
                                 match inner_hdr.kind {
                                     .AuthProof => {
+                                        if !(sess.phase is .Authenticating) {
+                                            let _ = send_ws_session_pkt(client, mut e2ee_ch, e2ee_aad.view_of(), .AuthReject, 0, ctrl_seq, std.bytes.of_str("invalid_state").view_of(), mut bdk_frame, mut enc_tmp, mut ws_out)
+                                            alive = false
+                                            break
+                                        }
                                         let now_auth = std.perf.now_ns()
                                         if guard.lockout_until_ns > 0 && now_auth < guard.lockout_until_ns {
                                             let _ = send_ws_bdk_checked(client, .AuthReject, 0, ctrl_seq, std.bytes.of_str("locked").view_of(), mut bdk_frame, mut ws_out)
@@ -825,6 +884,14 @@ priv fn serve_ws_session(
                                         }
 
                                         if authed {
+                                            let next_sess = match try sess.step(.SubmitValidAuth { full_control: true }) {
+                                                .Ok(ns) => ns
+                                                .Err(_) => {
+                                                    let _ = send_ws_session_pkt(client, mut e2ee_ch, e2ee_aad.view_of(), .AuthReject, 0, ctrl_seq, std.bytes.of_str("invalid_state").view_of(), mut bdk_frame, mut enc_tmp, mut ws_out)
+                                                    alive = false
+                                                    break
+                                                }
+                                            }
                                             guard.fail_count = 0
                                             guard.lockout_until_ns = 0
                                             let hs_ms = if now_auth >= challenge_sent_ns { (now_auth - challenge_sent_ns) / 1_000_000 } else { 20 }
@@ -864,7 +931,7 @@ priv fn serve_ws_session(
                                                 }
                                                 ctrl_seq += 1
                                             }
-                                            sess = sess.step(.SubmitValidAuth { full_control: true }) ?? sess
+                                            sess = next_sess
                                             if quality != 0 && !h264_active {
                                                 h264_active = blooddesk.platform.DeskPlatform.h264_init(h264_w, h264_h, target_fps, h264_bitrate)
                                             }
@@ -907,9 +974,15 @@ priv fn serve_ws_session(
                                                 std.sys.IoError { .. } => false
                                             }
                                         } else {
-                                            sess = sess.step(.SubmitInvalidAuth) ?? sess
+                                            let sess_locked = match try sess.step(.SubmitInvalidAuth) {
+                                                .Ok(next_s) => {
+                                                    sess = next_s
+                                                    sess.phase is .LockedOut
+                                                }
+                                                .Err(_) => true
+                                            }
                                             guard.fail_count += 1
-                                            let locked = guard.fail_count >= 3 || (sess.phase is .LockedOut)
+                                            let locked = guard.fail_count >= 3 || sess_locked
                                             if locked {
                                                 let mult: u64 = if guard.fail_count >= 6 { 10 } else if guard.fail_count >= 4 { 2 } else { 1 }
                                                 guard.lockout_until_ns = std.perf.now_ns() + (30_000_000_000 * mult)
@@ -1101,15 +1174,24 @@ priv fn serve_ws_session(
                                         if sess.can_inject_input() && pl.len >= 12 && !xfer_name.is_empty() {
                                             let id_r = try blooddesk.proto.read_u32_le(pl, 0)
                                             let off_r = try blooddesk.proto.read_u64_le(pl, 4)
-                                            if id_r is .Ok(cid) && off_r is .Ok(off) && cid == xfer_id && off <= xfer_total {
+                                            if id_r is .Ok(cid) && off_r is .Ok(off) && cid == xfer_id {
                                                 let chunk_data = pl[12..pl.len]
-                                                let wr = blooddesk.platform.DeskPlatform.file_write_chunk(xfer_name, off, chunk_data)
-                                                let ack_b = std.bytes.Bytes.with_capacity(13)
-                                                ack_b.push_u32_le(cid)
-                                                ack_b.push_u64_le(if wr >= 0 { off + wr.to_u64() } else { off })
-                                                ack_b.push_byte(if wr >= 0 { 0 } else { 1 })
-                                                let _ = send_ws_session_pkt(client, mut e2ee_ch, e2ee_aad.view_of(), .FileAck, 0, ctrl_seq, ack_b.view_of(), mut bdk_frame, mut enc_tmp, mut ws_out)
-                                                ctrl_seq += 1
+                                                if file_chunk_in_bounds(off, chunk_data.len, xfer_total) {
+                                                    let wr = blooddesk.platform.DeskPlatform.file_write_chunk(xfer_name, off, chunk_data)
+                                                    let ack_b = std.bytes.Bytes.with_capacity(13)
+                                                    ack_b.push_u32_le(cid)
+                                                    ack_b.push_u64_le(if wr >= 0 { off + wr.to_u64() } else { off })
+                                                    ack_b.push_byte(if wr >= 0 { 0 } else { 1 })
+                                                    let _ = send_ws_session_pkt(client, mut e2ee_ch, e2ee_aad.view_of(), .FileAck, 0, ctrl_seq, ack_b.view_of(), mut bdk_frame, mut enc_tmp, mut ws_out)
+                                                    ctrl_seq += 1
+                                                } else {
+                                                    let ack_b = std.bytes.Bytes.with_capacity(13)
+                                                    ack_b.push_u32_le(cid)
+                                                    ack_b.push_u64_le(off)
+                                                    ack_b.push_byte(1)
+                                                    let _ = send_ws_session_pkt(client, mut e2ee_ch, e2ee_aad.view_of(), .FileAck, 0, ctrl_seq, ack_b.view_of(), mut bdk_frame, mut enc_tmp, mut ws_out)
+                                                    ctrl_seq += 1
+                                                }
                                             }
                                         }
                                     }
@@ -1118,7 +1200,11 @@ priv fn serve_ws_session(
                             }
                         }
                     }
-                    .Err(_) => break
+                    .Err(blooddesk.web.WebError.Truncated) => break
+                    .Err(_) => {
+                        alive = false
+                        break
+                    }
                 }
             }
         }
@@ -1185,8 +1271,12 @@ priv fn serve_ws_session(
             }
         }
 
-        // Dead-socket & slowloris watchdog: 15s silent authenticated, 10s unauthenticated handshake limit!
+        // Dead-socket & slowloris watchdog: 10s absolute pre-auth deadline, 15s silent authenticated limit!
         let now_loop = std.perf.now_ns()
+        if !sess.can_receive_frames() && now_loop >= auth_deadline_ns {
+            alive = false
+            break
+        }
         let idle_limit: u64 = if sess.can_receive_frames() { 15_000_000_000 } else { 10_000_000_000 }
         if now_loop > last_rx_ns && (now_loop - last_rx_ns) > idle_limit {
             alive = false

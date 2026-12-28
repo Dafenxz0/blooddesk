@@ -105,3 +105,39 @@ test "BDP pacing window and BBR queueing-delay bitrate adaptation" {
     // Steady zone (queue_ms == 40ms) holds bitrate stable.
     assert adapt_h264_bitrate(5_000_000, 40, 1_000_000, 8_000_000) == 5_000_000
 }
+
+test "ws_origin_allowed rejects spoofed loopback prefixes and missing Host" {
+    // Non-browser native clients omitting Origin stay allowed.
+    assert ws_origin_allowed("GET /ws HTTP/1.1\r\nHost: 192.168.1.10:21118\r\n\r\n")
+
+    // Exact Host match and case-insensitive host match are allowed.
+    assert ws_origin_allowed("GET /ws HTTP/1.1\r\nHost: 192.168.1.10:21118\r\nOrigin: http://192.168.1.10:21118\r\n\r\n")
+    assert ws_origin_allowed("GET /ws HTTP/1.1\r\nHost: demo.trycloudflare.com\r\nOrigin: https://DEMO.trycloudflare.com\r\n\r\n")
+
+    // Valid loopback origins (bare or with valid numeric port) are allowed.
+    assert ws_origin_allowed("GET /ws HTTP/1.1\r\nHost: 192.168.1.10:21118\r\nOrigin: http://localhost\r\n\r\n")
+    assert ws_origin_allowed("GET /ws HTTP/1.1\r\nHost: 192.168.1.10:21118\r\nOrigin: http://localhost:21118\r\n\r\n")
+    assert ws_origin_allowed("GET /ws HTTP/1.1\r\nHost: 192.168.1.10:21118\r\nOrigin: http://127.0.0.1\r\n\r\n")
+    assert ws_origin_allowed("GET /ws HTTP/1.1\r\nHost: 192.168.1.10:21118\r\nOrigin: http://127.0.0.1:21118\r\n\r\n")
+    assert ws_origin_allowed("GET /ws HTTP/1.1\r\nHost: 192.168.1.10:21118\r\nOrigin: http://[::1]:21118\r\n\r\n")
+
+    // Spoofed loopback prefixes, userinfo, invalid ports, null origin, and missing Host are rejected.
+    assert !ws_origin_allowed("GET /ws HTTP/1.1\r\nHost: 192.168.1.10:21118\r\nOrigin: http://localhost.evil.com\r\n\r\n")
+    assert !ws_origin_allowed("GET /ws HTTP/1.1\r\nHost: 192.168.1.10:21118\r\nOrigin: http://127.0.0.1.evil.com\r\n\r\n")
+    assert !ws_origin_allowed("GET /ws HTTP/1.1\r\nHost: 192.168.1.10:21118\r\nOrigin: http://localhost@evil.com\r\n\r\n")
+    assert !ws_origin_allowed("GET /ws HTTP/1.1\r\nHost: 192.168.1.10:21118\r\nOrigin: http://localhost:notaport\r\n\r\n")
+    assert !ws_origin_allowed("GET /ws HTTP/1.1\r\nHost: 192.168.1.10:21118\r\nOrigin: http://127.0.0.1:99999\r\n\r\n")
+    assert !ws_origin_allowed("GET /ws HTTP/1.1\r\nHost: 192.168.1.10:21118\r\nOrigin: null\r\n\r\n")
+    assert !ws_origin_allowed("GET /ws HTTP/1.1\r\nOrigin: https://attacker.example\r\n\r\n")
+    assert !ws_origin_allowed("GET /ws HTTP/1.1\r\nHost: \r\nOrigin: http://localhost\r\n\r\n")
+}
+
+test "file_chunk_in_bounds rejects writes past total_bytes" {
+    assert file_chunk_in_bounds(0, 1024, 1024)
+    assert file_chunk_in_bounds(512, 512, 1024)
+    assert file_chunk_in_bounds(1024, 0, 1024)
+    assert !file_chunk_in_bounds(1024, 1, 1024)
+    assert !file_chunk_in_bounds(1025, 0, 1024)
+    assert !file_chunk_in_bounds(1, 1024, 1024)
+    assert !file_chunk_in_bounds(std.u64.MAX, 16, 1024)
+}
