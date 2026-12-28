@@ -175,7 +175,7 @@ priv fn print_info() needs {
         .Err(_) => "synthetic/headless fallback"
     }
     let out = """
-BloodDesk v1.2.0 (written in Blood · Windows GUI + Linux MIT-SHM + Android APK)
+BloodDesk v1.3.0 (written in Blood · UDP+RS-FEC · Windows GUI + Linux + Android)
   Device ID      : $id_str (persistent Ed25519 identity)
   Ed25519 PubKey : $pk_hex
   Unattended Auth: $has_pass
@@ -188,7 +188,7 @@ BloodDesk v1.2.0 (written in Blood · Windows GUI + Linux MIT-SHM + Android APK)
 
 priv fn print_usage() needs { std.sys.Stdio } fails { std.sys.IoError } {
     let msg = """
-BloodDesk v1.2.0 — 120 FPS, E2EE portable remote desktop written in Blood
+BloodDesk v1.3.0 — 120 FPS, E2EE UDP+FEC remote desktop written in Blood
 
 USAGE:
   blooddesk [ui]

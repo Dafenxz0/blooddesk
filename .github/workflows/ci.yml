@@ -32,7 +32,7 @@ jobs:
 
       - name: Build & Benchmark
         run: |
-          blood build -o blooddesk
+          blood build --release --opt z --lto thin -o blooddesk
           ./blooddesk info
           ./blooddesk bench
 
@@ -58,7 +58,7 @@ jobs:
           blood check --all-errors
           blood lint
           blood test
-          blood build -o blooddesk.exe
+          blood build --release --opt z --lto thin -o blooddesk.exe
           ./blooddesk.exe info
           ./blooddesk.exe bench
 
@@ -81,6 +81,7 @@ jobs:
             android/src/com/blooddesk/app/I18n.java \
             android/src/com/blooddesk/app/PairingCodec.java \
             android/src/com/blooddesk/app/BdkCrypto.java \
+            android/src/com/blooddesk/app/BdkFec.java \
             android/src/com/blooddesk/app/BdkClient.java \
             android/src/com/blooddesk/app/BdkSelfTest.java
           java -cp android/build/test com.blooddesk.app.BdkSelfTest
@@ -112,6 +113,7 @@ jobs:
             android/src/com/blooddesk/app/PairingCodec.java \
             android/src/com/blooddesk/app/DeviceStore.java \
             android/src/com/blooddesk/app/BdkCrypto.java \
+            android/src/com/blooddesk/app/BdkFec.java \
             android/src/com/blooddesk/app/BdkClient.java \
             android/src/com/blooddesk/app/RemoteSurfaceView.java \
             android/src/com/blooddesk/app/RadialMenuView.java \

@@ -64,6 +64,7 @@ $srcFiles = @(
     (Join-Path $root "src\com\blooddesk\app\PairingCodec.java"),
     (Join-Path $root "src\com\blooddesk\app\DeviceStore.java"),
     (Join-Path $root "src\com\blooddesk\app\BdkCrypto.java"),
+    (Join-Path $root "src\com\blooddesk\app\BdkFec.java"),
     (Join-Path $root "src\com\blooddesk\app\BdkClient.java"),
     (Join-Path $root "src\com\blooddesk\app\RemoteSurfaceView.java"),
     (Join-Path $root "src\com\blooddesk\app\RadialMenuView.java"),

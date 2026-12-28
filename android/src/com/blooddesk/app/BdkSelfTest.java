@@ -9,13 +9,19 @@ import java.awt.image.BufferedImage;
 import java.io.ByteArrayInputStream;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.net.DatagramPacket;
+import java.net.DatagramSocket;
+import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
+import java.util.Arrays;
 import java.util.Locale;
+import java.util.Random;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.PriorityBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -77,6 +83,34 @@ public final class BdkSelfTest {
         boolean tamperBlocked = false;
         try { cliCh.open(2L, ct, 0, ct.length); } catch (Exception expected) { tamperBlocked = true; }
         assertTrue(tamperBlocked, "AEAD tamper rejected");
+
+        // 2b. Out-of-order 64-bit sliding anti-replay window + Cauchy GF(256) Reed-Solomon FEC recovery
+        long[] s2 = new long[1];
+        long[] s3 = new long[1];
+        byte[] ct2 = hostCh.seal("OOO-FRAME-2".getBytes(StandardCharsets.UTF_8), s2);
+        byte[] ct3 = hostCh.seal("OOO-FRAME-3".getBytes(StandardCharsets.UTF_8), s3);
+        assertEq("OOO-FRAME-3", new String(cliCh.open(s3[0], ct3, 0, ct3.length), StandardCharsets.UTF_8), "OOO seq 3");
+        assertEq("OOO-FRAME-2", new String(cliCh.open(s2[0], ct2, 0, ct2.length), StandardCharsets.UTF_8), "OOO seq 2");
+        boolean oooReplayBlocked = false;
+        try { cliCh.open(s2[0], ct2, 0, ct2.length); } catch (Exception expected) { oooReplayBlocked = true; }
+        assertTrue(oooReplayBlocked, "OOO replay rejected");
+
+        byte[] fecSrc = new byte[13500];
+        for (int i = 0; i < fecSrc.length; i++) fecSrc[i] = (byte) ((i * 73 + 19) & 0xFF);
+        int fk = (fecSrc.length + 1179) / 1180;
+        int fm = 4;
+        byte[][] parity = BdkFec.encodeParity(fecSrc, fk, fm, 1180);
+        byte[][] shards = new byte[fk + fm][];
+        for (int i = 0; i < fk; i++) {
+            shards[i] = new byte[1180];
+            int cp = Math.min(1180, fecSrc.length - i * 1180);
+            System.arraycopy(fecSrc, i * 1180, shards[i], 0, cp);
+        }
+        for (int p = 0; p < fm; p++) shards[fk + p] = parity[p];
+        // Drop 3 consecutive burst shards + 1 random shard -> recover bit-for-bit!
+        shards[0] = null; shards[1] = null; shards[2] = null; shards[9] = null;
+        byte[] rec = BdkFec.reconstruct(shards, fk, fm, 1180, fecSrc.length);
+        assertTrue(rec != null && Arrays.equals(fecSrc, rec), "Cauchy GF(256) RS-FEC 4-shard burst recovery");
 
         // 3. 8-language I18n check
         for (String code : I18n.CODES) {
@@ -212,12 +246,20 @@ public final class BdkSelfTest {
             }
             System.out.println("PASS: Cross-connection global brute-force lockout verified!");
         } else if (args.length >= 6 && "--wan-bench".equals(args[0])) {
+            int jitterMs = args.length >= 7 ? Integer.parseInt(args[6]) : 0;
+            double lossPct = args.length >= 8 ? Double.parseDouble(args[7]) : 0.0;
+            String mode = args.length >= 9 ? args[8] : "udp";
+            boolean builtInMotion = !(args.length >= 10 && "--no-motion".equals(args[9]));
             runWanBenchmark(
                     args[1],
                     Integer.parseInt(args[2]),
                     args[3],
                     Integer.parseInt(args[4]),
-                    Integer.parseInt(args[5]));
+                    Integer.parseInt(args[5]),
+                    jitterMs,
+                    lossPct,
+                    mode,
+                    builtInMotion);
         }
     }
 
@@ -273,13 +315,149 @@ public final class BdkSelfTest {
         writer.start();
     }
 
+    private static final class ScheduledUdp implements Comparable<ScheduledUdp> {
+        final long deliverNs;
+        final long seq;
+        final byte[] data;
+        final InetSocketAddress dst;
+        ScheduledUdp(long deliverNs, long seq, byte[] data, InetSocketAddress dst) {
+            this.deliverNs = deliverNs;
+            this.seq = seq;
+            this.data = data;
+            this.dst = dst;
+        }
+        @Override public int compareTo(ScheduledUdp o) {
+            int c = Long.compare(this.deliverNs, o.deliverNs);
+            return c != 0 ? c : Long.compare(this.seq, o.seq);
+        }
+    }
+
     /**
-     * Reproducible high-RTT intercontinental WAN benchmark (e.g. 240 ms RTT = 120 ms each way).
-     * Drives a genuine 60+ Hz animated window on the host desktop while streaming full X25519+AES-256-GCM
-     * hardware H.264 frames through the delayed TCP proxy and counting real FPS and freezes (>250 ms gap).
+     * Real UDP WAN impairment proxy: injects exact base RTT/2 + bounded Gaussian jitter + true random datagram loss
+     * in BOTH directions (reordering allowed under jitter, identical to an intercontinental Tokyo-Belgium link!).
      */
-    private static void runWanBenchmark(String host, int hostPort, String secret, int rttMs, int durationSec) throws Exception {
+    private static DatagramSocket startUdpImpairmentProxy(
+            final InetSocketAddress hostTarget,
+            final long oneWayNs,
+            final long jitterNs,
+            final double lossProb,
+            final AtomicBoolean alive,
+            final AtomicLong totalPkts,
+            final AtomicLong droppedPkts
+    ) throws Exception {
+        final DatagramSocket cliSide = new DatagramSocket(new InetSocketAddress("127.0.0.1", 0));
+        final DatagramSocket srvSide = new DatagramSocket(new InetSocketAddress("127.0.0.1", 0));
+        cliSide.setReceiveBufferSize(4 * 1024 * 1024);
+        cliSide.setSendBufferSize(4 * 1024 * 1024);
+        srvSide.setReceiveBufferSize(4 * 1024 * 1024);
+        srvSide.setSendBufferSize(4 * 1024 * 1024);
+
+        final PriorityBlockingQueue<ScheduledUdp> toHostQ = new PriorityBlockingQueue<>();
+        final PriorityBlockingQueue<ScheduledUdp> toCliQ = new PriorityBlockingQueue<>();
+        final InetSocketAddress[] cliPeer = new InetSocketAddress[1];
+        final AtomicLong seqGen = new AtomicLong(0);
+
+        Runnable drainToHost = () -> {
+            try {
+                while (alive.get()) {
+                    ScheduledUdp item = toHostQ.take();
+                    if (item.data.length == 0) break;
+                    long rem;
+                    while ((rem = item.deliverNs - System.nanoTime()) > 0L) {
+                        if (rem > 2_000_000L) LockSupport.parkNanos(rem - 1_000_000L);
+                        else LockSupport.parkNanos(Math.min(rem, 250_000L));
+                    }
+                    srvSide.send(new DatagramPacket(item.data, item.data.length, item.dst));
+                }
+            } catch (Exception ignored) {}
+        };
+        Runnable drainToCli = () -> {
+            try {
+                while (alive.get()) {
+                    ScheduledUdp item = toCliQ.take();
+                    if (item.data.length == 0) break;
+                    long rem;
+                    while ((rem = item.deliverNs - System.nanoTime()) > 0L) {
+                        if (rem > 2_000_000L) LockSupport.parkNanos(rem - 1_000_000L);
+                        else LockSupport.parkNanos(Math.min(rem, 250_000L));
+                    }
+                    cliSide.send(new DatagramPacket(item.data, item.data.length, item.dst));
+                }
+            } catch (Exception ignored) {}
+        };
+
+        Thread rxCli = new Thread(() -> {
+            Random rng = new Random(0xBD130C25L);
+            byte[] buf = new byte[4096];
+            DatagramPacket p = new DatagramPacket(buf, buf.length);
+            try {
+                while (alive.get()) {
+                    cliSide.receive(p);
+                    cliPeer[0] = new InetSocketAddress(p.getAddress(), p.getPort());
+                    totalPkts.incrementAndGet();
+                    if (lossProb > 0.0 && rng.nextDouble() < lossProb) {
+                        droppedPkts.incrementAndGet();
+                        continue;
+                    }
+                    byte[] cp = Arrays.copyOf(buf, p.getLength());
+                    long j = jitterNs > 0 ? Math.round(rng.nextGaussian() * (jitterNs * 0.5)) : 0L;
+                    if (j < -jitterNs) j = -jitterNs;
+                    if (j > jitterNs) j = jitterNs;
+                    long delay = Math.max(0L, oneWayNs + j);
+                    toHostQ.put(new ScheduledUdp(System.nanoTime() + delay, seqGen.incrementAndGet(), cp, hostTarget));
+                }
+            } catch (Exception ignored) {
+            } finally {
+                toHostQ.offer(new ScheduledUdp(0, Long.MAX_VALUE, new byte[0], hostTarget));
+            }
+        }, "udp-imp-c2s");
+
+        Thread rxSrv = new Thread(() -> {
+            Random rng = new Random(0xBD13052CL);
+            byte[] buf = new byte[4096];
+            DatagramPacket p = new DatagramPacket(buf, buf.length);
+            try {
+                while (alive.get()) {
+                    srvSide.receive(p);
+                    InetSocketAddress dst = cliPeer[0];
+                    if (dst == null) continue;
+                    totalPkts.incrementAndGet();
+                    if (lossProb > 0.0 && rng.nextDouble() < lossProb) {
+                        droppedPkts.incrementAndGet();
+                        continue;
+                    }
+                    byte[] cp = Arrays.copyOf(buf, p.getLength());
+                    long j = jitterNs > 0 ? Math.round(rng.nextGaussian() * (jitterNs * 0.5)) : 0L;
+                    if (j < -jitterNs) j = -jitterNs;
+                    if (j > jitterNs) j = jitterNs;
+                    long delay = Math.max(0L, oneWayNs + j);
+                    toCliQ.put(new ScheduledUdp(System.nanoTime() + delay, seqGen.incrementAndGet(), cp, dst));
+                }
+            } catch (Exception ignored) {
+            } finally {
+                toCliQ.offer(new ScheduledUdp(0, Long.MAX_VALUE, new byte[0], hostTarget));
+                try { srvSide.close(); } catch (Exception ignored) {}
+            }
+        }, "udp-imp-s2c");
+
+        Thread t1 = new Thread(drainToHost, "udp-tx-c2s");
+        Thread t2 = new Thread(drainToCli, "udp-tx-s2c");
+        rxCli.setDaemon(true); rxSrv.setDaemon(true); t1.setDaemon(true); t2.setDaemon(true);
+        rxCli.start(); rxSrv.start(); t1.start(); t2.start();
+        return cliSide;
+    }
+
+    /**
+     * Reproducible high-RTT + jitter + packet-loss intercontinental WAN benchmark.
+     * Supports both UDP+RS-FEC (with real datagram drops & jitter reordering) and TCP modes.
+     */
+    private static void runWanBenchmark(
+            String host, int hostPort, String secret,
+            int rttMs, int durationSec, int jitterMs, double lossPct, String mode, boolean builtInMotion
+    ) throws Exception {
         final long oneWayNs = (rttMs / 2L) * 1_000_000L;
+        final long jitterNs = jitterMs * 1_000_000L;
+        final double lossProb = Math.max(0.0, Math.min(0.5, lossPct / 100.0));
         final AtomicBoolean proxyAlive = new AtomicBoolean(true);
         final ServerSocket ss = new ServerSocket();
         ss.bind(new InetSocketAddress("127.0.0.1", 0));
@@ -303,52 +481,52 @@ public final class BdkSelfTest {
         acceptThread.setDaemon(true);
         acceptThread.start();
 
-        // Live 60+ Hz motion window so DXGI Desktop Duplication captures genuine moving frames continuously.
         final AtomicInteger tick = new AtomicInteger(0);
         final JFrame[] frameHolder = new JFrame[1];
         final JPanel[] panelHolder = new JPanel[1];
-        SwingUtilities.invokeAndWait(() -> {
-            JPanel p = new JPanel() {
-                @Override protected void paintComponent(Graphics g) {
-                    super.paintComponent(g);
-                    Graphics2D g2 = (Graphics2D) g;
-                    int t = tick.get();
-                    int w = getWidth(), h = getHeight();
-                    g2.setColor(new Color(11, 14, 20));
-                    g2.fillRect(0, 0, w, h);
-                    g2.setColor(new Color(217, 20, 58));
-                    int bx = (t * 11) % Math.max(1, w - 120);
-                    g2.fillRect(bx, 30, 120, h - 60);
-                    g2.setColor(Color.WHITE);
-                    for (int i = 0; i < 8; i++) {
-                        int y = 24 + ((t * 5 + i * 44) % Math.max(1, h - 32));
-                        g2.drawString("BLOODDESK WAN 240MS LIVE MOTION FRAME #" + t + " LINE " + i, 24, y);
+        final AtomicBoolean motionAlive = new AtomicBoolean(builtInMotion);
+        if (builtInMotion) {
+            SwingUtilities.invokeAndWait(() -> {
+                JPanel p = new JPanel() {
+                    @Override protected void paintComponent(Graphics g) {
+                        super.paintComponent(g);
+                        Graphics2D g2 = (Graphics2D) g;
+                        int t = tick.get();
+                        int w = getWidth(), h = getHeight();
+                        g2.setColor(new Color(11, 14, 20));
+                        g2.fillRect(0, 0, w, h);
+                        g2.setColor(new Color(217, 20, 58));
+                        int bx = (t * 11) % Math.max(1, w - 120);
+                        g2.fillRect(bx, 30, 120, h - 60);
+                        g2.setColor(Color.WHITE);
+                        for (int i = 0; i < 8; i++) {
+                            int y = 24 + ((t * 5 + i * 44) % Math.max(1, h - 32));
+                            g2.drawString("BLOODDESK WAN 240MS LOSSY MOTION FRAME #" + t + " LINE " + i, 24, y);
+                        }
                     }
+                };
+                p.setPreferredSize(new Dimension(720, 400));
+                JFrame f = new JFrame("BloodDesk WAN Motion Generator");
+                f.setUndecorated(true);
+                f.setAlwaysOnTop(true);
+                f.setContentPane(p);
+                f.pack();
+                f.setLocation(80, 80);
+                f.setVisible(true);
+                frameHolder[0] = f;
+                panelHolder[0] = p;
+            });
+            Thread motionThread = new Thread(() -> {
+                while (motionAlive.get()) {
+                    tick.incrementAndGet();
+                    panelHolder[0].repaint();
+                    Toolkit.getDefaultToolkit().sync();
+                    LockSupport.parkNanos(8_000_000L);
                 }
-            };
-            p.setPreferredSize(new Dimension(720, 400));
-            JFrame f = new JFrame("BloodDesk WAN Motion Generator");
-            f.setUndecorated(true);
-            f.setAlwaysOnTop(true);
-            f.setContentPane(p);
-            f.pack();
-            f.setLocation(80, 80);
-            f.setVisible(true);
-            frameHolder[0] = f;
-            panelHolder[0] = p;
-        });
-
-        final AtomicBoolean motionAlive = new AtomicBoolean(true);
-        Thread motionThread = new Thread(() -> {
-            while (motionAlive.get()) {
-                tick.incrementAndGet();
-                panelHolder[0].repaint();
-                Toolkit.getDefaultToolkit().sync();
-                LockSupport.parkNanos(8_000_000L);
-            }
-        }, "wan-motion");
-        motionThread.setDaemon(true);
-        motionThread.start();
+            }, "wan-motion");
+            motionThread.setDaemon(true);
+            motionThread.start();
+        }
 
         final CountDownLatch authLatch = new CountDownLatch(1);
         final AtomicBoolean measuring = new AtomicBoolean(false);
@@ -360,6 +538,12 @@ public final class BdkSelfTest {
         final AtomicInteger measW = new AtomicInteger(0);
         final AtomicInteger measH = new AtomicInteger(0);
         final AtomicInteger measuredRtt = new AtomicInteger(0);
+        final double[] gapList = new double[4096];
+        final AtomicInteger gapCount = new AtomicInteger(0);
+
+        final AtomicLong udpPktsTotal = new AtomicLong(0);
+        final AtomicLong udpPktsDropped = new AtomicLong(0);
+        final DatagramSocket[] udpProxyHolder = new DatagramSocket[1];
 
         BdkClient client = new BdkClient(new BdkClient.Listener() {
             @Override public void onAuthOk() { authLatch.countDown(); }
@@ -376,11 +560,14 @@ public final class BdkSelfTest {
                 measBytes.addAndGet(l);
                 if (prev > 0L) {
                     long gap = now - prev;
+                    int gi = gapCount.getAndIncrement();
+                    if (gi < gapList.length) gapList[gi] = gap / 1_000_000.0;
                     long curMax;
                     while (gap > (curMax = maxGapNs.get())) {
                         if (maxGapNs.compareAndSet(curMax, gap)) break;
                     }
-                    if (gap > 250_000_000L) measFreezes.incrementAndGet();
+                    // Official rd-bench freeze threshold: > 200 ms!
+                    if (gap > 200_000_000L) measFreezes.incrementAndGet();
                 }
             }
             @Override public void onFrameComplete(int w, int h, int d, int us, int bytes) {}
@@ -391,11 +578,26 @@ public final class BdkSelfTest {
             @Override public void onDisconnected(String r) {}
         });
 
+        if ("tcp".equalsIgnoreCase(mode)) {
+            client.setDisableUdp(true);
+        } else {
+            client.setUdpEndpointHook((h, hostUdpPort) -> {
+                try {
+                    DatagramSocket ds = startUdpImpairmentProxy(
+                            new InetSocketAddress(host, hostUdpPort),
+                            oneWayNs, jitterNs, lossProb, proxyAlive, udpPktsTotal, udpPktsDropped);
+                    udpProxyHolder[0] = ds;
+                    return new InetSocketAddress("127.0.0.1", ds.getLocalPort());
+                } catch (Exception e) {
+                    throw new RuntimeException(e);
+                }
+            });
+        }
+
         try {
             client.connect("127.0.0.1", proxyPort, secret, false);
             assertTrue(authLatch.await(10, TimeUnit.SECONDS), "WAN bench E2EE auth");
-            // 1.5s warmup so keyframe + BDP pipeline stabilize before measurement window.
-            Thread.sleep(1500);
+            Thread.sleep(2000);
             long tStart = System.nanoTime();
             lastFrameNs.set(tStart);
             measuring.set(true);
@@ -406,17 +608,31 @@ public final class BdkSelfTest {
             double fps = measFrames.get() / secs;
             double kbps = (measBytes.get() / 1024.0) / secs;
             double maxGapMs = maxGapNs.get() / 1_000_000.0;
+            int gc = Math.min(gapCount.get(), gapList.length);
+            double p50 = 0, p95 = 0, p99 = 0;
+            if (gc > 0) {
+                Arrays.sort(gapList, 0, gc);
+                p50 = gapList[(int) ((gc - 1) * 0.50)];
+                p95 = gapList[(int) ((gc - 1) * 0.95)];
+                p99 = gapList[(int) ((gc - 1) * 0.99)];
+            }
+            double actualLossPct = udpPktsTotal.get() > 0 ? (100.0 * udpPktsDropped.get() / udpPktsTotal.get()) : 0.0;
             System.out.printf(
                     Locale.US,
-                    "WAN_BENCH|rtt_target=%d|rtt_meas=%d|res=%dx%d|e2ee=%s|sec=%.2f|frames=%d|fps=%.1f|freezes=%d|max_gap_ms=%.1f|kbps=%.0f%n",
-                    rttMs, measuredRtt.get(), measW.get(), measH.get(), client.isE2eeActive(),
-                    secs, measFrames.get(), fps, measFreezes.get(), maxGapMs, kbps);
+                    "WAN_BENCH|mode=%s|udp=%s|rtt_target=%d|jitter=%d|loss_cfg=%.1f|loss_real=%.2f|dropped_pkts=%d|fec_recovered=%d|rtt_meas=%d|res=%dx%d|e2ee=%s|sec=%.2f|frames=%d|fps=%.1f|freezes_200ms=%d|p50=%.1f|p95=%.1f|p99=%.1f|max_gap=%.1f|kbps=%.0f%n",
+                    mode, client.isUdpActive(), rttMs, jitterMs, lossPct, actualLossPct,
+                    udpPktsDropped.get(), client.getFecRecoveredFrames(),
+                    measuredRtt.get(), measW.get(), measH.get(), client.isE2eeActive(),
+                    secs, measFrames.get(), fps, measFreezes.get(), p50, p95, p99, maxGapMs, kbps);
         } finally {
             motionAlive.set(false);
             proxyAlive.set(false);
             client.disconnect();
+            if (udpProxyHolder[0] != null) try { udpProxyHolder[0].close(); } catch (Exception ignored) {}
             try { ss.close(); } catch (Exception ignored) {}
-            SwingUtilities.invokeLater(() -> { if (frameHolder[0] != null) frameHolder[0].dispose(); });
+            if (frameHolder[0] != null) {
+                SwingUtilities.invokeLater(() -> frameHolder[0].dispose());
+            }
         }
         System.exit(0);
     }

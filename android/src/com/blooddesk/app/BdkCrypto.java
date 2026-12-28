@@ -152,14 +152,15 @@ public final class BdkCrypto {
         return new byte[][] { c2h, h2c };
     }
 
-    /** Hardware-accelerated AES-256-GCM transport session with strict monotonic anti-replay. */
+    /** Hardware-accelerated AES-256-GCM transport session with 64-bit sliding anti-replay window (RFC 6479). */
     public static final class AesGcmSession {
         private final SecretKeySpec txKey;
         private final SecretKeySpec rxKey;
         private final int txDir;
         private final int rxDir;
         private long txSeq = 1L;
-        private long rxNextSeq = 1L;
+        private long rxHighest = 0L;
+        private long rxBitmap = 0L;
 
         public AesGcmSession(byte[] c2hKey, byte[] h2cKey, boolean isClient) {
             this.txKey = new SecretKeySpec(isClient ? c2hKey : h2cKey, "AES");
@@ -189,14 +190,26 @@ public final class BdkCrypto {
         }
 
         public synchronized byte[] open(long seq, byte[] sealed, int off, int len) throws GeneralSecurityException {
-            if (seq < rxNextSeq) {
-                throw new GeneralSecurityException("Replay detected: seq=" + seq + " < " + rxNextSeq);
+            if (seq <= 0L) {
+                throw new GeneralSecurityException("Invalid AEAD sequence: " + seq);
+            }
+            if (seq <= rxHighest) {
+                long diff = rxHighest - seq;
+                if (diff >= 64L || ((rxBitmap >>> diff) & 1L) != 0L) {
+                    throw new GeneralSecurityException("Replay detected: seq=" + seq + " highest=" + rxHighest);
+                }
             }
             Cipher c = Cipher.getInstance("AES/GCM/NoPadding");
             c.init(Cipher.DECRYPT_MODE, rxKey, new GCMParameterSpec(128, makeNonce(rxDir, seq)));
             c.updateAAD(AAD_BDK2);
             byte[] plain = c.doFinal(sealed, off, len);
-            rxNextSeq = seq + 1L;
+            if (seq > rxHighest) {
+                long shift = seq - rxHighest;
+                rxBitmap = (shift >= 64L) ? 1L : ((rxBitmap << shift) | 1L);
+                rxHighest = seq;
+            } else {
+                rxBitmap |= (1L << (rxHighest - seq));
+            }
             return plain;
         }
     }

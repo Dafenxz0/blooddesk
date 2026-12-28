@@ -1,0 +1,257 @@
+namespace blooddesk.fec
+
+/// Wire header magic for BloodDesk UDP + Reed-Solomon FEC datagrams (`"BDU1"`).
+pub const UDP_MAGIC_0: u8 = 'B'
+pub const UDP_MAGIC_1: u8 = 'D'
+pub const UDP_MAGIC_2: u8 = 'U'
+pub const UDP_MAGIC_3: u8 = '1'
+
+/// Maximum shard payload kept safely under 1280 B WireGuard/Tailscale/IPv6 MTU (zero fragmentation).
+pub const UDP_MAX_SHARD_LEN: u64 = 1180
+
+/// Maximum systematic data shards and parity shards per UDP video frame.
+pub const UDP_MAX_DATA_SHARDS: u64 = 96
+priv const UDP_MAX_FEC_SHARDS: u64 = 32
+
+/// BDU1 datagram kinds.
+pub const UDP_KIND_HELLO: u8 = 0
+pub const UDP_KIND_SHARD: u8 = 1
+pub const UDP_KIND_ACK: u8 = 2
+pub const UDP_KIND_KEY_REQ: u8 = 3
+
+/// GF(2^8) finite-field lookup tables (primitive polynomial x^8 + x^4 + x^3 + x^2 + 1 = 0x11D).
+pub struct Gf256 {
+    pub exp: [u8; 512]
+    pub log: [u8; 256]
+}
+
+pub fn Gf256.new() -> Gf256 {
+        let exp: [u8; 512] = [0; 512]
+        let log: [u8; 256] = [0; 256]
+        let x: u32 = 1
+        for i in 0..255 {
+            exp[i] = x.to_u8()
+            exp[i + 255] = x.to_u8()
+            log[x.to_u64()] = i.to_u8()
+            x = x << 1
+            if (x & 0x100) != 0 {
+                x = (x ^ 0x11d) & 0xff
+            }
+        }
+        exp[510] = exp[0]
+        exp[511] = exp[1]
+        Gf256 { exp, log }
+    }
+
+pub fn Gf256.mul(gf: Gf256, a: u8, b: u8) -> u8 {
+        if a == 0 || b == 0 { return 0 }
+        let idx = gf.log[a.to_u64()].to_u64() + gf.log[b.to_u64()].to_u64()
+        gf.exp[idx]
+    }
+
+pub fn Gf256.inv(gf: Gf256, a: u8) -> u8 {
+        if a == 0 { return 0 }
+        gf.exp[255 - gf.log[a.to_u64()].to_u64()]
+    }
+
+    /// Computes `m` Cauchy Reed-Solomon parity shards (`m * shard_len` bytes) from `src` (`total_len` bytes).
+    /// Any `k` received shards out of `k + m` (data or parity, random or burst drops) reconstruct `src` in 0 ms extra RTT.
+pub fn Gf256.encode_parity(
+        gf: Gf256,
+        src: [u8],
+        k: u64,
+        m: u64,
+        shard_len: u64,
+        mut parity_out: Vec<u8>,
+    ) {
+        let out_need = m * shard_len
+        if parity_out.len() != out_need {
+            parity_out.clear()
+            parity_out.resize_u8(out_need, 0)
+        } else {
+            for idx in 0..out_need { parity_out[idx] = 0 }
+        }
+        if k == 0 || m == 0 || shard_len == 0 { return }
+
+        let mul_row: [u8; 256] = [0; 256]
+        for p in 0..m {
+            let pout_off = p * shard_len
+            for i in 0..k {
+                let coeff = gf.inv(((k + p) ^ i).to_u8())
+                if coeff == 0 { continue }
+                for v in 0..256 {
+                    mul_row[v] = gf.mul(coeff, v.to_u8())
+                }
+                let src_off = i * shard_len
+                let avail = if src_off < src.len {
+                    let rem = src.len - src_off
+                    if rem < shard_len { rem } else { shard_len }
+                } else {
+                    0
+                }
+                for b in 0..avail {
+                    parity_out[pout_off + b] = parity_out[pout_off + b] ^ mul_row[src[src_off + b].to_u64()]
+                }
+            }
+        }
+    }
+
+    /// Reconstructs all `k` original data shards into `out` (`k * shard_len` bytes) from ANY `k` present shards
+    /// out of `k + m` total (`shards_flat` holds `(k + m) * shard_len` bytes; `present[s]` indicates shard `s` arrived).
+priv fn rs_reconstruct(
+        gf: Gf256,
+        shards_flat: [u8],
+        present: [bool],
+        k: u64,
+        m: u64,
+        shard_len: u64,
+        mut out: Vec<u8>,
+    ) -> bool {
+        let total = k + m
+        if k == 0 || shard_len == 0 || present.len < total || shards_flat.len < total * shard_len {
+            return false
+        }
+        let need = k * shard_len
+        if out.len() != need {
+            out.clear()
+            out.resize_u8(need, 0)
+        }
+
+        // Fast path: all `k` systematic data shards arrived intact -> direct copy.
+        let all_data = for i in 0..k {
+            if !present[i] { break false }
+        } else {
+            true
+        }
+        if all_data {
+            for b in 0..need { out[b] = shards_flat[b] }
+            return true
+        }
+
+        // Pick the first `k` available shard indices (prefer data shards first).
+        let pick: Vec<u64> = []
+        for s in 0..total {
+            if present[s] && pick.len() < k {
+                pick.push(s)
+            }
+        }
+        if pick.len() < k { return false }
+
+        // Build `k x k` submatrix `mat` and augmented identity `inv_m` for Gauss-Jordan inversion over GF(256).
+        let mat: Vec<u8> = Vec.filled<u8>(k * k, 0)
+        let inv_m: Vec<u8> = Vec.filled<u8>(k * k, 0)
+        for r in 0..k {
+            inv_m[r * k + r] = 1
+            let sid = pick[r]
+            if sid < k {
+                mat[r * k + sid] = 1
+            } else {
+                let p = sid - k
+                for c in 0..k {
+                    mat[r * k + c] = gf.inv(((k + p) ^ c).to_u8())
+                }
+            }
+        }
+
+        // Gauss-Jordan elimination over GF(256).
+        for col in 0..k {
+            let piv = col
+            while piv < k && mat[piv * k + col] == 0 {
+                piv += 1
+            }
+            if piv == k { return false }
+            if piv != col {
+                for j in 0..k {
+                    let t1 = mat[col * k + j]
+                    mat[col * k + j] = mat[piv * k + j]
+                    mat[piv * k + j] = t1
+                    let t2 = inv_m[col * k + j]
+                    inv_m[col * k + j] = inv_m[piv * k + j]
+                    inv_m[piv * k + j] = t2
+                }
+            }
+            let scale = gf.inv(mat[col * k + col])
+            if scale != 1 {
+                for j in 0..k {
+                    mat[col * k + j] = gf.mul(mat[col * k + j], scale)
+                    inv_m[col * k + j] = gf.mul(inv_m[col * k + j], scale)
+                }
+            }
+            for r in 0..k {
+                if r == col { continue }
+                let factor = mat[r * k + col]
+                if factor == 0 { continue }
+                for j in 0..k {
+                    mat[r * k + j] = mat[r * k + j] ^ gf.mul(factor, mat[col * k + j])
+                    inv_m[r * k + j] = inv_m[r * k + j] ^ gf.mul(factor, inv_m[col * k + j])
+                }
+            }
+        }
+
+        // Reconstruct each data shard: copy intact shards directly, linearly combine missing shards via `inv_m`.
+        let mul_row: [u8; 256] = [0; 256]
+        for i in 0..k {
+            let dst_off = i * shard_len
+            if present[i] {
+                for b in 0..shard_len { out[dst_off + b] = shards_flat[dst_off + b] }
+            } else {
+                for b in 0..shard_len { out[dst_off + b] = 0 }
+                for r in 0..k {
+                    let coeff = inv_m[i * k + r]
+                    if coeff == 0 { continue }
+                    for v in 0..256 { mul_row[v] = gf.mul(coeff, v.to_u8()) }
+                    let src_off = pick[r] * shard_len
+                    for b in 0..shard_len {
+                        out[dst_off + b] = out[dst_off + b] ^ mul_row[shards_flat[src_off + b].to_u64()]
+                    }
+                }
+            }
+        }
+        true
+}
+
+/// Adaptive FEC parity count based on frame shard count `k` and live peer loss rate (permille: 20 = 2.0%).
+pub fn compute_fec_shards(k: u64, loss_permille: u32) -> u64 {
+    if k == 0 { return 0 }
+    let (pct, min_m): (u64, u64) = if loss_permille <= 5 {
+        (20, 2)
+    } else if loss_permille <= 25 {
+        (32, 3)
+    } else {
+        (45, 4)
+    }
+    let raw = (k * pct + 99) / 100
+    let m = if raw < min_m { min_m } else { raw }
+    if m > UDP_MAX_FEC_SHARDS { UDP_MAX_FEC_SHARDS } else { m }
+}
+
+/// Encodes one 28-byte `BDU1` UDP video shard header + payload into `dst`.
+pub fn encode_udp_shard(
+    mut dst: std.bytes.Bytes,
+    token: u32,
+    flags: u8,
+    k: u8,
+    m: u8,
+    frame_id: u32,
+    aead_seq: u32,
+    total_len: u32,
+    shard_idx: u16,
+    shard_data: [u8],
+) {
+    dst.clear()
+    dst.push_byte(UDP_MAGIC_0)
+    dst.push_byte(UDP_MAGIC_1)
+    dst.push_byte(UDP_MAGIC_2)
+    dst.push_byte(UDP_MAGIC_3)
+    dst.push_u32_le(token)
+    dst.push_byte(UDP_KIND_SHARD)
+    dst.push_byte(flags)
+    dst.push_byte(k)
+    dst.push_byte(m)
+    dst.push_u32_le(frame_id)
+    dst.push_u32_le(aead_seq)
+    dst.push_u32_le(total_len)
+    dst.push_u16_le(shard_idx)
+    dst.push_u16_le(shard_data.len.to_u16())
+    dst.push_bytes(shard_data)
+}

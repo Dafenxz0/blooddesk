@@ -9,7 +9,12 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <unistd.h>
 #include <sys/stat.h>
+#include <sys/socket.h>
+#include <netinet/in.h>
 #if defined(__linux__) && defined(__GLIBC__)
 #include <malloc.h>
 #endif
@@ -556,6 +561,77 @@ int32_t bd_gui_run(int32_t auto_wan) {
 void bd_win_trim_memory(void) {}
 
 #endif
+
+// ---- Non-blocking IPv4 UDP video transport (shared Linux + macOS POSIX) ----
+static int g_udp_fd = -1;
+
+void bd_udp_close(void) {
+    if (g_udp_fd >= 0) {
+        close(g_udp_fd);
+        g_udp_fd = -1;
+    }
+}
+
+int32_t bd_udp_open(uint16_t port) {
+    bd_udp_close();
+    int fd = socket(AF_INET, SOCK_DGRAM, 0);
+    if (fd < 0) return -1;
+    int fl = fcntl(fd, F_GETFL, 0);
+    if (fl >= 0) fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+    int buf_sz = 2 * 1024 * 1024;
+    setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &buf_sz, sizeof(buf_sz));
+    setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &buf_sz, sizeof(buf_sz));
+
+    struct sockaddr_in sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sin_family = AF_INET;
+    sa.sin_addr.s_addr = htonl(INADDR_ANY);
+    sa.sin_port = htons(port);
+    if (bind(fd, (struct sockaddr *)&sa, sizeof(sa)) != 0) {
+        if (port != 0) {
+            sa.sin_port = 0;
+            if (bind(fd, (struct sockaddr *)&sa, sizeof(sa)) != 0) {
+                close(fd);
+                return -2;
+            }
+        } else {
+            close(fd);
+            return -2;
+        }
+    }
+    socklen_t slen = sizeof(sa);
+    if (getsockname(fd, (struct sockaddr *)&sa, &slen) != 0) {
+        close(fd);
+        return -3;
+    }
+    g_udp_fd = fd;
+    return (int32_t)ntohs(sa.sin_port);
+}
+
+int32_t bd_udp_send(uint32_t dst_ip_be, uint16_t dst_port, const uint8_t *data, size_t len) {
+    if (g_udp_fd < 0 || !data || len == 0) return -1;
+    struct sockaddr_in sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sin_family = AF_INET;
+    sa.sin_addr.s_addr = dst_ip_be;
+    sa.sin_port = htons(dst_port);
+    ssize_t rc = sendto(g_udp_fd, data, len, 0, (const struct sockaddr *)&sa, sizeof(sa));
+    return rc >= 0 ? (int32_t)rc : -1;
+}
+
+int32_t bd_udp_recv(uint8_t *dst, size_t cap, uint32_t *out_ip_be, uint16_t *out_port) {
+    if (g_udp_fd < 0 || !dst || cap == 0) return -1;
+    struct sockaddr_in from;
+    socklen_t flen = sizeof(from);
+    ssize_t rc = recvfrom(g_udp_fd, dst, cap, 0, (struct sockaddr *)&from, &flen);
+    if (rc < 0) {
+        if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) return 0;
+        return -1;
+    }
+    if (out_ip_be) *out_ip_be = from.sin_addr.s_addr;
+    if (out_port)  *out_port  = ntohs(from.sin_port);
+    return (int32_t)rc;
+}
 
 // Linux desktop v1 uses a private, single-write pipe, separate from console logs.
 #include <fcntl.h>

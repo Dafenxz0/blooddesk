@@ -20,22 +20,22 @@
 #define DWMWA_USE_IMMERSIVE_DARK_MODE 20
 #endif
 
-// ---- Darkroom Editorial Palette (A24 cinema obsidian + single disciplined crimson accent) ----
-#define C_BG          0x08090Du
-#define C_SIDEBAR     0x0E1016u
-#define C_SURFACE     0x141720u
-#define C_SURFACE_HI  0x1B1F2Cu
-#define C_SURFACE_PR  0x222736u
-#define C_BORDER      0x1E222Fu
-#define C_BORDER_HI   0x2F3548u
-#define C_TEXT        0xF4F5F8u
-#define C_SEC         0x969EB0u
-#define C_MUTED       0x626A7Du
+// ---- Quiet Obsidian Graphite Ramp + Single Blood Crimson Accent (unslop darkroom craft) ----
+#define C_BG          0x0B0C0Eu
+#define C_SIDEBAR     0x111216u
+#define C_SURFACE     0x171920u
+#define C_SURFACE_HI  0x1E2029u
+#define C_SURFACE_PR  0x252833u
+#define C_BORDER      0x21232Cu
+#define C_BORDER_HI   0x313441u
+#define C_TEXT        0xF2F3F5u
+#define C_SEC         0x9B9FABu
+#define C_MUTED       0x666A77u
 #define C_CRIMSON     0xD9143Au
-#define C_CRIMSON_HI  0xF0254Du
-#define C_CRIMSON_PR  0xB30D2Du
-#define C_EMERALD     0x10B981u
-#define C_AMBER       0xF59E0Bu
+#define C_CRIMSON_HI  0xEC2249u
+#define C_CRIMSON_PR  0xB30E2Eu
+#define C_EMERALD     0x22C55Eu
+#define C_AMBER       0xEAB308u
 
 #define ID_EDIT_REMOTE  1001
 #define ID_EDIT_PASS    1002
@@ -288,7 +288,7 @@ typedef struct {
     WNDPROC orig_pass_proc;
     HBRUSH edit_brush;
     HICON app_icon;
-    HFONT f_serif, f_h1, f_h2, f_body, f_small, f_mono, f_mono_sm, f_tiny;
+    HFONT f_serif, f_serif_it, f_h1, f_h2, f_body, f_small, f_mono, f_mono_sm, f_tiny;
     float dpi;
 
     HDC mem_dc;
@@ -383,21 +383,6 @@ static void fill_rect(int x, int y, int rw, int rh, uint32_t col) {
     }
 }
 
-// Subtle vertical darkroom crimson sheen at top of left panel (editorial cinema depth, zero neon glow).
-static void fill_crimson_sheen(int x, int y, int rw, int rh) {
-    int x0 = x < 0 ? 0 : x;
-    int y0 = y < 0 ? 0 : y;
-    int x1 = x + rw > g_app.w ? g_app.w : x + rw;
-    int y1 = y + rh > g_app.h ? g_app.h : y + rh;
-    float inv_h = rh > 0 ? (1.0f / (float)rh) : 0.0f;
-    for (int py = y0; py < y1; py++) {
-        float t = 1.0f - ((float)(py - y) * inv_h);
-        float a = t * t * 0.14f;
-        uint32_t *row = g_app.px + (size_t)py * (size_t)g_app.w;
-        for (int px = x0; px < x1; px++) blend_px(&row[px], C_CRIMSON, a);
-    }
-}
-
 static void fill_round_rect(int x, int y, int rw, int rh, float rad, uint32_t fill, uint32_t border) {
     if (rw <= 0 || rh <= 0) return;
     int x0 = x - 1 < 0 ? 0 : x - 1;
@@ -461,44 +446,34 @@ static void fill_circle(float cx, float cy, float rad, uint32_t col) {
     }
 }
 
-// Crimson optical corner brackets framing the QR scanner centerpiece.
-static void draw_qr_reticle(int x, int y, int sz, int arm, int th, uint32_t col) {
-    fill_rect(x, y, arm, th, col);
-    fill_rect(x, y, th, arm, col);
-    fill_rect(x + sz - arm, y, arm, th, col);
-    fill_rect(x + sz - th, y, th, arm, col);
-    fill_rect(x, y + sz - th, arm, th, col);
-    fill_rect(x, y + sz - arm, th, arm, col);
-    fill_rect(x + sz - arm, y + sz - th, arm, th, col);
-    fill_rect(x + sz - th, y + sz - arm, th, arm, col);
+// Real anti-aliased toggle switch (replaces clunky ASCII circle buttons).
+static void draw_toggle_switch(int x, int y, int on, ActionId id) {
+    int tw = dp(36), th = dp(20);
+    int hov = (g_app.hover_id == id);
+    uint32_t track = on ? (hov ? C_CRIMSON_HI : C_CRIMSON) : (hov ? C_SURFACE_PR : C_SURFACE_HI);
+    uint32_t border = on ? track : C_BORDER_HI;
+    fill_round_rect(x, y, tw, th, (float)th * 0.5f, track, border);
+    float kr = (float)dp(7);
+    float kx = on ? (float)(x + tw - dp(10)) : (float)(x + dp(10));
+    float ky = (float)(y + th / 2);
+    fill_circle(kx, ky, kr, 0xF7F7F8u);
 }
 
-static void draw_brand_mark(int x, int y, int sz) {
-    fill_round_rect(x, y, sz, sz, (float)sz * 0.25f, 0x0A0B0Fu, C_BORDER_HI);
-    float cx = (float)x + (float)sz * 0.5f;
-    float cy = (float)y + (float)sz * 0.58f;
-    float r = (float)sz * 0.26f;
-    float tip_y = (float)y + (float)sz * 0.16f;
-    int gap = sz >= 26 ? 1 : 0;
-    for (int py = y + 2; py < y + sz - 2; py++) {
-        float fy = (float)py + 0.5f;
-        uint32_t *row = g_app.px + (size_t)py * (size_t)g_app.w;
-        for (int px = x + 2; px < x + sz - 2; px++) {
-            float fx = (float)px + 0.5f;
-            int in_drop = 0;
-            if (fy >= cy) {
-                float dx = fx - cx, dy = fy - cy;
-                if (dx * dx + dy * dy <= r * r) in_drop = 1;
-            } else if (fy >= tip_y) {
-                float t = (fy - tip_y) / (cy - tip_y);
-                if (fabsf(fx - cx) <= r * t) in_drop = 1;
-            }
-            if (!in_drop) continue;
-            if (gap && (fabsf(fx - cx) < 1.05f || fabsf(fy - cy) < 1.05f)) continue;
-            uint32_t c = (fx >= cx && fy < cy) ? 0xFF3358u : ((fx < cx && fy >= cy) ? 0x9E0D2Au : C_CRIMSON);
-            row[px] = rgb_to_bgra(c, 255);
-        }
-    }
+// Editorial BloodDesk serif wordmark: Crimson Italic "Blood" + Warm Ivory Roman "Desk".
+static void draw_wordmark(int x, int y, int h) {
+    SetBkMode(g_app.mem_dc, TRANSPARENT);
+    HFONT old = (HFONT)SelectObject(g_app.mem_dc, g_app.f_serif_it);
+    SIZE sz_b = {0, 0};
+    GetTextExtentPoint32W(g_app.mem_dc, L"Blood", 5, &sz_b);
+    SetTextColor(g_app.mem_dc, rgb_to_cref(0xE81C44u));
+    RECT rb = { x, y, x + sz_b.cx + dp(6), y + h };
+    DrawTextW(g_app.mem_dc, L"Blood", 5, &rb, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+
+    SelectObject(g_app.mem_dc, g_app.f_serif);
+    SetTextColor(g_app.mem_dc, rgb_to_cref(C_TEXT));
+    RECT rd = { x + sz_b.cx + dp(1), y, x + sz_b.cx + dp(96), y + h };
+    DrawTextW(g_app.mem_dc, L"Desk", 4, &rd, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    SelectObject(g_app.mem_dc, old);
 }
 
 static HICON create_brand_icon(int sz) {
@@ -1299,23 +1274,21 @@ static void layout_edit_controls(void) {
     GetClientRect(g_app.hwnd, &cr);
     int W = cr.right;
     if (W < dp(420)) return;
-    int sb_w = dp(328);
-    int mx = sb_w + dp(32);
-    int mw = W - mx - dp(32);
+    int sb_w = dp(312);
+    int mx = sb_w + dp(28);
+    int mw = W - mx - dp(28);
 
     if (g_app.edit_remote) {
-        int btn_w = dp(112);
+        int btn_w = dp(104);
         int inp_w = mw - btn_w - dp(12);
         if (inp_w < dp(120)) inp_w = dp(120);
-        MoveWindow(g_app.edit_remote, mx + dp(14), dp(80), inp_w - dp(28), dp(24), TRUE);
+        MoveWindow(g_app.edit_remote, mx + dp(12), dp(72), inp_w - dp(24), dp(22), TRUE);
     }
     if (g_app.edit_pass) {
-        int ux = mx + dp(16);
-        int uw = mw - dp(32);
-        int right_btns = g_app.has_unattended ? dp(166) : dp(96);
-        int pw = uw - right_btns - dp(10);
+        int right_btns = g_app.has_unattended ? dp(156) : dp(88);
+        int pw = mw - right_btns - dp(12);
         if (pw < dp(100)) pw = dp(100);
-        MoveWindow(g_app.edit_pass, ux + dp(12), dp(196), pw - dp(24), dp(22), TRUE);
+        MoveWindow(g_app.edit_pass, mx + dp(12), dp(212), pw - dp(24), dp(20), TRUE);
     }
 }
 
@@ -1328,19 +1301,16 @@ static void paint_app(HDC hdc) {
     g_app.hit_count = 0;
     const LangPack *lp = L();
 
-    int sb_w = dp(328);
+    int sb_w = dp(312);
     fill_rect(0, 0, W, H, C_BG);
     fill_rect(0, 0, sb_w, H, C_SIDEBAR);
-    fill_crimson_sheen(0, 0, sb_w, dp(148));
-    fill_rect(0, 0, sb_w, dp(2), C_CRIMSON);
     fill_rect(sb_w, 0, 1, H, C_BORDER);
 
-    // ==================== LEFT PANEL: THIS PC (A24 DARKROOM QR CENTERPIECE) ====================
-    int sx = dp(28);
-    int sw = sb_w - dp(56);
+    // ==================== LEFT PANEL: THIS PC (QUIET DARKROOM QR INSTRUMENT) ====================
+    int sx = dp(24);
+    int sw = sb_w - dp(48);
 
-    draw_brand_mark(sx, dp(24), dp(28));
-    draw_text_utf8("BloodDesk", sx + dp(38), dp(22), dp(134), dp(32), g_app.f_serif, C_TEXT, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    draw_wordmark(sx, dp(20), dp(28));
 
     int has_ts = g_app.ts_ip[0] != '\0';
     uint32_t dot_c = g_app.viewer_connected ? C_CRIMSON_HI
@@ -1349,19 +1319,18 @@ static void paint_app(HDC hdc) {
         : (has_ts && !g_app.wan_ready ? lp->st_ts
         : (g_app.wan_ready ? lp->st_online : (g_app.wan_connecting ? lp->st_conn : lp->st_ready)));
 
-    int pill_w = dp(112);
-    int pill_x = sx + sw - pill_w;
-    fill_circle((float)(pill_x + dp(6)), (float)dp(38), (float)dp(3.5f), dot_c);
-    draw_text_utf8(st_txt, pill_x + dp(16), dp(26), pill_w - dp(16), dp(24), g_app.f_small, C_SEC, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    int st_w = dp(104);
+    int st_x = sx + sw - st_w;
+    fill_circle((float)(st_x + dp(5)), (float)dp(34), (float)dp(3.5f), dot_c);
+    draw_text_utf8(st_txt, st_x + dp(14), dp(22), st_w - dp(14), dp(24), g_app.f_small, C_SEC, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 
-    // Crisp 202x202 QR centerpiece framed by crimson optical corner reticles
-    int qr_box = dp(202);
+    // Crisp pure-white QR centerpiece (zero HUD corner brackets, zero glow)
+    int qr_box = dp(188);
     int qr_x = sx + (sw - qr_box) / 2;
-    int qr_y = dp(74);
-    draw_qr_reticle(qr_x - dp(6), qr_y - dp(6), qr_box + dp(12), dp(16), dp(2), C_CRIMSON);
-    fill_round_rect(qr_x, qr_y, qr_box, qr_box, (float)dp(14), 0xF5F6F8u, C_BORDER_HI);
+    int qr_y = dp(68);
+    fill_round_rect(qr_x, qr_y, qr_box, qr_box, (float)dp(10), 0xF7F7F8u, C_BORDER_HI);
     if (g_app.qr_size > 0) {
-        int quiet_pad = dp(14);
+        int quiet_pad = dp(12);
         int inner = qr_box - quiet_pad * 2;
         int mod_px = inner / g_app.qr_size;
         if (mod_px < 1) mod_px = 1;
@@ -1371,7 +1340,7 @@ static void paint_app(HDC hdc) {
         for (int r = 0; r < g_app.qr_size; r++) {
             for (int c = 0; c < g_app.qr_size; c++) {
                 if (g_app.qr_mods[r * g_app.qr_size + c]) {
-                    fill_rect(ox + c * mod_px, oy + r * mod_px, mod_px, mod_px, 0x08090Du);
+                    fill_rect(ox + c * mod_px, oy + r * mod_px, mod_px, mod_px, 0x0B0C0Eu);
                 }
             }
         }
@@ -1379,122 +1348,114 @@ static void paint_app(HDC hdc) {
         draw_text_utf8(lp->qr_loading, qr_x, qr_y, qr_box, qr_box, g_app.f_small, C_MUTED, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
     }
 
-    draw_text_utf8(lp->scan_hint, sx, qr_y + qr_box + dp(14), sw, dp(20), g_app.f_small, C_MUTED, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    draw_text_utf8(lp->scan_hint, sx, qr_y + qr_box + dp(12), sw, dp(20), g_app.f_small, C_MUTED, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 
-    // Primary copy button
-    int copy_y = qr_y + qr_box + dp(44);
-    draw_button(sx, copy_y, sw, dp(42), lp->copy_code, ACT_COPY_CODE, 0, g_app.f_body);
+    // Full-width copy code control
+    int copy_y = qr_y + qr_box + dp(40);
+    draw_button(sx, copy_y, sw, dp(36), lp->copy_code, ACT_COPY_CODE, 0, g_app.f_body);
 
-    // Quiet bottom metadata: Persistent ID + PIN + 60/120 FPS switch
-    int meta_y = copy_y + dp(60);
+    // Structured tabular spec rows (strict 4px grid, aligned columns)
+    int meta_y = copy_y + dp(52);
     fill_rect(sx, meta_y, sw, 1, C_BORDER);
 
-    int r1_y = meta_y + dp(14);
-    draw_text_utf8("ID", sx, r1_y, dp(36), dp(26), g_app.f_small, C_MUTED, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-    draw_text_utf8(g_app.device_id[0] ? g_app.device_id : "--- --- ---", sx + dp(36), r1_y, sw - dp(36), dp(26),
+    int r1_y = meta_y + dp(12);
+    draw_text_utf8("ID", sx, r1_y, dp(48), dp(24), g_app.f_small, C_MUTED, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    draw_text_utf8(g_app.device_id[0] ? g_app.device_id : "--- --- ---", sx + dp(48), r1_y, sw - dp(48), dp(24),
         g_app.f_mono, (g_app.hover_id == ACT_COPY_ID) ? 0xFFFFFFu : C_TEXT, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
-    add_hit(sx, r1_y, sw, dp(26), ACT_COPY_ID);
+    add_hit(sx, r1_y, sw, dp(24), ACT_COPY_ID);
 
-    int r2_y = r1_y + dp(34);
-    draw_text_utf8("PIN", sx, r2_y, dp(36), dp(28), g_app.f_small, C_MUTED, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-    draw_text_utf8(g_app.pin[0] ? g_app.pin : "------", sx + dp(36), r2_y, sw - dp(104), dp(28),
+    int r2_y = r1_y + dp(32);
+    draw_text_utf8("PIN", sx, r2_y, dp(48), dp(24), g_app.f_small, C_MUTED, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    draw_text_utf8(g_app.pin[0] ? g_app.pin : "------", sx + dp(48), r2_y, sw - dp(112), dp(24),
         g_app.f_mono, C_TEXT, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
-    draw_button(sx + sw - dp(62), r2_y + dp(1), dp(62), dp(26), lp->new_pin, ACT_REGEN_PIN, 0, g_app.f_small);
+    draw_button(sx + sw - dp(56), r2_y, dp(56), dp(24), lp->new_pin, ACT_REGEN_PIN, 0, g_app.f_small);
 
-    int r3_y = r2_y + dp(38);
+    int r3_y = r2_y + dp(32);
     char fps_lbl[32];
-    snprintf(fps_lbl, sizeof(fps_lbl), "%d FPS", g_app.target_fps);
-    draw_text_utf8("Stream", sx, r3_y, dp(72), dp(26), g_app.f_small, C_MUTED, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-    draw_button(sx + sw - dp(76), r3_y, dp(76), dp(26), fps_lbl, ACT_TOGGLE_FPS,
+    snprintf(fps_lbl, sizeof(fps_lbl), "UDP \xC2\xB7 %d FPS", g_app.target_fps);
+    draw_text_utf8("Stream", sx, r3_y, dp(64), dp(24), g_app.f_small, C_MUTED, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    draw_button(sx + sw - dp(104), r3_y, dp(104), dp(24), fps_lbl, ACT_TOGGLE_FPS,
         g_app.target_fps >= 120 ? 1 : 0, g_app.f_small);
 
-    // ==================== RIGHT PANEL: CONNECT + UNATTENDED ACCESS + RECENTS ====================
-    int mx = sb_w + dp(32);
-    int mw = W - mx - dp(32);
+    // ==================== RIGHT PANEL: CONNECT + ACCESS + RECENTS ====================
+    int mx = sb_w + dp(28);
+    int mw = W - mx - dp(28);
 
-    // Header + 8-language switcher pill
-    draw_text_utf8(lp->connect_title, mx, dp(26), mw - dp(70), dp(28), g_app.f_h1, C_TEXT, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    // Header + compact language switcher
+    draw_text_utf8(lp->connect_title, mx, dp(22), mw - dp(68), dp(28), g_app.f_h1, C_TEXT, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
     char lang_lbl[16];
     snprintf(lang_lbl, sizeof(lang_lbl), "%s \xE2\x96\xBE", lp->code);
-    draw_button(mx + mw - dp(60), dp(24), dp(60), dp(30), lang_lbl, ACT_CYCLE_LANG, 0, g_app.f_small);
+    draw_button(mx + mw - dp(56), dp(22), dp(56), dp(28), lang_lbl, ACT_CYCLE_LANG, 0, g_app.f_small);
 
-    // Connect input bar + crimson CTA
-    int btn_w = dp(112);
+    // Primary connect input + single crimson CTA
+    int btn_w = dp(104);
     int inp_w = mw - btn_w - dp(12);
-    fill_round_rect(mx, dp(68), inp_w, dp(48), (float)dp(10), C_SURFACE, C_BORDER_HI);
-    draw_button(mx + inp_w + dp(12), dp(68), btn_w, dp(48), lp->connect_btn, ACT_CONNECT, 1, g_app.f_body);
+    fill_round_rect(mx, dp(64), inp_w, dp(40), (float)dp(8), C_SURFACE, C_BORDER_HI);
+    draw_button(mx + inp_w + dp(12), dp(64), btn_w, dp(40), lp->connect_btn, ACT_CONNECT, 1, g_app.f_body);
 
-    // ---- Unattended Persistent Access Card (AnyDesk-style + Tailscale P2P direct pill) ----
-    int uy = dp(136);
-    int uh = dp(148);
-    fill_round_rect(mx, uy, mw, uh, (float)dp(12), C_SIDEBAR, C_BORDER);
-
-    int ux = mx + dp(16);
-    int uw = mw - dp(32);
-    draw_text_utf8(lp->unatt_title, ux, uy + dp(14), uw - dp(90), dp(24), g_app.f_h2, C_TEXT, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-    // Status tag (emerald Active / muted Off)
-    int tag_w = dp(86);
-    fill_round_rect(ux + uw - tag_w, uy + dp(14), tag_w, dp(24), (float)dp(12),
-        g_app.has_unattended ? 0x0D3328u : C_SURFACE, g_app.has_unattended ? 0x196950u : C_BORDER);
-    draw_text_utf8(g_app.has_unattended ? lp->unatt_active : lp->unatt_off,
-        ux + uw - tag_w, uy + dp(14), tag_w, dp(24), g_app.f_tiny,
-        g_app.has_unattended ? 0x6EE7B7u : C_MUTED, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-
-    // Password field + Save (+ Clear if active)
-    int py = uy + dp(52);
-    int right_btns = g_app.has_unattended ? dp(166) : dp(96);
-    int pw = uw - right_btns - dp(10);
-    fill_round_rect(ux, py, pw, dp(38), (float)dp(8), C_SURFACE, C_BORDER_HI);
-    if (g_app.has_unattended) {
-        draw_button(ux + pw + dp(10), py, dp(88), dp(38), lp->save_btn, ACT_SAVE_PASS, 0, g_app.f_small);
-        draw_button(ux + pw + dp(104), py, dp(62), dp(38), lp->clear_btn, ACT_CLEAR_PASS, 2, g_app.f_small);
-    } else {
-        draw_button(ux + pw + dp(10), py, dp(96), dp(38), lp->save_btn, ACT_SAVE_PASS, 0, g_app.f_small);
-    }
-
-    // Auto-start with Windows toggle + optional Tailscale direct P2P pill
-    int ay = uy + dp(102);
-    char auto_txt[96];
-    snprintf(auto_txt, sizeof(auto_txt), "%s %s", g_app.autostart_on ? "\xE2\x9C\x93" : "\xE2\x97\x8B", lp->autostart_lbl);
-    int auto_w = has_ts ? dp(218) : uw;
-    draw_button(ux, ay, auto_w, dp(32), auto_txt, ACT_TOGGLE_AUTOSTART, g_app.autostart_on ? 3 : 0, g_app.f_small);
-
+    // Inline subtle session actions flush left under Connect (strict mx alignment)
+    int ql_y = dp(114);
+    draw_button(mx, ql_y, dp(128), dp(28), lp->open_web, ACT_OPEN_WEB, 0, g_app.f_small);
+    draw_button(mx + dp(136), ql_y, dp(112), dp(28), lp->copy_link, ACT_COPY_URL, 0, g_app.f_small);
     if (has_ts) {
-        int ts_x = ux + auto_w + dp(10);
-        int ts_w = uw - auto_w - dp(10);
-        char ts_btn[96];
-        snprintf(ts_btn, sizeof(ts_btn), "%s (%s)", lp->copy_ts, g_app.ts_ip);
-        draw_button(ts_x, ay, ts_w, dp(32), ts_btn, ACT_COPY_TS, 3, g_app.f_tiny);
+        char ts_btn[80];
+        snprintf(ts_btn, sizeof(ts_btn), "Tailscale (%s)", g_app.ts_ip);
+        draw_button(mx + dp(256), ql_y, mw - dp(256), dp(28), ts_btn, ACT_COPY_TS, 0, g_app.f_small);
     }
 
-    // ---- Recents list ----
-    int ry = uy + uh + dp(20);
+    // Hairline divider -> Flat Unattended Access section (zero nested card-inside-card)
+    fill_rect(mx, dp(156), mw, 1, C_BORDER);
+
+    int uy = dp(170);
+    draw_text_utf8(lp->unatt_title, mx, uy, mw - dp(96), dp(24), g_app.f_h2, C_TEXT, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    draw_text_utf8(g_app.has_unattended ? lp->unatt_active : lp->unatt_off,
+        mx + mw - dp(96), uy, dp(96), dp(24), g_app.f_small,
+        g_app.has_unattended ? C_EMERALD : C_MUTED, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+
+    int py = dp(204);
+    int right_btns = g_app.has_unattended ? dp(156) : dp(88);
+    int pw = mw - right_btns - dp(12);
+    fill_round_rect(mx, py, pw, dp(36), (float)dp(8), C_SURFACE, C_BORDER_HI);
+    if (g_app.has_unattended) {
+        draw_button(mx + pw + dp(12), py, dp(84), dp(36), lp->save_btn, ACT_SAVE_PASS, 0, g_app.f_small);
+        draw_button(mx + pw + dp(104), py, dp(52), dp(36), lp->clear_btn, ACT_CLEAR_PASS, 2, g_app.f_small);
+    } else {
+        draw_button(mx + pw + dp(12), py, dp(88), dp(36), lp->save_btn, ACT_SAVE_PASS, 0, g_app.f_small);
+    }
+
+    // Real toggle-switch row for Start with Windows
+    int ay = dp(252);
+    int auto_hov = (g_app.hover_id == ACT_TOGGLE_AUTOSTART);
+    if (auto_hov) fill_round_rect(mx - dp(8), ay, mw + dp(16), dp(32), (float)dp(8), C_SIDEBAR, C_SIDEBAR);
+    draw_text_utf8(lp->autostart_lbl, mx, ay, mw - dp(48), dp(32), g_app.f_body, C_SEC, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    draw_toggle_switch(mx + mw - dp(36), ay + dp(6), g_app.autostart_on, ACT_TOGGLE_AUTOSTART);
+    add_hit(mx, ay, mw, dp(32), ACT_TOGGLE_AUTOSTART);
+
+    // Hairline divider -> Recents section
+    fill_rect(mx, dp(296), mw, 1, C_BORDER);
+
+    int ry = dp(310);
     draw_text_utf8(lp->recents_title, mx, ry, mw, dp(24), g_app.f_h2, C_SEC, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
-    int cy = ry + dp(32);
+    int cy = dp(342);
     if (g_app.recent_count == 0) {
-        draw_text_utf8(lp->recents_empty, mx, cy + dp(6), mw, dp(24), g_app.f_body, C_MUTED, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        draw_text_utf8(lp->recents_empty, mx, cy + dp(4), mw, dp(24), g_app.f_body, C_MUTED, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
     } else {
-        for (int i = 0; i < g_app.recent_count && cy + dp(52) < H - dp(62); i++) {
+        for (int i = 0; i < g_app.recent_count && cy + dp(44) <= H - dp(20); i++) {
             int row_hov = (g_app.hover_id == (ActionId)(ACT_RECENT_BASE + i));
-            fill_round_rect(mx, cy, mw, dp(50), (float)dp(10), row_hov ? C_SURFACE : C_SIDEBAR, C_BORDER);
-            draw_text_utf8(g_app.recents[i].label, mx + dp(14), cy + dp(6), mw - dp(176), dp(20), g_app.f_body, C_TEXT, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-            draw_text_utf8(g_app.recents[i].code, mx + dp(14), cy + dp(26), mw - dp(176), dp(18), g_app.f_mono_sm, C_MUTED, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-            draw_button(mx + mw - dp(138), cy + dp(9), dp(86), dp(32), lp->connect_btn, (ActionId)(ACT_RECENT_BASE + i), 1, g_app.f_small);
-            draw_button(mx + mw - dp(44), cy + dp(9), dp(34), dp(32), "\xC3\x97", (ActionId)(ACT_RECENT_DEL_BASE + i), 0, g_app.f_body);
-            cy += dp(58);
+            fill_round_rect(mx, cy, mw, dp(42), (float)dp(8), row_hov ? C_SURFACE : C_SIDEBAR, C_BORDER);
+            draw_text_utf8(g_app.recents[i].code, mx + dp(12), cy, mw - dp(148), dp(42), g_app.f_mono_sm, C_TEXT, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+            draw_button(mx + mw - dp(124), cy + dp(7), dp(80), dp(28), lp->connect_btn, (ActionId)(ACT_RECENT_BASE + i), 0, g_app.f_small);
+            draw_button(mx + mw - dp(36), cy + dp(7), dp(28), dp(28), "\xC3\x97", (ActionId)(ACT_RECENT_DEL_BASE + i), 2, g_app.f_body);
+            cy += dp(48);
         }
     }
 
-    // Quiet bottom-right web viewer links
-    int foot_y = H - dp(48);
-    draw_button(mx + mw - dp(274), foot_y, dp(136), dp(32), lp->open_web, ACT_OPEN_WEB, 2, g_app.f_small);
-    draw_button(mx + mw - dp(130), foot_y, dp(130), dp(32), lp->copy_link, ACT_COPY_URL, 2, g_app.f_small);
-
     if (g_app.toast_msg[0]) {
-        int tw = dp(240), th = dp(32);
-        fill_round_rect(mx, foot_y, tw, th, (float)dp(8), C_SURFACE_HI, C_BORDER_HI);
-        draw_text_utf8(g_app.toast_msg, mx + dp(10), foot_y, tw - dp(20), th, g_app.f_small, C_TEXT, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        int tw = dp(248), th = dp(30);
+        int ty = H - dp(44);
+        fill_round_rect(mx, ty, tw, th, (float)dp(8), C_SURFACE_HI, C_BORDER_HI);
+        draw_text_utf8(g_app.toast_msg, mx + dp(12), ty, tw - dp(24), th, g_app.f_small, C_TEXT, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
     }
 
     BitBlt(hdc, 0, 0, W, H, g_app.mem_dc, 0, 0, SRCCOPY);
@@ -1608,8 +1569,8 @@ static LRESULT CALLBACK gui_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         case WM_GETMINMAXINFO: {
             MINMAXINFO *mm = (MINMAXINFO *)lp;
-            mm->ptMinTrackSize.x = dp(820);
-            mm->ptMinTrackSize.y = dp(560);
+            mm->ptMinTrackSize.x = dp(760);
+            mm->ptMinTrackSize.y = dp(476);
             return 0;
         }
         case WM_CTLCOLOREDIT: {
@@ -1691,13 +1652,15 @@ int32_t bd_gui_run(int32_t auto_wan) {
     gen_random_pin(g_app.pin);
     load_recents();
 
-    g_app.f_serif   = make_font(L"Georgia", 19, FW_NORMAL);
+    g_app.f_serif   = make_font(L"Georgia", 21, FW_NORMAL);
+    g_app.f_serif_it = CreateFontW(-dp(21), 0, 0, 0, FW_NORMAL, TRUE, FALSE, FALSE,
+        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Georgia");
     g_app.f_h1      = make_font(L"Segoe UI", 18, FW_SEMIBOLD);
-    g_app.f_h2      = make_font(L"Segoe UI", 14, FW_SEMIBOLD);
+    g_app.f_h2      = make_font(L"Segoe UI", 13, FW_SEMIBOLD);
     g_app.f_body    = make_font(L"Segoe UI", 13, FW_NORMAL);
     g_app.f_small   = make_font(L"Segoe UI", 12, FW_NORMAL);
     g_app.f_tiny    = make_font(L"Segoe UI", 11, FW_SEMIBOLD);
-    g_app.f_mono    = make_font(L"Consolas", 15, FW_BOLD);
+    g_app.f_mono    = make_font(L"Consolas", 14, FW_BOLD);
     g_app.f_mono_sm = make_font(L"Consolas", 12, FW_NORMAL);
     g_app.edit_brush = CreateSolidBrush(rgb_to_cref(C_SURFACE));
 
@@ -1711,7 +1674,7 @@ int32_t bd_gui_run(int32_t auto_wan) {
     RegisterClassExW(&wc);
 
     int sw = GetSystemMetrics(SM_CXSCREEN), sh = GetSystemMetrics(SM_CYSCREEN);
-    int ww = dp(920), wh = dp(596);
+    int ww = dp(824), wh = dp(516);
     g_app.hwnd = CreateWindowExW(
         0, wc.lpszClassName, L"BloodDesk",
         WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
@@ -1768,7 +1731,7 @@ int32_t bd_gui_run(int32_t auto_wan) {
     if (g_app.dib) DeleteObject(g_app.dib);
     if (g_app.mem_dc) DeleteDC(g_app.mem_dc);
     DeleteObject(g_app.edit_brush);
-    DeleteObject(g_app.f_serif); DeleteObject(g_app.f_h1); DeleteObject(g_app.f_h2);
+    DeleteObject(g_app.f_serif); DeleteObject(g_app.f_serif_it); DeleteObject(g_app.f_h1); DeleteObject(g_app.f_h2);
     DeleteObject(g_app.f_body); DeleteObject(g_app.f_small); DeleteObject(g_app.f_tiny);
     DeleteObject(g_app.f_mono); DeleteObject(g_app.f_mono_sm);
     return 0;

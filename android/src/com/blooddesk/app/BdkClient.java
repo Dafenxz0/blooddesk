@@ -4,14 +4,22 @@ import java.io.BufferedInputStream;
 import java.io.DataInputStream;
 import java.io.IOException;
 import java.io.OutputStream;
+import java.net.DatagramPacket;
+import java.net.DatagramSocket;
 import java.net.InetSocketAddress;
 import java.net.Socket;
+import java.net.SocketTimeoutException;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.SecureRandom;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.Iterator;
+import java.util.Map;
+import java.util.TreeMap;
 import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.zip.DataFormatException;
 import java.util.zip.Inflater;
 import javax.net.ssl.SNIHostName;
@@ -39,6 +47,7 @@ public final class BdkClient {
     public static final int KIND_ENCRYPTED_FRAME = 15;
     public static final int KIND_MONITOR_INFO = 16;
     public static final int KIND_AUDIO_FRAME = 17;
+    public static final int KIND_UDP_INFO = 18;
     public static final int KIND_MOUSE_MOVE = 20;
     public static final int KIND_MOUSE_BUTTON = 21;
     public static final int KIND_MOUSE_WHEEL = 22;
@@ -48,8 +57,13 @@ public final class BdkClient {
     public static final int KIND_SET_QUALITY = 26;
     public static final int KIND_SWITCH_MONITOR = 27;
     public static final int KIND_SET_AUDIO = 28;
+    public static final int KIND_KEY_REQ = 29;
     public static final int KIND_PING = 40;
     public static final int KIND_PONG = 41;
+
+    public interface UdpEndpointHook {
+        InetSocketAddress resolve(String host, int hostUdpPort);
+    }
 
     public static final int QUALITY_RAW = 0;
     public static final int QUALITY_HD = 1;
@@ -126,6 +140,23 @@ public final class BdkClient {
     private byte[] lastChallengeNonce;
     private byte[] lastHostX25519Pk;
     private String lastChallengeSalt = "";
+    private volatile boolean disableUdp;
+    private volatile UdpEndpointHook udpEndpointHook;
+    private volatile DatagramSocket udpSocket;
+    private Thread udpThread;
+    private volatile boolean udpActive;
+    private final AtomicInteger udpFramesStat = new AtomicInteger(0);
+    private final AtomicLong udpBytesStat = new AtomicLong(0);
+    private final AtomicInteger fecRecoveredFrames = new AtomicInteger(0);
+    private final AtomicLong udpShardsRecv = new AtomicLong(0);
+    private final AtomicLong udpShardsExpected = new AtomicLong(0);
+
+    public void setDisableUdp(boolean disable) { this.disableUdp = disable; }
+    public void setUdpEndpointHook(UdpEndpointHook hook) { this.udpEndpointHook = hook; }
+    public boolean isUdpActive() { return udpActive; }
+    public int getFecRecoveredFrames() { return fecRecoveredFrames.get(); }
+    public long getUdpShardsReceived() { return udpShardsRecv.get(); }
+    public long getUdpShardsExpected() { return udpShardsExpected.get(); }
 
     public BdkClient(Listener listener) {
         this.listener = listener;
@@ -207,6 +238,7 @@ public final class BdkClient {
 
     private void closeTransport() {
         running = false;
+        udpActive = false;
         e2eeSession = null;
         pendingE2eePin = null;
         pendingE2eePass = null;
@@ -214,6 +246,15 @@ public final class BdkClient {
         lastHostX25519Pk = null;
         txQueue.clear();
         pendingMove = null;
+        DatagramSocket us = udpSocket;
+        udpSocket = null;
+        if (udpThread != null) {
+            udpThread.interrupt();
+            udpThread = null;
+        }
+        if (us != null) {
+            try { us.close(); } catch (Exception ignored) {}
+        }
         Socket s = socket;
         socket = null;
         out = null;
@@ -505,6 +546,12 @@ public final class BdkClient {
                     }
                 } else if (kind == KIND_MONITOR_INFO && plen >= 2) {
                     if (listener != null) listener.onMonitorInfo(data[16] & 0xFF, data[17] & 0xFF);
+                } else if (kind == KIND_UDP_INFO && plen >= 6 && !disableUdp && !tls) {
+                    int uport = getU16LE(data, 16);
+                    int utoken = getU32LE(data, 18);
+                    if (uport > 0 && utoken != 0) {
+                        startUdpReceiver(host, uport, utoken);
+                    }
                 } else if (kind == KIND_AUDIO_FRAME && plen >= 5) {
                     decodeAdpcmFrame(data, 16, plen);
                 } else if (kind == KIND_CLIPBOARD) {
@@ -556,8 +603,10 @@ public final class BdkClient {
                     sendPing();
                 }
                 if (now - statStart >= 1_000_000_000L) {
-                    int kbps = (int) Math.round(bytesRx / 1024.0);
-                    if (listener != null) listener.onStats(frames, kbps, lastRttMs, lastDirty, lastDecodeUs);
+                    int totalFrames = frames + udpFramesStat.getAndSet(0);
+                    long totalBytes = bytesRx + udpBytesStat.getAndSet(0);
+                    int kbps = (int) Math.round(totalBytes / 1024.0);
+                    if (listener != null) listener.onStats(totalFrames, kbps, lastRttMs, lastDirty, lastDecodeUs);
                     frames = 0;
                     bytesRx = 0;
                     statStart = now;
@@ -572,6 +621,221 @@ public final class BdkClient {
             closeTransport();
             if (notify && listener != null) listener.onDisconnected(reason);
         }
+    }
+
+    private static final class UdpFrameSlot {
+        final int frameId;
+        final int k;
+        final int m;
+        final int aeadSeq;
+        final int totalLen;
+        final int shardLen;
+        final boolean isKey;
+        final byte[][] shards;
+        final long firstSeenNs;
+        int received;
+        int dataReceived;
+        boolean accounted;
+        boolean decoded;
+        byte[] h264Bdk;
+
+        UdpFrameSlot(int frameId, int k, int m, int aeadSeq, int totalLen, int shardLen, boolean isKey, long nowNs) {
+            this.frameId = frameId;
+            this.k = k;
+            this.m = m;
+            this.aeadSeq = aeadSeq;
+            this.totalLen = totalLen;
+            this.shardLen = shardLen;
+            this.isKey = isKey;
+            this.shards = new byte[k + m][];
+            this.firstSeenNs = nowNs;
+        }
+    }
+
+    private void startUdpReceiver(final String host, final int hostUdpPort, final int token) {
+        if (udpThread != null) return;
+        udpThread = new Thread(() -> {
+            DatagramSocket ds = null;
+            try {
+                ds = new DatagramSocket();
+                ds.setReceiveBufferSize(2 * 1024 * 1024);
+                ds.setSendBufferSize(512 * 1024);
+                ds.setSoTimeout(20);
+                udpSocket = ds;
+
+                UdpEndpointHook hook = udpEndpointHook;
+                InetSocketAddress target = (hook != null)
+                        ? hook.resolve(host, hostUdpPort)
+                        : new InetSocketAddress(host, hostUdpPort);
+
+                byte[] hello = new byte[12];
+                hello[0] = 'B'; hello[1] = 'D'; hello[2] = 'U'; hello[3] = '1';
+                putU32LE(hello, 4, token);
+                hello[8] = 0; // UDP_KIND_HELLO
+                DatagramPacket helloPkt = new DatagramPacket(hello, hello.length, target);
+                ds.send(helloPkt);
+                long lastHelloNs = System.nanoTime();
+
+                byte[] ackBuf = new byte[16];
+                ackBuf[0] = 'B'; ackBuf[1] = 'D'; ackBuf[2] = 'U'; ackBuf[3] = '1';
+                putU32LE(ackBuf, 4, token);
+                ackBuf[8] = 2; // UDP_KIND_ACK
+
+                byte[] rx = new byte[2048];
+                DatagramPacket pkt = new DatagramPacket(rx, rx.length);
+                TreeMap<Integer, UdpFrameSlot> window = new TreeMap<>();
+                int lastDeliveredId = 0;
+                long winExp = 0L;
+                long winRec = 0L;
+                int lossPermille = 0;
+                long lastKeyReqNs = 0L;
+
+                while (running) {
+                    long now = System.nanoTime();
+                    if (!udpActive && now - lastHelloNs >= 200_000_000L) {
+                        ds.send(helloPkt);
+                        lastHelloNs = now;
+                    }
+                    try {
+                        ds.receive(pkt);
+                        int n = pkt.getLength();
+                        if (n >= 28 && rx[0] == 'B' && rx[1] == 'D' && rx[2] == 'U' && rx[3] == '1') {
+                            int tok = getU32LE(rx, 4);
+                            int kind = rx[8] & 0xFF;
+                            if (tok == token && kind == 1) {
+                                udpActive = true;
+                                udpBytesStat.addAndGet(n);
+                                int flags = rx[9] & 0xFF;
+                                int k = rx[10] & 0xFF;
+                                int m = rx[11] & 0xFF;
+                                int frameId = getU32LE(rx, 12);
+                                int aeadSeq = getU32LE(rx, 16);
+                                int totalLen = getU32LE(rx, 20);
+                                int sidx = getU16LE(rx, 24);
+                                int slen = getU16LE(rx, 26);
+
+                                if (frameId > lastDeliveredId && k > 0 && k <= 96 && m <= 32
+                                        && sidx < k + m && slen > 0 && 28 + slen <= n) {
+                                    UdpFrameSlot slot = window.get(frameId);
+                                    if (slot == null) {
+                                        slot = new UdpFrameSlot(frameId, k, m, aeadSeq, totalLen, slen, (flags & 1) != 0, System.nanoTime());
+                                        window.put(frameId, slot);
+                                    }
+                                    if (slot.shards[sidx] == null) {
+                                        byte[] copy = new byte[slen];
+                                        System.arraycopy(rx, 28, copy, 0, slen);
+                                        slot.shards[sidx] = copy;
+                                        slot.received++;
+                                        if (sidx < k) slot.dataReceived++;
+                                        udpShardsRecv.incrementAndGet();
+                                    }
+                                    if (!slot.decoded && slot.received >= slot.k) {
+                                        boolean usedFec = (slot.dataReceived < slot.k);
+                                        byte[] ct = BdkFec.reconstruct(slot.shards, slot.k, slot.m, slot.shardLen, slot.totalLen);
+                                        BdkCrypto.AesGcmSession ch = e2eeSession;
+                                        if (ct != null && ch != null) {
+                                            try {
+                                                byte[] plain = ch.open(slot.aeadSeq & 0xFFFFFFFFL, ct, 0, ct.length);
+                                                if (plain != null && plain.length >= 16 && plain[0] == 'B' && plain[1] == 'D' && plain[2] == 'K' && plain[3] == '1') {
+                                                    slot.h264Bdk = plain;
+                                                    slot.decoded = true;
+                                                    if (usedFec) fecRecoveredFrames.incrementAndGet();
+                                                    // Send immediate UDP FrameAck with live measured shard loss rate!
+                                                    putU16LE(ackBuf, 10, lossPermille);
+                                                    putU32LE(ackBuf, 12, frameId);
+                                                    ds.send(new DatagramPacket(ackBuf, ackBuf.length, target));
+                                                }
+                                            } catch (Exception ignored) {}
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } catch (SocketTimeoutException ignored) {
+                    }
+
+                    // Flush ready frames in strict order (with 24 ms reorder grace for jittery WAN shards!).
+                    long flushNow = System.nanoTime();
+                    while (!window.isEmpty()) {
+                        Map.Entry<Integer, UdpFrameSlot> first = window.firstEntry();
+                        UdpFrameSlot s = first.getValue();
+                        boolean inOrder = (lastDeliveredId == 0) || (s.frameId == lastDeliveredId + 1);
+                        boolean ready = s.decoded && s.h264Bdk != null;
+                        boolean agedOut = (flushNow - s.firstSeenNs) > 24_000_000L;
+
+                        if (ready && (inOrder || s.isKey || agedOut)) {
+                            window.remove(first.getKey());
+                            if (!s.accounted) {
+                                s.accounted = true;
+                                int expShards = s.k + s.m;
+                                udpShardsExpected.addAndGet(expShards);
+                                winExp += expShards;
+                                winRec += Math.min(expShards, s.received);
+                                if (winExp >= 200) {
+                                    long lost = Math.max(0L, winExp - winRec);
+                                    lossPermille = (int) Math.min(500L, (lost * 1000L) / winExp);
+                                    winExp = 0L;
+                                    winRec = 0L;
+                                }
+                            }
+                            lastDeliveredId = s.frameId;
+                            int plen = getU32LE(s.h264Bdk, 12);
+                            if (16 + plen <= s.h264Bdk.length) {
+                                long t0 = System.nanoTime();
+                                boolean ok = decodeH264Frame(s.h264Bdk, 16, plen, listener);
+                                int decUs = (int) ((System.nanoTime() - t0) / 1000L);
+                                if (ok) {
+                                    udpFramesStat.incrementAndGet();
+                                    if (listener != null) listener.onFrameComplete(fbW, fbH, 1, decUs, s.totalLen);
+                                }
+                            }
+                        } else if (!ready && (agedOut || window.size() > 14)) {
+                            // Unrecoverable burst loss (>M parity shards): drop cleanly without freezing & ask for IDR!
+                            window.remove(first.getKey());
+                            int expShards = s.k + s.m;
+                            udpShardsExpected.addAndGet(expShards);
+                            winExp += expShards;
+                            winRec += Math.min(expShards, s.received);
+                            if (winExp >= 200) {
+                                long lost = Math.max(0L, winExp - winRec);
+                                lossPermille = (int) Math.min(500L, (lost * 1000L) / winExp);
+                                winExp = 0L;
+                                winRec = 0L;
+                            }
+                            lastDeliveredId = Math.max(lastDeliveredId, s.frameId);
+                            if (flushNow - lastKeyReqNs > 300_000_000L) {
+                                lastKeyReqNs = flushNow;
+                                byte[] kreq = new byte[12];
+                                kreq[0] = 'B'; kreq[1] = 'D'; kreq[2] = 'U'; kreq[3] = '1';
+                                putU32LE(kreq, 4, token);
+                                kreq[8] = 3; // UDP_KIND_KEY_REQ
+                                ds.send(new DatagramPacket(kreq, kreq.length, target));
+                                enqueueBdk(KIND_KEY_REQ, new byte[0]);
+                            }
+                        } else {
+                            break;
+                        }
+                    }
+                    // Prune any straggler frames older than 300 ms
+                    if (window.size() > 24) {
+                        Iterator<Map.Entry<Integer, UdpFrameSlot>> it = window.entrySet().iterator();
+                        while (window.size() > 16 && it.hasNext()) {
+                            it.next();
+                            it.remove();
+                        }
+                    }
+                }
+            } catch (Exception ignored) {
+            } finally {
+                if (ds != null) {
+                    try { ds.close(); } catch (Exception ignored) {}
+                }
+                udpSocket = null;
+                udpActive = false;
+            }
+        }, "blooddesk-udp-rx");
+        udpThread.setPriority(Thread.MAX_PRIORITY);
+        udpThread.start();
     }
 
     private void performWsHandshake(String host, int port, boolean tls, DataInputStream in, OutputStream out) throws Exception {

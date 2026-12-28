@@ -668,6 +668,18 @@ priv fn serve_ws_session(
     let h264_active: bool = false
     defer blooddesk.platform.DeskPlatform.h264_close()
     defer blooddesk.platform.DeskPlatform.audio_stop()
+    defer blooddesk.platform.DeskPlatform.udp_close()
+
+    let gf = blooddesk.fec.Gf256.new()
+    let udp_active = false
+    let udp_token: u32 = 0
+    let udp_peer_ip: u32 = 0
+    let udp_peer_port: u16 = 0
+    let udp_loss_permille: u32 = 0
+    let udp_rx: Vec<u8> = []
+    let udp_pkt = std.bytes.Bytes.with_capacity(1400)
+    let fec_parity: Vec<u8> = []
+    let udp_pad: Vec<u8> = []
 
     let force_h264_key: bool = true
     let h264_since_key: u32 = 0
@@ -875,6 +887,27 @@ priv fn serve_ws_session(
                                                 break
                                             }
                                             ctrl_seq += 1
+                                            // For E2EE native peers, advertise ephemeral UDP + RS-FEC video channel (0 HoL blocking!).
+                                            if e2ee_flag == 1 {
+                                                let uport = blooddesk.platform.DeskPlatform.udp_open(0)
+                                                if uport > 0 && uport <= 65_535 {
+                                                    let trnd = std.sys.Random.bytes(4) catch {
+                                                        std.os.Errno { .. } => []
+                                                    }
+                                                    if trnd.len() == 4 {
+                                                        udp_token = trnd[0].to_u32()
+                                                            | (trnd[1].to_u32() << 8)
+                                                            | (trnd[2].to_u32() << 16)
+                                                            | (trnd[3].to_u32() << 24)
+                                                        if udp_token == 0 { udp_token = 0x51a7b3d1 }
+                                                        let uinfo = std.bytes.Bytes.with_capacity(6)
+                                                        uinfo.push_u16_le(uport.to_u16())
+                                                        uinfo.push_u32_le(udp_token)
+                                                        let _ = send_ws_session_pkt(client, mut e2ee_ch, e2ee_aad.view_of(), .UdpInfo, 0, ctrl_seq, uinfo.view_of(), mut bdk_frame, mut enc_tmp, mut ws_out)
+                                                        ctrl_seq += 1
+                                                    }
+                                                }
+                                            }
                                             force_h264_key = true
                                             h264_since_key = 0
                                             force_keyframe_opt(mut enc_opt)
@@ -1055,6 +1088,11 @@ priv fn serve_ws_session(
                                             }
                                         }
                                     }
+                                    .KeyReq => {
+                                        if sess.can_receive_frames() {
+                                            force_h264_key = true
+                                        }
+                                    }
                                     .FileOffer => {
                                         if sess.can_inject_input() {
                                             let offer = try blooddesk.proto.decode_file_offer(pl)
@@ -1093,6 +1131,68 @@ priv fn serve_ws_session(
                         }
                     }
                     .Err(_) => break
+                }
+            }
+        }
+
+        // 1b. Drain incoming non-blocking UDP peer Hello / FrameAck / KeyReq datagrams (zero HoL!).
+        if alive && udp_token != 0 {
+            let udp_reads: u32 = 0
+            while udp_reads < 64 {
+                let (un, uip, upt) = blooddesk.platform.DeskPlatform.udp_recv(mut udp_rx)
+                if un <= 0 { break }
+                udp_reads += 1
+                if un >= 12
+                    && udp_rx[0] == blooddesk.fec.UDP_MAGIC_0
+                    && udp_rx[1] == blooddesk.fec.UDP_MAGIC_1
+                    && udp_rx[2] == blooddesk.fec.UDP_MAGIC_2
+                    && udp_rx[3] == blooddesk.fec.UDP_MAGIC_3
+                {
+                    let tok = udp_rx[4].to_u32()
+                        | (udp_rx[5].to_u32() << 8)
+                        | (udp_rx[6].to_u32() << 16)
+                        | (udp_rx[7].to_u32() << 24)
+                    if tok == udp_token {
+                        let ukind = udp_rx[8]
+                        last_rx_ns = std.perf.now_ns()
+                        if ukind == blooddesk.fec.UDP_KIND_HELLO {
+                            udp_peer_ip = uip
+                            udp_peer_port = upt
+                            if !udp_active {
+                                udp_active = true
+                                force_h264_key = true
+                                h264_since_key = 0
+                            }
+                        } else if ukind == blooddesk.fec.UDP_KIND_ACK && un >= 16 {
+                            let loss_pm = udp_rx[10].to_u32() | (udp_rx[11].to_u32() << 8)
+                            let ack_id = udp_rx[12].to_u32()
+                                | (udp_rx[13].to_u32() << 8)
+                                | (udp_rx[14].to_u32() << 16)
+                                | (udp_rx[15].to_u32() << 24)
+                            udp_loss_permille = (udp_loss_permille * 3 + loss_pm) / 4
+                            if ack_id > acked_video_id {
+                                acked_video_id = ack_id
+                                let now_ack = std.perf.now_ns()
+                                let slot_ts = send_ts[(ack_id & 31).to_u64()]
+                                let ref_ts = if slot_ts > 0 && now_ack >= slot_ts { slot_ts } else { last_video_send_ns }
+                                if ref_ts > 0 && now_ack >= ref_ts {
+                                    let sample_ms = (now_ack - ref_ts) / 1_000_000
+                                    if sample_ms > 0 && (min_rtt_ms == 0 || sample_ms < min_rtt_ms) {
+                                        min_rtt_ms = sample_ms
+                                    }
+                                    ewma_ack_ms = (ewma_ack_ms * 3 + sample_ms) / 4
+                                    let queue_ms: u64 = if ewma_ack_ms > min_rtt_ms { ewma_ack_ms - min_rtt_ms } else { 0 }
+                                    if h264_active {
+                                        let min_br: u32 = if quality == 2 { 1_000_000 } else { 3_000_000 }
+                                        let max_br: u32 = if quality == 2 { 6_000_000 } else { 14_000_000 }
+                                        h264_bitrate = adapt_h264_bitrate(h264_bitrate, queue_ms, min_br, max_br)
+                                    }
+                                }
+                            }
+                        } else if ukind == blooddesk.fec.UDP_KIND_KEY_REQ {
+                            force_h264_key = true
+                        }
+                    }
                 }
             }
         }
@@ -1186,8 +1286,30 @@ priv fn serve_ws_session(
                     tile_payload.push_bytes(jpeg_scratch.view_of()[0..nal_len])
 
                     let vid_seq = sent_video_id + 1
-                    let ok = send_ws_session_pkt(client, mut e2ee_ch, e2ee_aad.view_of(), .H264Frame, hflags, vid_seq, tile_payload.view_of(), mut bdk_frame, mut enc_tmp, mut ws_out)
-                    if !ok { alive = false }
+                    let sent_via_udp = false
+                    if udp_active && udp_peer_port != 0 && (e2ee_ch is .Some(_)) {
+                        sent_via_udp = send_udp_fec_video(
+                            gf,
+                            udp_peer_ip,
+                            udp_peer_port,
+                            udp_token,
+                            hflags,
+                            vid_seq,
+                            udp_loss_permille,
+                            mut e2ee_ch,
+                            e2ee_aad.view_of(),
+                            tile_payload.view_of(),
+                            mut bdk_frame,
+                            mut enc_tmp,
+                            mut fec_parity,
+                            mut udp_pad,
+                            mut udp_pkt,
+                        )
+                    }
+                    if !sent_via_udp {
+                        let ok = send_ws_session_pkt(client, mut e2ee_ch, e2ee_aad.view_of(), .H264Frame, hflags, vid_seq, tile_payload.view_of(), mut bdk_frame, mut enc_tmp, mut ws_out)
+                        if !ok { alive = false }
+                    }
                     sent_video_id = vid_seq
                     let after_ns = std.perf.now_ns()
                     last_video_send_ns = after_ns
@@ -1417,6 +1539,90 @@ priv fn track_held_key(mut held: Vec<u16>, vk: u16, down: bool) {
             i += 1
         }
     }
+}
+
+priv fn send_udp_fec_video(
+    gf: blooddesk.fec.Gf256,
+    peer_ip: u32,
+    peer_port: u16,
+    token: u32,
+    hflags: u8,
+    vid_seq: u32,
+    loss_permille: u32,
+    mut e2ee_ch: Option<blooddesk.crypto.AesGcmChannel>,
+    aad: [u8],
+    payload: [u8],
+    mut bdk_frame: std.bytes.Bytes,
+    mut enc_tmp: std.bytes.Bytes,
+    mut fec_parity: Vec<u8>,
+    mut udp_pad: Vec<u8>,
+    mut udp_pkt: std.bytes.Bytes,
+) -> bool needs { blooddesk.platform.DeskPlatform } {
+    let max_bytes = blooddesk.fec.UDP_MAX_DATA_SHARDS * blooddesk.fec.UDP_MAX_SHARD_LEN
+    if payload.len + 64 > max_bytes { return false }
+
+    bdk_frame.clear()
+    if (try blooddesk.proto.encode_frame_into(mut bdk_frame, .H264Frame, hflags, vid_seq, payload)) is .Err(_) {
+        return false
+    }
+    let aead_seq: u32 = 0
+    let sealed_ok = false
+    match move e2ee_ch {
+        .Some(ch) => {
+            enc_tmp.clear()
+            let sr = try ch.seal(aad, bdk_frame.view_of(), mut enc_tmp)
+            e2ee_ch = .Some(move ch)
+            if sr is .Ok(sq) {
+                aead_seq = sq.to_u32()
+                sealed_ok = true
+            }
+        }
+        .None => {
+            e2ee_ch = .None
+            return false
+        }
+    }
+    if !sealed_ok || enc_tmp.len() == 0 || enc_tmp.len() > max_bytes { return false }
+
+    let total_len = enc_tmp.len()
+    let shard_len: u64 = if total_len <= blooddesk.fec.UDP_MAX_SHARD_LEN {
+        total_len
+    } else {
+        blooddesk.fec.UDP_MAX_SHARD_LEN
+    }
+    let k = (total_len + shard_len - 1) / shard_len
+    let m = blooddesk.fec.compute_fec_shards(k, loss_permille)
+    if k == 0 || k > blooddesk.fec.UDP_MAX_DATA_SHARDS { return false }
+
+    gf.encode_parity(enc_tmp.view_of(), k, m, shard_len, mut fec_parity)
+
+    let raw = enc_tmp.view_of()
+    // Send K systematic data shards (final shard zero-padded to exact shard_len so RS math aligns cleanly).
+    for i in 0..k {
+        let off = i * shard_len
+        let end = off + shard_len
+        if end <= total_len {
+            blooddesk.fec.encode_udp_shard(mut udp_pkt, token, hflags, k.to_u8(), m.to_u8(), vid_seq, aead_seq, total_len.to_u32(), i.to_u16(), raw[off..end])
+        } else {
+            if udp_pad.len() != shard_len {
+                udp_pad.clear()
+                udp_pad.resize_u8(shard_len, 0)
+            }
+            let avail = total_len - off
+            for b in 0..avail { udp_pad[b] = raw[off + b] }
+            for b in avail..shard_len { udp_pad[b] = 0 }
+            blooddesk.fec.encode_udp_shard(mut udp_pkt, token, hflags, k.to_u8(), m.to_u8(), vid_seq, aead_seq, total_len.to_u32(), i.to_u16(), udp_pad.view_of())
+        }
+        let _ = blooddesk.platform.DeskPlatform.udp_send(peer_ip, peer_port, udp_pkt.view_of())
+    }
+    // Send M Cauchy GF(256) Reed-Solomon parity shards immediately after data shards (0 ms RTT recovery!).
+    let pview = fec_parity.view_of()
+    for p in 0..m {
+        let poff = p * shard_len
+        blooddesk.fec.encode_udp_shard(mut udp_pkt, token, hflags, k.to_u8(), m.to_u8(), vid_seq, aead_seq, total_len.to_u32(), (k + p).to_u16(), pview[poff..(poff + shard_len)])
+        let _ = blooddesk.platform.DeskPlatform.udp_send(peer_ip, peer_port, udp_pkt.view_of())
+    }
+    true
 }
 
 priv fn send_ws_session_pkt(

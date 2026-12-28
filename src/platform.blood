@@ -87,6 +87,10 @@ extern service NativeHost {
     fn audio_read_adpcm(@ptr mut dst: [u8], cap: u64) -> i32 = "bd_audio_read_adpcm"
     fn audio_stop() = "bd_audio_stop"
     fn trim_memory() = "bd_win_trim_memory"
+    fn udp_open(port: u16) -> i32 = "bd_udp_open"
+    fn udp_send(dst_ip_be: u32, dst_port: u16, @ptr data: [u8], len: u64) -> i32 = "bd_udp_send"
+    fn udp_recv(@ptr mut dst: [u8], cap: u64, @ptr mut out_ip: [u32], @ptr mut out_port: [u16]) -> i32 = "bd_udp_recv"
+    fn udp_close() = "bd_udp_close"
 }
 
 /// Typed-effect platform capability for screen capture, input injection, and clipboard sync.
@@ -141,6 +145,10 @@ pub service DeskPlatform {
     fn audio_read_adpcm(mut dst: Vec<u8>) -> i32
     fn audio_stop()
     fn trim_memory()
+    fn udp_open(port: u16) -> i32
+    fn udp_send(dst_ip_be: u32, dst_port: u16, data: [u8]) -> i32
+    fn udp_recv(mut dst: Vec<u8>) -> (i32, u32, u16)
+    fn udp_close()
 }
 
 /// Production OS-backed platform layer (Windows GDI/DIB + SendInput + Clipboard).
@@ -356,6 +364,27 @@ pub layer DeskPlatform.Live: DeskPlatform needs { NativeHost } {
 
     fn trim_memory() {
         NativeHost.trim_memory()
+    }
+
+    fn udp_open(port: u16) -> i32 {
+        NativeHost.udp_open(port)
+    }
+
+    fn udp_send(dst_ip_be: u32, dst_port: u16, data: [u8]) -> i32 {
+        NativeHost.udp_send(dst_ip_be, dst_port, data, data.len)
+    }
+
+    fn udp_recv(mut dst: Vec<u8>) -> (i32, u32, u16) {
+        let cap: u64 = 2048
+        if dst.len() < cap { dst.resize_u8(cap, 0) }
+        let ip: [u32; 1] = [0]
+        let pt: [u16; 1] = [0]
+        let n = NativeHost.udp_recv(mut dst.items.slice_mut(0, cap), cap, mut ip, mut pt)
+        (n, ip[0], pt[0])
+    }
+
+    fn udp_close() {
+        NativeHost.udp_close()
     }
 }
 

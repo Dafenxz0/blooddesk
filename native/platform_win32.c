@@ -5,6 +5,8 @@
 
 #define WIN32_LEAN_AND_MEAN
 #define COBJMACROS
+#include <winsock2.h>
+#include <ws2tcpip.h>
 #include <windows.h>
 #include <mmsystem.h>
 #include <d3d11.h>
@@ -772,6 +774,85 @@ void bd_win_trim_memory(void) {
     g_cur_saved = 0;
     gdi_shutdown();
     SetProcessWorkingSetSize(GetCurrentProcess(), (SIZE_T)-1, (SIZE_T)-1);
+}
+
+// ---- Non-blocking IPv4 UDP video transport (0 Head-of-Line blocking for RS-FEC WAN streaming) ----
+static SOCKET g_udp_sock = INVALID_SOCKET;
+static int    g_wsa_udp  = 0;
+
+void bd_udp_close(void) {
+    if (g_udp_sock != INVALID_SOCKET) {
+        closesocket(g_udp_sock);
+        g_udp_sock = INVALID_SOCKET;
+    }
+}
+
+int32_t bd_udp_open(uint16_t port) {
+    if (!g_wsa_udp) {
+        WSADATA wsa;
+        if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) return -1;
+        g_wsa_udp = 1;
+    }
+    bd_udp_close();
+    SOCKET s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    if (s == INVALID_SOCKET) return -2;
+
+    u_long nb = 1;
+    ioctlsocket(s, FIONBIO, &nb);
+    int buf_sz = 2 * 1024 * 1024;
+    setsockopt(s, SOL_SOCKET, SO_SNDBUF, (const char *)&buf_sz, sizeof(buf_sz));
+    setsockopt(s, SOL_SOCKET, SO_RCVBUF, (const char *)&buf_sz, sizeof(buf_sz));
+
+    struct sockaddr_in sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sin_family = AF_INET;
+    sa.sin_addr.s_addr = htonl(INADDR_ANY);
+    sa.sin_port = htons(port);
+    if (bind(s, (struct sockaddr *)&sa, sizeof(sa)) != 0) {
+        if (port != 0) {
+            sa.sin_port = 0;
+            if (bind(s, (struct sockaddr *)&sa, sizeof(sa)) != 0) {
+                closesocket(s);
+                return -3;
+            }
+        } else {
+            closesocket(s);
+            return -3;
+        }
+    }
+    int slen = sizeof(sa);
+    if (getsockname(s, (struct sockaddr *)&sa, &slen) != 0) {
+        closesocket(s);
+        return -4;
+    }
+    g_udp_sock = s;
+    return (int32_t)ntohs(sa.sin_port);
+}
+
+int32_t bd_udp_send(uint32_t dst_ip_be, uint16_t dst_port, const uint8_t *data, size_t len) {
+    if (g_udp_sock == INVALID_SOCKET || !data || len == 0) return -1;
+    struct sockaddr_in sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sin_family = AF_INET;
+    sa.sin_addr.s_addr = dst_ip_be;
+    sa.sin_port = htons(dst_port);
+    int rc = sendto(g_udp_sock, (const char *)data, (int)len, 0, (const struct sockaddr *)&sa, sizeof(sa));
+    return rc >= 0 ? (int32_t)rc : -1;
+}
+
+int32_t bd_udp_recv(uint8_t *dst, size_t cap, uint32_t *out_ip_be, uint16_t *out_port) {
+    if (g_udp_sock == INVALID_SOCKET || !dst || cap == 0) return -1;
+    struct sockaddr_in from;
+    int flen = sizeof(from);
+    int rc = recvfrom(g_udp_sock, (char *)dst, (int)cap, 0, (struct sockaddr *)&from, &flen);
+    if (rc < 0) {
+        int err = WSAGetLastError();
+        if (err == WSAEWOULDBLOCK || err == WSAECONNRESET || err == WSAEINTR) return 0;
+        return -1;
+    }
+    if (out_ip_be) *out_ip_be = from.sin_addr.s_addr;
+    if (out_port)  *out_port  = ntohs(from.sin_port);
+    return (int32_t)rc;
 }
 
 // Linux-only supervisor pipe. Windows continues to use --gui-ipc.

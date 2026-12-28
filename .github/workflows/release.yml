@@ -33,7 +33,7 @@ jobs:
           blood check --all-errors
           blood lint
           blood test
-          blood build -o blooddesk-linux-x86_64
+          blood build --release --opt z --lto thin -o blooddesk-linux-x86_64
           chmod +x blooddesk-linux-x86_64
           ls -lh blooddesk-linux-x86_64
 
@@ -73,7 +73,7 @@ jobs:
           blood check --all-errors
           blood lint
           blood test
-          blood build -o blooddesk-windows-x86_64.exe
+          blood build --release --opt z --lto thin -o blooddesk-windows-x86_64.exe
           (Get-Item blooddesk-windows-x86_64.exe).Length
 
       - name: Attach blooddesk-windows-x86_64.exe to Release
@@ -112,6 +112,7 @@ jobs:
             android/src/com/blooddesk/app/I18n.java \
             android/src/com/blooddesk/app/PairingCodec.java \
             android/src/com/blooddesk/app/BdkCrypto.java \
+            android/src/com/blooddesk/app/BdkFec.java \
             android/src/com/blooddesk/app/BdkClient.java \
             android/src/com/blooddesk/app/BdkSelfTest.java
           java -cp android/build/test com.blooddesk.app.BdkSelfTest
@@ -139,6 +140,7 @@ jobs:
             android/src/com/blooddesk/app/PairingCodec.java \
             android/src/com/blooddesk/app/DeviceStore.java \
             android/src/com/blooddesk/app/BdkCrypto.java \
+            android/src/com/blooddesk/app/BdkFec.java \
             android/src/com/blooddesk/app/BdkClient.java \
             android/src/com/blooddesk/app/RemoteSurfaceView.java \
             android/src/com/blooddesk/app/RadialMenuView.java \

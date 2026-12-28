@@ -34,6 +34,7 @@ pub enum PacketKind {
     EncryptedFrame
     MonitorInfo
     AudioFrame
+    UdpInfo
     MouseMove
     MouseButton
     MouseWheel
@@ -43,6 +44,7 @@ pub enum PacketKind {
     SetQuality
     SwitchMonitor
     SetAudio
+    KeyReq
     FileOffer
     FileChunk
     FileAck
@@ -144,6 +146,7 @@ pub fn PacketKind.to_u8(k: PacketKind) -> u8 {
         .EncryptedFrame => 15
         .MonitorInfo => 16
         .AudioFrame => 17
+        .UdpInfo => 18
         .MouseMove => 20
         .MouseButton => 21
         .MouseWheel => 22
@@ -153,6 +156,7 @@ pub fn PacketKind.to_u8(k: PacketKind) -> u8 {
         .SetQuality => 26
         .SwitchMonitor => 27
         .SetAudio => 28
+        .KeyReq => 29
         .FileOffer => 30
         .FileChunk => 31
         .FileAck => 32
@@ -185,6 +189,7 @@ pub fn PacketKind.from_u8(raw: u8) -> PacketKind fails { ProtoError } {
         15 => .EncryptedFrame
         16 => .MonitorInfo
         17 => .AudioFrame
+        18 => .UdpInfo
         20 => .MouseMove
         21 => .MouseButton
         22 => .MouseWheel
@@ -194,6 +199,7 @@ pub fn PacketKind.from_u8(raw: u8) -> PacketKind fails { ProtoError } {
         26 => .SetQuality
         27 => .SwitchMonitor
         28 => .SetAudio
+        29 => .KeyReq
         30 => .FileOffer
         31 => .FileChunk
         32 => .FileAck

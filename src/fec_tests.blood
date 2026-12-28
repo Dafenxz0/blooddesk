@@ -1,0 +1,60 @@
+namespace blooddesk.fec
+
+test "Cauchy GF(256) Reed-Solomon recovers random and burst shard drops bit-for-bit" {
+    let gf = Gf256.new()
+    // Verify GF(256) inverse identity across all non-zero field elements.
+    for a in 1..256 {
+        let inv = gf.inv(a.to_u8())
+        assert gf.mul(a.to_u8(), inv) == 1
+    }
+
+    // Build a 13,500-byte synthetic encrypted H.264 frame (k=12 shards of 1180 B, m=4 parity shards).
+    let total_len: u64 = 13_500
+    let shard_len: u64 = 1180
+    let k: u64 = (total_len + shard_len - 1) / shard_len
+    let m: u64 = compute_fec_shards(k, 20)
+    assert k == 12 && m == 4
+
+    let src: Vec<u8> = Vec.filled<u8>(total_len, 0)
+    for i in 0..total_len {
+        src[i] = ((i * 73 + 19) & 0xff).to_u8()
+    }
+
+    let parity: Vec<u8> = []
+    gf.encode_parity(src.view_of(), k, m, shard_len, mut parity)
+    assert parity.len() == m * shard_len
+
+    // Assemble full (k + m) shard buffer, then DROP 4 shards (burst drop of 0, 1, 2 + random drop of 9)!
+    let total_shards = k + m
+    let flat: Vec<u8> = Vec.filled<u8>(total_shards * shard_len, 0)
+    for i in 0..total_len { flat[i] = src[i] }
+    for b in 0..parity.len() { flat[k * shard_len + b] = parity[b] }
+
+    let present: Vec<bool> = Vec.filled<bool>(total_shards, true)
+    present[0] = false
+    present[1] = false
+    present[2] = false
+    present[9] = false
+    // Wipe dropped shards to guarantee reconstruct() doesn't peek at them!
+    let dropped: [u64; 4] = [0, 1, 2, 9]
+    for d in 0..4 {
+        let off = dropped[d] * shard_len
+        for b in 0..shard_len { flat[off + b] = 0xAA }
+    }
+
+    let recovered: Vec<u8> = []
+    assert rs_reconstruct(gf, flat.view_of(), present.view_of(), k, m, shard_len, mut recovered)
+    for i in 0..total_len {
+        assert recovered[i] == src[i]
+    }
+
+    // Dropping 5 shards (> m=4) must cleanly report unrecoverable (false).
+    present[5] = false
+    assert !rs_reconstruct(gf, flat.view_of(), present.view_of(), k, m, shard_len, mut recovered)
+}
+
+test "adaptive FEC parity scales cleanly with live packet loss" {
+    assert compute_fec_shards(10, 0) == 2
+    assert compute_fec_shards(10, 20) == 4
+    assert compute_fec_shards(10, 50) == 5
+}
