@@ -70,12 +70,16 @@ test "input and file codecs roundtrip" {
 }
 
 test "9-digit device id formatting and parsing" {
-    let raw: u32 = 482_917_304
-    let formatted = format_device_id(raw)
-    assert formatted.len() == 11
-    let parsed = parse_device_id(formatted)?
-    assert parsed == parse_device_id(formatted.replace(" ", "-"))?
-    assert parsed >= 100_000_000 && parsed <= 999_999_999
+    let cases: [u32; 5] = [100_000_000, 482_917_304, 900_000_000, 950_000_000, 999_999_999]
+    for raw in cases {
+        let formatted = format_device_id(raw)
+        assert formatted.len() == 11
+        let parsed = parse_device_id(formatted)?
+        assert parsed == raw
+        assert parsed == parse_device_id(formatted.replace(" ", "-"))?
+    }
+    assert format_device_id(482_917_304) == "482 917 304"
+    assert format_device_id(0) == "100 000 000"
 }
 
 test "property: mouse move and frame header roundtrip" {

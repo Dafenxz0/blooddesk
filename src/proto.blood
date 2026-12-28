@@ -413,8 +413,14 @@ pub fn decode_file_offer(src: [u8]) -> FileOfferInfo fails { ProtoError } {
 }
 
 /// Formats a 9-digit AnyDesk/RustDesk-style Device ID (e.g. `482 917 304`).
+/// Preserves valid 9-digit IDs (`100_000_000..=999_999_999`) verbatim; maps out-of-range values into that range.
 pub fn format_device_id(id: u32) -> str {
-    let clamped: u64 = (id.to_u64() % 900_000_000) + 100_000_000
+    let n = id.to_u64()
+    let clamped: u64 = if n >= 100_000_000 && n <= 999_999_999 {
+        n
+    } else {
+        (n % 900_000_000) + 100_000_000
+    }
     let a = clamped / 1_000_000
     let b = (clamped / 1_000) % 1_000
     let c = clamped % 1_000
