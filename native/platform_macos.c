@@ -444,7 +444,7 @@ static int resolve_existing_mac_download(const uint8_t *name, size_t name_len, c
             int nw = snprintf(full, full_cap, "%s/%s", dir, nm);
             if (nw > 0 && (size_t)nw < full_cap) {
                 struct stat st;
-                if (stat(full, &st) == 0 && S_ISREG(st.st_mode)) found = 1;
+                if (lstat(full, &st) == 0 && S_ISREG(st.st_mode)) found = 1;
             }
             break;
         }
@@ -486,6 +486,20 @@ static int mac_is_disk_full(int e) {
         || e == EDQUOT
 #endif
         ;
+}
+
+static FILE *bd_open_regular_nofollow(const char *path, int flags, mode_t mode, const char *stdio_mode) {
+    int fd = open(path, flags | O_NOFOLLOW, mode);
+    if (fd < 0) return NULL;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        close(fd);
+        errno = ELOOP;
+        return NULL;
+    }
+    FILE *fp = fdopen(fd, stdio_mode);
+    if (!fp) close(fd);
+    return fp;
 }
 
 static void mac_wr_abort(void) {
@@ -540,10 +554,15 @@ int32_t bd_win_file_write_chunk(const uint8_t *name, size_t name_len, uint64_t o
     if (!sanitize_mac_download(name, name_len, full, sizeof(full))) return -1;
     if (!g_wr_f || offset == 0 || strcmp(full, g_wr_path) != 0) {
         mac_wr_abort();
-        snprintf(g_wr_tmp, sizeof(g_wr_tmp), "%s.part", full);
+        int nw = snprintf(g_wr_tmp, sizeof(g_wr_tmp), "%s.part", full);
+        if (nw <= 0 || (size_t)nw >= sizeof(g_wr_tmp)) {
+            g_wr_tmp[0] = '\0';
+            g_wr_path[0] = '\0';
+            return -2;
+        }
         errno = 0;
-        g_wr_f = fopen(g_wr_tmp, offset == 0 ? "wb" : "r+b");
-        if (!g_wr_f && offset > 0) g_wr_f = fopen(g_wr_tmp, "wb");
+        int oflags = (offset == 0) ? (O_WRONLY | O_CREAT | O_TRUNC) : (O_RDWR | O_CREAT);
+        g_wr_f = bd_open_regular_nofollow(g_wr_tmp, oflags, 0600, offset == 0 ? "wb" : "r+b");
         if (!g_wr_f) {
             int e = errno;
             g_wr_tmp[0] = '\0';
@@ -573,7 +592,7 @@ int64_t bd_win_file_size(const uint8_t *name, size_t name_len) {
     char full[600];
     if (!resolve_existing_mac_download(name, name_len, full, sizeof(full))) return -1;
     struct stat st;
-    if (stat(full, &st) != 0 || !S_ISREG(st.st_mode)) return -1;
+    if (lstat(full, &st) != 0 || !S_ISREG(st.st_mode)) return -1;
     return (int64_t)st.st_size;
 }
 
@@ -595,7 +614,7 @@ int32_t bd_win_file_list(uint8_t *dst, size_t cap) {
         char full[720];
         snprintf(full, sizeof(full), "%s/%s", dir, nm);
         struct stat st;
-        if (stat(full, &st) != 0 || !S_ISREG(st.st_mode)) continue;
+        if (lstat(full, &st) != 0 || !S_ISREG(st.st_mode)) continue;
         int wrote = snprintf((char *)dst + pos, cap - pos, "%s|%llu\n", nm, (unsigned long long)st.st_size);
         if (wrote <= 0 || pos + (size_t)wrote >= cap) break;
         pos += (size_t)wrote;
@@ -618,7 +637,7 @@ int32_t bd_win_file_read_chunk(const uint8_t *name, size_t name_len, uint64_t of
     if (!resolve_existing_mac_download(name, name_len, full, sizeof(full))) return -1;
     if (!g_rd_f || strcmp(full, g_rd_path) != 0) {
         if (g_rd_f) { fclose(g_rd_f); g_rd_f = NULL; }
-        g_rd_f = fopen(full, "rb");
+        g_rd_f = bd_open_regular_nofollow(full, O_RDONLY, 0, "rb");
         if (!g_rd_f) { g_rd_path[0] = '\0'; return -2; }
         setvbuf(g_rd_f, NULL, _IOFBF, 1024 * 1024);
         strncpy(g_rd_path, full, sizeof(g_rd_path) - 1);
@@ -626,7 +645,7 @@ int32_t bd_win_file_read_chunk(const uint8_t *name, size_t name_len, uint64_t of
         g_rd_pos = 0;
     }
     if (offset != g_rd_pos) {
-        if (fseeko(g_rd_f, (off_t)offset, SEEK_SET) != 0) { fclose(g_rd_f); g_rd_f = NULL; return -3; }
+        if (fseeko(g_rd_f, (off_t)offset, SEEK_SET) != 0) { fclose(g_rd_f); g_rd_f = NULL; g_rd_path[0] = '\0'; g_rd_pos = 0; return -3; }
         g_rd_pos = offset;
     }
     size_t rd = fread(out_buf, 1, out_cap, g_rd_f);
