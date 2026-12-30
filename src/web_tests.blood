@@ -58,3 +58,11 @@ test "http header lookup and embedded viewer html" {
     assert html.contains("BDK-TEST-CODE")
     assert viewer_manifest().contains("\"name\":\"BloodDesk\"")
 }
+
+test "viewer html guards clipboard sends at 1 MiB without raw sendPacket(24)" {
+    let html = viewer_html("482 917 304", 1920, 1080, "BDK-TEST-CODE", "<svg></svg>")
+    assert html.contains("const MAX_CLIP_BYTES = 1048576;")
+    assert html.contains("function sendClipboardText(")
+    assert html.contains("clipTooLarge")
+    assert !html.contains("sendPacket(24, new TextEncoder()")
+}
