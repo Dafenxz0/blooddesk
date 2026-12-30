@@ -1371,7 +1371,6 @@ pub fn viewer_html(
         };
         rtcVideo.onloadeddata = activate;
         rtcVideo.onplaying = activate;
-        rtcVideo.ontimeupdate = () => { if (rtcActive && pc === peer) lastRxMs = performance.now(); };
       };
       peer.oniceconnectionstatechange = () => {
         if (pc !== peer) return;
