@@ -99,6 +99,43 @@ static void get_target_rect_even(HWND hwnd, int *out_w, int *out_h) {
     *out_h = h;
 }
 
+// PrintWindow draws a window that is not DPI-aware at its own (smaller) size, in the top-left of the DC.
+static void get_target_drawn_size(HWND hwnd, int ww, int wh, int *out_w, int *out_h) {
+    typedef UINT (WINAPI *PFN_GetDpiForWindow)(HWND);
+    typedef HRESULT (WINAPI *PFN_GetDpiForMonitor)(HMONITOR, int, UINT *, UINT *);
+    static PFN_GetDpiForWindow win_dpi = NULL;
+    static PFN_GetDpiForMonitor mon_dpi = NULL;
+    static int tried = 0;
+    if (!tried) {
+        tried = 1;
+        HMODULE u = GetModuleHandleW(L"user32.dll"), sc = LoadLibraryW(L"shcore.dll");
+        if (u) win_dpi = (PFN_GetDpiForWindow)GetProcAddress(u, "GetDpiForWindow");
+        if (sc) mon_dpi = (PFN_GetDpiForMonitor)GetProcAddress(sc, "GetDpiForMonitor");
+    }
+    *out_w = ww;
+    *out_h = wh;
+    UINT dw = win_dpi ? win_dpi(hwnd) : 0, mx = 0, my = 0;
+    if (!dw || !mon_dpi || FAILED(mon_dpi(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), 0, &mx, &my))) return;
+    if (mx <= dw) return;
+    int w = MulDiv(ww, (int)dw, (int)mx), h = MulDiv(wh, (int)dw, (int)mx);
+    if (w >= 2 && h >= 2) { *out_w = w; *out_h = h; }
+}
+
+// Largest centered area of the ow x oh picture with the shape of the ww x wh window (the window can be resized any time).
+static void fit_target_rect(int ww, int wh, int ow, int oh, RECT *out) {
+    int fw = ow, fh = oh;
+    if (ww != ow || wh != oh) {
+        if ((int64_t)ow * wh <= (int64_t)oh * ww) fh = (int)((int64_t)wh * ow / ww);
+        else fw = (int)((int64_t)ww * oh / wh);
+        if (fw < 1) fw = 1;
+        if (fh < 1) fh = 1;
+    }
+    out->left = (ow - fw) / 2;
+    out->top = (oh - fh) / 2;
+    out->right = out->left + fw;
+    out->bottom = out->top + fh;
+}
+
 static void sanitize_win_title(char *dst, size_t cap, const wchar_t *src) {
     if (!dst || cap == 0) return;
     dst[0] = '\0';
@@ -1066,11 +1103,25 @@ int32_t bd_win_capture_rgba(uint8_t *dst, size_t dst_cap, uint32_t *out_w, uint3
         const uint8_t *src = (const uint8_t *)g_bits;
         size_t s_stride = (size_t)ww * 4u;
         size_t d_stride = (size_t)ow * 4u;
-        int cw = ww < ow ? ww : ow;
-        int ch = wh < oh ? wh : oh;
-        if (ww != ow || wh != oh) memset(dst, 0, need);
-        for (int y = 0; y < ch; y++) {
-            swizzle_bgra_to_rgba_row(src + (size_t)y * s_stride, dst + (size_t)y * d_stride, cw);
+        int sw = ww, sh = wh;
+        get_target_drawn_size(g_target_hwnd, ww, wh, &sw, &sh);
+        if (sw == ow && sh == oh) {
+            for (int y = 0; y < oh; y++) {
+                swizzle_bgra_to_rgba_row(src + (size_t)y * s_stride, dst + (size_t)y * d_stride, ow);
+            }
+        } else {
+            RECT fr;
+            fit_target_rect(ww, wh, ow, oh, &fr);
+            int fw = fr.right - fr.left, fh = fr.bottom - fr.top;
+            memset(dst, 0, need);
+            for (int y = 0; y < fh; y++) {
+                const uint8_t *s = src + (size_t)((int64_t)y * sh / fh) * s_stride;
+                uint8_t *d = dst + (size_t)(fr.top + y) * d_stride + (size_t)fr.left * 4u;
+                for (int x = 0; x < fw; x++) {
+                    const uint8_t *px = s + (size_t)((int64_t)x * sw / fw) * 4u;
+                    d[x * 4] = px[2]; d[x * 4 + 1] = px[1]; d[x * 4 + 2] = px[0]; d[x * 4 + 3] = 255u;
+                }
+            }
         }
         if (g_win_prev_cap < need) {
             uint8_t *np = (uint8_t *)realloc(g_win_prev, need);
@@ -1143,8 +1194,19 @@ int32_t bd_win_mouse_move(uint16_t x, uint16_t y, uint16_t w, uint16_t h) {
     int vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
     if (vw <= 1) vw = GetSystemMetrics(SM_CXSCREEN);
     if (vh <= 1) vh = GetSystemMetrics(SM_CYSCREEN);
-    double abs_px_x = (double)mr.left + ((double)x * (double)(mw > 1 ? mw - 1 : 1)) / (double)(w > 1 ? w - 1 : 1);
-    double abs_px_y = (double)mr.top  + ((double)y * (double)(mh > 1 ? mh - 1 : 1)) / (double)(h > 1 ? h - 1 : 1);
+    double rel_x = (double)x / (double)(w > 1 ? w - 1 : 1);
+    double rel_y = (double)y / (double)(h > 1 ? h - 1 : 1);
+    if (g_target_hwnd && mw > 1 && mh > 1 && g_target_w > 1 && g_target_h > 1) {
+        // Same area as in the picture; points on the black border go to the nearest window edge.
+        RECT fr;
+        fit_target_rect(mw & ~1, mh & ~1, g_target_w, g_target_h, &fr);
+        rel_x = (rel_x * (g_target_w - 1) - fr.left) / (double)(fr.right - fr.left > 1 ? fr.right - fr.left - 1 : 1);
+        rel_y = (rel_y * (g_target_h - 1) - fr.top) / (double)(fr.bottom - fr.top > 1 ? fr.bottom - fr.top - 1 : 1);
+        if (rel_x < 0.0) rel_x = 0.0; if (rel_x > 1.0) rel_x = 1.0;
+        if (rel_y < 0.0) rel_y = 0.0; if (rel_y > 1.0) rel_y = 1.0;
+    }
+    double abs_px_x = (double)mr.left + rel_x * (double)(mw > 1 ? mw - 1 : 1);
+    double abs_px_y = (double)mr.top  + rel_y * (double)(mh > 1 ? mh - 1 : 1);
     double nx = (abs_px_x - (double)vx) * 65535.0 / (double)(vw > 1 ? vw - 1 : 1);
     double ny = (abs_px_y - (double)vy) * 65535.0 / (double)(vh > 1 ? vh - 1 : 1);
     if (nx < 0.0) nx = 0.0; if (nx > 65535.0) nx = 65535.0;
