@@ -1930,7 +1930,7 @@ priv fn handle_bloodhttp_request(
         let lines = raw_list.split("\n")
         let first = true
         for i in 0..lines.len() {
-            let ln = lines[i].trim()
+            let ln = lines[i]
             if ln.is_empty() { continue }
             let bar = ln.find("|") catch { std.NotFound => continue }
             if !first { jb.push_byte(',') }
