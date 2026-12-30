@@ -1730,7 +1730,9 @@ pub fn viewer_html(
   window.addEventListener('keyup', (e) => {
     const vk = eventToVk(e);
     if (isMac && (e.code === 'CapsLock' || e.key === 'CapsLock')) {
-      if (e.target === canvas || e.target === rtcVideo || e.target === kbTrap) e.preventDefault();
+      if (!allowControl || hostLimits.view_only || hostLimits.no_keyboard) return;
+      if (e.target !== canvas && e.target !== rtcVideo && e.target !== kbTrap) return;
+      e.preventDefault();
       sendKey(20, true); sendKey(20, false);
       return;
     }
