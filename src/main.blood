@@ -805,6 +805,7 @@ priv fn unknown_flag_vals(args: Vec<str>, known: [str], takes_val: [str]) -> Opt
 
 priv fn has_flag(args: Vec<str>, flag: str) -> bool {
     for i in 0..args.len() {
+        if args[i] == "--" { return false }
         if args[i] == flag { return true }
     }
     false
