@@ -154,3 +154,70 @@ test "BloodHTTP extract_query_param parses and URL-decodes parameters" {
     assert extract_query_param(line, "token") == "deadbeef0123"
     assert extract_query_param(line, "missing") == ""
 }
+
+
+test "GET /api/status requires bearer token instead of Host loopback header" {
+    provide {
+        std.sim.SimClockStore(),
+        std.sim.SimNetStore(),
+        std.sim.SimTapeStore(),
+        std.sim.NetEnv,
+        blooddesk.platform.NativeHost,
+        blooddesk.platform.DeskPlatform.Live,
+    } {
+        let hctx = HostRuntimeCtx {
+            pin: "123456"
+            unattended_hash: ""
+            http_token: "secret-tok-123"
+            http_page: ""
+            device_id_label: "482 917 304"
+            lan_ip: "10.0.0.42"
+            ts_ip: "100.64.0.9"
+            port: 21118
+            target_fps: 60
+            default_wan: false
+            allow_hdr: false
+            view_only: true
+            no_keyboard: false
+            no_clipboard: false
+            no_files: true
+            no_takeover: false
+        }
+
+        let (cli1, srv1) = std.sim.SimNet.pair()?
+        defer std.sys.Net.close_quiet(move cli1)
+        let conn1 = blooddesk.lan_tls.Conn.plain(move srv1)
+        let req1 = "GET /api/status HTTP/1.1\r\nHost: 127.0.0.1:21118\r\n\r\n"
+        handle_bloodhttp_request(mut conn1, std.bytes.of_str(req1).view_of(), req1, hctx, false)
+        conn1.close()
+        let rx1 = std.bytes.Bytes.with_capacity(1024)
+        let _ = std.sys.Net.recv_upto(cli1, mut rx1, 1024)?
+        let resp1 = rx1.to_str()?
+        assert resp1.starts_with("HTTP/1.1 403 ")
+        assert !resp1.contains("482 917 304")
+        assert !resp1.contains("10.0.0.42")
+
+        let (cli2, srv2) = std.sim.SimNet.pair()?
+        defer std.sys.Net.close_quiet(move cli2)
+        let conn2 = blooddesk.lan_tls.Conn.plain(move srv2)
+        let req2 = "GET /api/status?token=wrong HTTP/1.1\r\nHost: localhost\r\n\r\n"
+        handle_bloodhttp_request(mut conn2, std.bytes.of_str(req2).view_of(), req2, hctx, false)
+        conn2.close()
+        let rx2 = std.bytes.Bytes.with_capacity(1024)
+        let _ = std.sys.Net.recv_upto(cli2, mut rx2, 1024)?
+        let resp2 = rx2.to_str()?
+        assert resp2.starts_with("HTTP/1.1 403 ")
+
+        let (cli3, srv3) = std.sim.SimNet.pair()?
+        defer std.sys.Net.close_quiet(move cli3)
+        let conn3 = blooddesk.lan_tls.Conn.plain(move srv3)
+        let req3 = "GET /api/status?token=secret-tok-123 HTTP/1.1\r\nHost: remote.example:21118\r\n\r\n"
+        handle_bloodhttp_request(mut conn3, std.bytes.of_str(req3).view_of(), req3, hctx, false)
+        conn3.close()
+        let rx3 = std.bytes.Bytes.with_capacity(1024)
+        let _ = std.sys.Net.recv_upto(cli3, mut rx3, 1024)?
+        let resp3 = rx3.to_str()?
+        assert resp3.starts_with("HTTP/1.1 200 OK")
+        assert resp3.contains("\"device_id\":\"482 917 304\"")
+    }
+}
