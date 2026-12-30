@@ -1521,7 +1521,7 @@ pub fn viewer_html(
       ws = null;
       httpToken = '';
       hostLimits = { view_only: false, no_keyboard: false, no_clipboard: false, no_files: false, takeover: true };
-      allowControl = true;
+      if (!shouldReconnect) allowControl = true;
       applyHostLimits();
       clearInterval(pingTimer); pingTimer = 0;
       clearTimeout(moveTimer); moveTimer = 0; pendingMove = null;
