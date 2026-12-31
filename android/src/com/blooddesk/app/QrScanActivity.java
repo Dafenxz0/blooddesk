@@ -406,16 +406,26 @@ public final class QrScanActivity extends Activity implements TextureView.Surfac
             previewReq.set(CaptureRequest.FLASH_MODE,
                     torchOn ? CameraMetadata.FLASH_MODE_TORCH : CameraMetadata.FLASH_MODE_OFF);
             captureSession.setRepeatingRequest(previewReq.build(), null, camHandler);
-            torchBtn.setTextColor(torchOn ? Color.WHITE : Color.rgb(215, 220, 230));
-            GradientDrawable bg = new GradientDrawable();
-            bg.setColor(torchOn ? COL_CRIMSON : Color.argb(185, 17, 19, 25));
-            bg.setStroke(1, torchOn ? COL_CRIMSON : Color.argb(60, 255, 255, 255));
-            bg.setCornerRadius(dp(10));
-            torchBtn.setBackground(bg);
+            styleTorchBtn();
         } catch (Throwable ignored) {}
     }
 
+    private void styleTorchBtn() {
+        torchBtn.setTextColor(torchOn ? Color.WHITE : Color.rgb(215, 220, 230));
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(torchOn ? COL_CRIMSON : Color.argb(185, 17, 19, 25));
+        bg.setStroke(1, torchOn ? COL_CRIMSON : Color.argb(60, 255, 255, 255));
+        bg.setCornerRadius(dp(10));
+        torchBtn.setBackground(bg);
+    }
+
     private void closeCamera() {
+        // The torch goes out with the camera; this can run on the camera thread.
+        runOnUiThread(() -> {
+            if (!torchOn) return;
+            torchOn = false;
+            styleTorchBtn();
+        });
         try { if (captureSession != null) { captureSession.close(); captureSession = null; } } catch (Throwable ignored) {}
         try { if (cameraDevice != null) { cameraDevice.close(); cameraDevice = null; } } catch (Throwable ignored) {}
         try { if (imageReader != null) { imageReader.close(); imageReader = null; } } catch (Throwable ignored) {}

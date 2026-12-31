@@ -838,6 +838,10 @@ public final class MainActivity extends Activity implements BdkClient.Listener,
         FrameLayout.LayoutParams orbLp = new FrameLayout.LayoutParams(dp(46), dp(46), Gravity.TOP | Gravity.END);
         orbLp.setMargins(0, dp(58), dp(12), 0);
         root.addView(bloodOrb, orbLp);
+        // Rotation and split screen keep the dragged distance but change the size around it.
+        root.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> {
+            if (r - l != or - ol || b - t != ob - ot) v.post(() -> moveOrbTo(bloodOrb.getTranslationX(), bloodOrb.getTranslationY()));
+        });
 
         // 7. CS:GO-Style 6-Wedge Radial Command Wheel (full-screen overlay when active)
         radialMenu = new RadialMenuView(this, this);
@@ -853,6 +857,16 @@ public final class MainActivity extends Activity implements BdkClient.Listener,
         uiHandler.removeCallbacks(dimOrbTask);
         bloodOrb.animate().alpha(0.95f).setDuration(120L).start();
         uiHandler.postDelayed(dimOrbTask, 2600L);
+    }
+
+    /** Moves the menu button by a distance from its normal place, keeping all of it inside its parent. */
+    private void moveOrbTo(float tx, float ty) {
+        View parent = (View) bloodOrb.getParent();
+        if (parent == null || parent.getWidth() == 0 || bloodOrb.getWidth() == 0) return;
+        float maxX = Math.max(0, parent.getWidth() - bloodOrb.getWidth());
+        float maxY = Math.max(0, parent.getHeight() - bloodOrb.getHeight());
+        bloodOrb.setTranslationX(Math.max(0f, Math.min(maxX, bloodOrb.getLeft() + tx)) - bloodOrb.getLeft());
+        bloodOrb.setTranslationY(Math.max(0f, Math.min(maxY, bloodOrb.getTop() + ty)) - bloodOrb.getTop());
     }
 
     private void installOrbTouchHandler(final View orb) {
@@ -890,8 +904,7 @@ public final class MainActivity extends Activity implements BdkClient.Listener,
                     uiHandler.removeCallbacks(holdOpenWheel);
                 }
                 if (st[4] == 1f) {
-                    v.setTranslationX(st[2] + dx);
-                    v.setTranslationY(st[3] + dy);
+                    moveOrbTo(st[2] + dx, st[3] + dy);
                 }
                 return true;
             }
@@ -1844,6 +1857,8 @@ public final class MainActivity extends Activity implements BdkClient.Listener,
                 refreshSavedDevices();
             }
             client.setQuality(qualityPreset);
+            // The host starts every session with audio off, also after an automatic reconnect.
+            if (audioEnabled) client.setAudioEnabled(true);
             getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
             homeStatus.setVisibility(View.GONE);
             homeScreen.setVisibility(View.GONE);

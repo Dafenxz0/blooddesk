@@ -67,7 +67,10 @@ public final class DeviceStore {
         for (int i = 0; i < all.size(); i++) {
             SavedDevice cur = all.get(i);
             if (cur.host.equals(dev.host) && cur.port == dev.port) {
-                if (dev.name == null || dev.name.isEmpty()) dev.name = cur.name;
+                // A new code or a typed address brings its own default name; keep the saved one, which may come from
+                // Rename. Only an automatic "PC <id>" name follows the computer when another one answers here.
+                boolean autoName = cur.name.equals("PC " + cur.id) && !cur.id.equals(dev.id);
+                if (dev.name == null || dev.name.isEmpty() || (!cur.name.isEmpty() && !autoName)) dev.name = cur.name;
                 if (dev.id == null || dev.id.isEmpty()) dev.id = cur.id;
                 all.set(i, dev);
                 replaced = true;
