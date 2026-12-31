@@ -1218,6 +1218,7 @@ typedef struct {
     HHOOK kbd_hook;
     uint16_t held_vks[32];
     int held_count;
+    int held_btns[3];
 } ViewerApp;
 
 static ViewerApp g_vw;
@@ -1319,6 +1320,24 @@ static void vw_release_held_keys(void) {
         wr_u16le(b, vk); wr_u16le(b + 2, 0); b[4] = 0; b[5] = 0;
         vw_send_bdk(BD_KIND_KEY_EVENT, 0, b, 6);
     }
+}
+
+static int vw_any_held_btn(void) {
+    return g_vw.held_btns[0] || g_vw.held_btns[1] || g_vw.held_btns[2];
+}
+
+static void vw_send_mouse_button(uint8_t btn, uint8_t down) {
+    uint8_t b[2] = { btn, down };
+    vw_send_bdk(BD_KIND_MOUSE_BUTTON, 0, b, 2);
+}
+
+static void vw_release_held_buttons(int drop_capture) {
+    for (int i = 0; i < 3; i++) {
+        if (!g_vw.held_btns[i]) continue;
+        g_vw.held_btns[i] = 0;
+        if (g_vw.authed) vw_send_mouse_button((uint8_t)i, 0);
+    }
+    if (drop_capture && g_vw.hwnd && GetCapture() == g_vw.hwnd) ReleaseCapture();
 }
 
 static void vw_send_ping(void) {
@@ -2369,8 +2388,15 @@ static LRESULT CALLBACK viewer_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
             if (LOWORD(wp) == 9001) { vw_toggle_fullscreen(); return 0; }
             break;
         case WM_ACTIVATE:
-            if (LOWORD(wp) == WA_INACTIVE) vw_release_held_keys();
-            else vw_push_local_clipboard();
+            if (LOWORD(wp) == WA_INACTIVE) {
+                vw_release_held_keys();
+                vw_release_held_buttons(1);
+            } else vw_push_local_clipboard();
+            return 0;
+        case WM_CAPTURECHANGED:
+            // Capture was taken away (Alt+Tab, another window, ReleaseCapture).
+            // The matching button-up will not arrive, so release any held buttons.
+            if ((HWND)lp != hwnd) vw_release_held_buttons(0);
             return 0;
         case WM_MOUSEMOVE: {
             int x = GET_X_LPARAM(lp), y = GET_Y_LPARAM(lp);
@@ -2396,8 +2422,15 @@ static LRESULT CALLBACK viewer_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
             uint8_t btn = (msg == WM_RBUTTONDOWN || msg == WM_RBUTTONUP) ? 1 :
                           (msg == WM_MBUTTONDOWN || msg == WM_MBUTTONUP) ? 2 : 0;
             uint8_t dn  = (msg == WM_LBUTTONDOWN || msg == WM_RBUTTONDOWN || msg == WM_MBUTTONDOWN) ? 1 : 0;
-            uint8_t b[2] = { btn, dn };
-            vw_send_bdk(BD_KIND_MOUSE_BUTTON, 0, b, 2);
+            if (dn) {
+                if (!vw_any_held_btn()) SetCapture(hwnd);
+                g_vw.held_btns[btn] = 1;
+                vw_send_mouse_button(btn, 1);
+            } else if (g_vw.held_btns[btn]) {
+                g_vw.held_btns[btn] = 0;
+                vw_send_mouse_button(btn, 0);
+                if (!vw_any_held_btn()) vw_release_held_buttons(1);
+            }
             return 0;
         }
         case WM_MOUSEWHEEL:
@@ -2436,6 +2469,7 @@ static LRESULT CALLBACK viewer_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
             }
             return 0;
         case WM_DESTROY:
+            vw_release_held_buttons(1);
             KillTimer(hwnd, ID_TIMER_VIEW);
             g_vw.running = 0;
             PostQuitMessage(0);
