@@ -255,6 +255,15 @@ static int apply_update_linux_now(GuiState *st, char *self_path, size_t self_cap
     return 0;
 }
 
+// The PIN, code, address and QR belong to one host run: once it ends they no longer open anything.
+static void clear_pairing(GuiState *st) {
+    st->pin[0] = '\0';
+    st->pair_code[0] = '\0';
+    st->url[0] = '\0';
+    st->qr_size = 0;
+    st->qr_bits[0] = '\0';
+}
+
 static void stop_host_graceful(GuiState *st) {
     if (st->pipe_fd >= 0) { close(st->pipe_fd); st->pipe_fd = -1; }
     if (st->host_pid > 0) {
@@ -273,6 +282,7 @@ static void stop_host_graceful(GuiState *st) {
         }
     }
     st->running = 0;
+    clear_pairing(st);
 }
 
 static int start_host_child(GuiState *st) {
@@ -417,6 +427,7 @@ static void poll_host_ipc(GuiState *st) {
             }
             st->host_pid = 0;
             st->running = 0;
+            clear_pairing(st);
         }
     }
 }
@@ -581,7 +592,7 @@ int32_t bd_linux_gui_run(int32_t auto_wan) {
         fSetFg(dpy, gc, 0x121216ul); fFillRect(dpy, win, gc, 28, 162, 448, 72);
         fSetFg(dpy, gc, 0x24242Cul); fDrawRect(dpy, win, gc, 28, 162, 448, 72);
         fSetFg(dpy, gc, 0x8F94A3ul); fDrawStr(dpy, win, gc, 44, 186, L->pin_lbl, (int)strlen(L->pin_lbl));
-        const char *pin_show = st.revealed ? st.pin : "******";
+        const char *pin_show = (st.revealed || !st.pin[0]) ? st.pin : "******";
         fSetFg(dpy, gc, 0xF5F6FAul); fDrawStr(dpy, win, gc, 44, 216, pin_show, (int)strlen(pin_show));
         fSetFg(dpy, gc, 0x1C1D24ul); fFillRect(dpy, win, gc, btn_reveal.x, btn_reveal.y, (unsigned int)btn_reveal.w, (unsigned int)btn_reveal.h);
         fSetFg(dpy, gc, 0x323442ul); fDrawRect(dpy, win, gc, btn_reveal.x, btn_reveal.y, (unsigned int)btn_reveal.w, (unsigned int)btn_reveal.h);
@@ -605,7 +616,7 @@ int32_t bd_linux_gui_run(int32_t auto_wan) {
         fSetFg(dpy, gc, 0x121216ul); fFillRect(dpy, win, gc, 496, 78, 216, 256);
         fSetFg(dpy, gc, 0x24242Cul); fDrawRect(dpy, win, gc, 496, 78, 216, 256);
         fSetFg(dpy, gc, 0xF4F4F6ul); fFillRect(dpy, win, gc, 514, 96, 180, 180);
-        if (st.qr_size >= 21 && st.qr_bits[0]) {
+        if (st.running && st.qr_size >= 21 && st.qr_bits[0]) {
             int qn = st.qr_size;
             int cell = 160 / qn;
             if (cell < 3) cell = 3;
