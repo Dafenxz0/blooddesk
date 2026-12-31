@@ -114,6 +114,7 @@ enum {
 #define WM_BD_HUD_UPDATE  (WM_USER + 40)
 #define WM_BD_STATUS      (WM_USER + 41)
 #define WM_BD_QUIT        (WM_USER + 42)
+#define WM_BD_DISCONNECTED (WM_USER + 43)
 #define ID_TIMER_VIEW     4101
 
 static inline uint16_t rd_u16le(const uint8_t *p) {
@@ -1162,6 +1163,7 @@ typedef struct {
     ParsedTarget tgt;
     HWND hwnd;
     HWND hud_hwnd;
+    HWND overlay_hwnd;
     HFONT f_ui;
     HFONT f_mono;
     CRITICAL_SECTION tx_cs;
@@ -1319,6 +1321,27 @@ static void vw_release_held_keys(void) {
         wr_u16le(b, vk); wr_u16le(b + 2, 0); b[4] = 0; b[5] = 0;
         vw_send_bdk(BD_KIND_KEY_EVENT, 0, b, 6);
     }
+}
+
+static void vw_place_disconnect_card(void) {
+    if (!g_vw.overlay_hwnd || !g_vw.hwnd) return;
+    RECT cr; GetClientRect(g_vw.hwnd, &cr);
+    int w = 372, h = 96;
+    if (w > cr.right - 24) w = cr.right - 24;
+    if (h > cr.bottom - 24) h = cr.bottom - 24;
+    if (w < 160) w = 160;
+    if (h < 64) h = 64;
+    int x = (cr.right - w) / 2;
+    int y = (cr.bottom - h) / 2;
+    MoveWindow(g_vw.overlay_hwnd, x, y, w, h, TRUE);
+}
+
+static void vw_show_disconnect_overlay(void) {
+    if (!g_vw.overlay_hwnd || !g_vw.hwnd) return;
+    vw_place_disconnect_card();
+    ShowWindow(g_vw.overlay_hwnd, SW_SHOW);
+    InvalidateRect(g_vw.overlay_hwnd, NULL, FALSE);
+    if (g_vw.hud_hwnd) ShowWindow(g_vw.hud_hwnd, SW_HIDE);
 }
 
 static void vw_send_ping(void) {
@@ -2112,7 +2135,8 @@ static DWORD WINAPI vw_ws_thread(LPVOID param) {
     free(msg);
     if (g_vw.running) {
         snprintf(g_vw.status_text, sizeof(g_vw.status_text), "Disconnected from %s", g_vw.tgt.host);
-        if (IsWindow(g_vw.hwnd)) PostMessageW(g_vw.hwnd, WM_BD_STATUS, 0, 0);
+        InterlockedExchange(&g_vw.authed, 0);
+        if (IsWindow(g_vw.hwnd)) PostMessageW(g_vw.hwnd, WM_BD_DISCONNECTED, 0, 0);
     }
     return 0;
 
@@ -2210,6 +2234,10 @@ static void vw_update_title(void) {
     if (g_vw.authed) {
         _snwprintf(title, 256, L"BloodDesk — %ls · %ld FPS · %ld ms · %ls · %ls · %ls (F11 Full · Ctrl+Alt+Home Grab)",
             wh, g_vw.fps, g_vw.rtt_ms, tr, gpu, gr);
+    } else if (g_vw.frames_total > 0 && g_vw.status_text[0]) {
+        wchar_t st[160] = {0};
+        MultiByteToWideChar(CP_UTF8, 0, g_vw.status_text, -1, st, 160);
+        _snwprintf(title, 256, L"BloodDesk — %ls · %ls", wh, st);
     } else {
         _snwprintf(title, 256, L"BloodDesk Viewer — %ls", wh);
     }
@@ -2313,6 +2341,50 @@ static LRESULT CALLBACK hud_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     return DefWindowProcW(hwnd, msg, wp, lp);
 }
 
+static LRESULT CALLBACK overlay_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    if (msg == WM_ERASEBKGND) return 1;
+    if (msg == WM_PAINT) {
+        PAINTSTRUCT ps;
+        HDC hdc = BeginPaint(hwnd, &ps);
+        RECT rc; GetClientRect(hwnd, &rc);
+
+        HBRUSH bg = CreateSolidBrush(RGB(14, 15, 20));
+        FillRect(hdc, &rc, bg);
+        DeleteObject(bg);
+
+        HBRUSH accent = CreateSolidBrush(RGB(217, 20, 58));
+        RECT bar = { 0, 0, 4, rc.bottom };
+        FillRect(hdc, &bar, accent);
+        DeleteObject(accent);
+
+        HPEN pen = CreatePen(PS_SOLID, 1, RGB(38, 40, 52));
+        HGDIOBJ op = SelectObject(hdc, pen);
+        HGDIOBJ ob = SelectObject(hdc, GetStockObject(NULL_BRUSH));
+        Rectangle(hdc, 0, 0, rc.right, rc.bottom);
+        SelectObject(hdc, ob);
+        SelectObject(hdc, op);
+        DeleteObject(pen);
+
+        SetBkMode(hdc, TRANSPARENT);
+        HGDIOBJ of = SelectObject(hdc, g_vw.f_ui);
+        SetTextColor(hdc, RGB(238, 240, 245));
+        RECT title = { 20, 16, rc.right - 16, 40 };
+        DrawTextW(hdc, L"Disconnected", -1, &title, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+
+        SelectObject(hdc, g_vw.f_mono);
+        SetTextColor(hdc, RGB(155, 159, 171));
+        wchar_t host[128] = {0};
+        MultiByteToWideChar(CP_UTF8, 0, g_vw.tgt.host, -1, host, 128);
+        RECT sub = { 20, 44, rc.right - 16, 76 };
+        DrawTextW(hdc, host, -1, &sub, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+
+        SelectObject(hdc, of);
+        EndPaint(hwnd, &ps);
+        return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
 static LRESULT CALLBACK viewer_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
         case WM_ERASEBKGND:
@@ -2358,6 +2430,9 @@ static LRESULT CALLBACK viewer_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
         case WM_SIZE: {
             int cw = LOWORD(lp), ch = HIWORD(lp);
             if (g_vw.hud_hwnd && cw > 0) MoveWindow(g_vw.hud_hwnd, 0, 0, cw, 32, TRUE);
+            if (g_vw.overlay_hwnd && IsWindowVisible(g_vw.overlay_hwnd) && cw > 0 && ch > 0) {
+                vw_place_disconnect_card();
+            }
             if (cw > 16 && ch > 16) {
                 EnterCriticalSection(&g_vw.vid_cs);
                 vp_resize_swapchain(&g_vw.vid, (uint32_t)cw, (uint32_t)ch);
@@ -2424,6 +2499,12 @@ static LRESULT CALLBACK viewer_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
         case WM_BD_STATUS:
             vw_update_title();
             InvalidateRect(hwnd, NULL, FALSE);
+            return 0;
+        case WM_BD_DISCONNECTED:
+            vw_release_held_keys();
+            vw_update_title();
+            if (g_vw.frames_total > 0) vw_show_disconnect_overlay();
+            else InvalidateRect(hwnd, NULL, FALSE);
             return 0;
         case WM_TIMER:
             if (wp == ID_TIMER_VIEW) {
@@ -2517,6 +2598,15 @@ int32_t bd_viewer_run(const uint8_t *target, size_t target_len, const uint8_t *p
     hwc.lpszClassName = L"BloodDeskViewerHud";
     RegisterClassExW(&hwc);
 
+    WNDCLASSEXW owc;
+    memset(&owc, 0, sizeof(owc));
+    owc.cbSize = sizeof(owc);
+    owc.lpfnWndProc = overlay_wndproc;
+    owc.hInstance = hInst;
+    owc.hCursor = LoadCursorA(NULL, IDC_ARROW);
+    owc.lpszClassName = L"BloodDeskViewerOverlay";
+    RegisterClassExW(&owc);
+
     int sw = GetSystemMetrics(SM_CXSCREEN), sh = GetSystemMetrics(SM_CYSCREEN);
     int ww = sw > 1440 ? 1280 : (sw * 85 / 100);
     int wh = sh > 900 ? 740 : (sh * 82 / 100);
@@ -2536,6 +2626,8 @@ int32_t bd_viewer_run(const uint8_t *target, size_t target_len, const uint8_t *p
 
     g_vw.hud_hwnd = CreateWindowExW(0, hwc.lpszClassName, L"",
         WS_CHILD, 0, 0, ww, 32, g_vw.hwnd, NULL, hInst, NULL);
+    g_vw.overlay_hwnd = CreateWindowExW(0, owc.lpszClassName, L"",
+        WS_CHILD, 0, 0, 372, 96, g_vw.hwnd, NULL, hInst, NULL);
 
     RECT cr; GetClientRect(g_vw.hwnd, &cr);
     vp_init_d3d(&g_vw.vid, g_vw.hwnd, (uint32_t)cr.right, (uint32_t)cr.bottom);
