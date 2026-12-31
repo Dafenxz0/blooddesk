@@ -1451,6 +1451,14 @@ public final class MainActivity extends Activity implements BdkClient.Listener,
                     surfaceView.applyPrefs(prefs);
                 }));
 
+        body.addView(buildLiveToggleRow(
+                I18n.t("Cursor local", "Local cursor"), null,
+                () -> prefs.localCursor,
+                () -> {
+                    prefs.localCursor = !prefs.localCursor; prefs.save();
+                    surfaceView.applyPrefs(prefs);
+                }));
+
         presentBottomSheet(I18n.t("Control", "Control"), body);
     }
 

@@ -14,6 +14,7 @@ public final class UiPrefs {
     public int pointerSpeed = 1;               // 0 = Precise, 1 = Normal, 2 = Fast
     public boolean autoFollowCursor = true;
     public boolean scrollRail = true;
+    public boolean localCursor = true;
     public boolean haptics = true;
     public boolean showTelemetry = true;
     public boolean gamePadEnabled = false;     // Holdable WASD + Space + L/R + 1-4 gaming overlay
@@ -28,6 +29,7 @@ public final class UiPrefs {
         pointerSpeed = sp.getInt("pointer_speed", 1);
         autoFollowCursor = sp.getBoolean("auto_follow", true);
         scrollRail = sp.getBoolean("scroll_rail", true);
+        localCursor = sp.getBoolean("local_cursor", true);
         haptics = sp.getBoolean("haptics", true);
         showTelemetry = sp.getBoolean("show_telemetry", true);
         gamePadEnabled = sp.getBoolean("gamepad", false);
@@ -42,6 +44,7 @@ public final class UiPrefs {
                 .putInt("pointer_speed", pointerSpeed)
                 .putBoolean("auto_follow", autoFollowCursor)
                 .putBoolean("scroll_rail", scrollRail)
+                .putBoolean("local_cursor", localCursor)
                 .putBoolean("haptics", haptics)
                 .putBoolean("show_telemetry", showTelemetry)
                 .putBoolean("gamepad", gamePadEnabled)

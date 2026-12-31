@@ -7,6 +7,7 @@ import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.Matrix;
 import android.graphics.Paint;
+import android.graphics.Path;
 import android.graphics.Rect;
 import android.graphics.RectF;
 import android.graphics.SurfaceTexture;
@@ -15,6 +16,7 @@ import android.media.MediaFormat;
 import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.view.Choreographer;
 import android.view.HapticFeedbackConstants;
 import android.view.MotionEvent;
@@ -47,6 +49,7 @@ public final class RemoteSurfaceView extends FrameLayout implements TextureView.
 
     private static final float MIN_ZOOM = 1.0f;
     private static final float MAX_ZOOM = 8.0f;
+    private static final long LOCAL_CURSOR_TIMEOUT_MS = 2500L;
 
     private final InputSink sink;
     private final TextureView videoView;
@@ -58,6 +61,9 @@ public final class RemoteSurfaceView extends FrameLayout implements TextureView.
     private final Paint railTrackPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint railThumbPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint lpRingPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint cursorFillPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint cursorStrokePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Path cursorPath = new Path();
     private final Rect srcRect = new Rect();
     private final RectF dstRect = new RectF();
     private final RectF railRect = new RectF();
@@ -67,6 +73,7 @@ public final class RemoteSurfaceView extends FrameLayout implements TextureView.
     private final BitmapFactory.Options jpegOpts = new BitmapFactory.Options();
     private final AtomicBoolean vsyncQueued = new AtomicBoolean(false);
     private final Runnable longPressTask;
+    private final Runnable hideLocalCursorTask;
     private final Choreographer.FrameCallback vsyncCallback;
 
     // Hardware H.264 MediaCodec state
@@ -96,13 +103,15 @@ public final class RemoteSurfaceView extends FrameLayout implements TextureView.
     private volatile boolean dragLocked = false;
     private volatile boolean autoFollow = true;
     private volatile boolean scrollRailEnabled = true;
+    private volatile boolean localCursorEnabled = true;
     private volatile boolean hapticsEnabled = true;
     private volatile float pointerGain = 1.0f;
 
-    // Logical cursor coordinates in remote pixels (never painted as an artificial overlay!)
+    // Logical cursor coordinates in remote pixels (optional zero-RTT local arrow in trackpad mode)
     private float curPxX = 0f;
     private float curPxY = 0f;
     private boolean cursorInitialized = false;
+    private volatile long lastLocalCursorMoveMs = 0L;
 
     // Camera zoom & pan
     private float zoom = 1.0f;
@@ -184,6 +193,18 @@ public final class RemoteSurfaceView extends FrameLayout implements TextureView.
                 canvas.drawCircle(rippleX, rippleY, r, ripplePaint);
             }
 
+            int rw = remoteW;
+            int rh = remoteH;
+            if (localCursorEnabled && !touchMode && cursorInitialized && rw > 0 && rh > 0
+                    && lastLocalCursorMoveMs > 0L
+                    && (SystemClock.uptimeMillis() - lastLocalCursorMoveMs) < LOCAL_CURSOR_TIMEOUT_MS) {
+                // Recompute so H.264 mode always aligns with zoom/pan transforms.
+                computeDstRect(vw, vh, rw, rh, dstRect);
+                float cx = dstRect.left + (curPxX / rw) * dstRect.width();
+                float cy = dstRect.top + (curPxY / rh) * dstRect.height();
+                drawLocalCursor(canvas, cx, cy, dens);
+            }
+
             if (scrollRailEnabled && remoteW > 0 && remoteH > 0) {
                 float rw = 4.5f * dens;
                 float pad = 6f * dens;
@@ -216,6 +237,13 @@ public final class RemoteSurfaceView extends FrameLayout implements TextureView.
         railThumbPaint.setStyle(Paint.Style.FILL);
         railThumbPaint.setColor(Color.argb(145, 217, 20, 58));
 
+        cursorFillPaint.setStyle(Paint.Style.FILL);
+        cursorFillPaint.setColor(Color.WHITE);
+        cursorStrokePaint.setStyle(Paint.Style.STROKE);
+        cursorStrokePaint.setColor(Color.rgb(11, 12, 14));
+        cursorStrokePaint.setStrokeJoin(Paint.Join.ROUND);
+        cursorStrokePaint.setStrokeCap(Paint.Cap.ROUND);
+
         videoView = new TextureView(ctx);
         videoView.setSurfaceTextureListener(this);
         videoView.setOpaque(false);
@@ -223,6 +251,7 @@ public final class RemoteSurfaceView extends FrameLayout implements TextureView.
 
         overlayView = new OverlayView(ctx);
         addView(overlayView, new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT));
+        this.hideLocalCursorTask = () -> overlayView.invalidate();
 
         this.vsyncCallback = frameTimeNanos -> {
             vsyncQueued.set(false);
@@ -271,8 +300,13 @@ public final class RemoteSurfaceView extends FrameLayout implements TextureView.
         this.canvasLocked = p.lockCanvas;
         this.autoFollow = p.autoFollowCursor;
         this.scrollRailEnabled = p.scrollRail;
+        this.localCursorEnabled = p.localCursor;
         this.hapticsEnabled = p.haptics;
         this.pointerGain = p.pointerGainMultiplier();
+        if (!p.localCursor) {
+            lastLocalCursorMoveMs = 0L;
+            overlayView.removeCallbacks(hideLocalCursorTask);
+        }
         requestRender();
     }
 
@@ -299,6 +333,8 @@ public final class RemoteSurfaceView extends FrameLayout implements TextureView.
             pendingKeyH = 0;
             h264Mode = false;
         }
+        lastLocalCursorMoveMs = 0L;
+        overlayView.removeCallbacks(hideLocalCursorTask);
         requestRender();
     }
 
@@ -688,6 +724,21 @@ public final class RemoteSurfaceView extends FrameLayout implements TextureView.
         }
     }
 
+    private void drawLocalCursor(Canvas canvas, float cx, float cy, float dens) {
+        cursorPath.reset();
+        cursorPath.moveTo(cx, cy);
+        cursorPath.lineTo(cx, cy + 12.4f * dens);
+        cursorPath.lineTo(cx + 3.1f * dens, cy + 9.3f * dens);
+        cursorPath.lineTo(cx + 5.4f * dens, cy + 14.0f * dens);
+        cursorPath.lineTo(cx + 7.4f * dens, cy + 13.2f * dens);
+        cursorPath.lineTo(cx + 5.1f * dens, cy + 8.6f * dens);
+        cursorPath.lineTo(cx + 9.3f * dens, cy + 8.6f * dens);
+        cursorPath.close();
+        cursorStrokePaint.setStrokeWidth(1.3f * dens);
+        canvas.drawPath(cursorPath, cursorStrokePaint);
+        canvas.drawPath(cursorPath, cursorFillPaint);
+    }
+
     private void computeDstRect(int vw, int vh, int rw, int rh, RectF out) {
         float baseScale = Math.min((float) vw / rw, (float) vh / rh);
         float dw = rw * baseScale * zoom;
@@ -854,6 +905,12 @@ public final class RemoteSurfaceView extends FrameLayout implements TextureView.
                         curPxY = Math.max(0f, Math.min(remoteH - 1f, curPxY + dy * scale));
                         autoFollowIfZoomed();
                         throttledCursorSend();
+                        if (localCursorEnabled) {
+                            lastLocalCursorMoveMs = SystemClock.uptimeMillis();
+                            overlayView.removeCallbacks(hideLocalCursorTask);
+                            overlayView.postDelayed(hideLocalCursorTask, LOCAL_CURSOR_TIMEOUT_MS);
+                            overlayView.postInvalidateOnAnimation();
+                        }
                         if (zoom > 1.05f && autoFollow) requestRender();
                     } else {
                         mapDirectPoint(x, y);

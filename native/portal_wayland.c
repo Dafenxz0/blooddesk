@@ -707,6 +707,9 @@ static int open_pictures(void) {
 static int open_session(void) {
     char why[256];
     uint32_t no = 2u;
+    int tried_cast_only = 0;
+retry_open:
+    {
     const char *sess_iface = P.has_remote ? BD_PORTAL_REMOTE : BD_PORTAL_CAST;
     P.closed = 0;
     P.complained = 0;
@@ -720,7 +723,13 @@ static int open_session(void) {
         m = call_new(BD_PORTAL_REMOTE, "SelectDevices", NULL, 1, 1);
         if (m) p_sd_bus_message_append(m, "{sv}{sv}", "types", "u", (uint32_t)req_dev, "persist_mode", "u", (uint32_t)2u);
         if (m && P.token[0]) p_sd_bus_message_append(m, "{sv}", "restore_token", "s", (const char *)P.token);
-        if ((no = ask_portal(m, why, sizeof(why))) != 0u) goto fail;
+        if ((no = ask_portal(m, why, sizeof(why))) != 0u) {
+            if (no == 1u) goto fail;
+            /* Some portals (e.g. niri / older xdg-desktop-portal-gnome) reject persist_mode or restore_token. */
+            m = call_new(BD_PORTAL_REMOTE, "SelectDevices", NULL, 1, 1);
+            if (m) p_sd_bus_message_append(m, "{sv}", "types", "u", (uint32_t)req_dev);
+            if ((no = ask_portal(m, why, sizeof(why))) != 0u) goto fail;
+        }
     }
 
     /* Prefer cursor_mode=2 (embedded cursor inside PipeWire frame), else 1 (hidden), else 4 (metadata). */
@@ -754,15 +763,25 @@ static int open_session(void) {
 
 fail:
     shut_session();
+    if (no != 1u && P.has_remote && !tried_cast_only && P.avail_src_types != 0u) {
+        fprintf(stderr, "[blooddesk] RemoteDesktop portal failed (%s); retrying ScreenCast-only...\n", why);
+        P.has_remote = 0;
+        tried_cast_only = 1;
+        goto retry_open;
+    }
     if (screen_locked()) {
         P.state = PS_LOCKED;
         P.retry_at = portal_now_us() + 2000000ull;
     } else {
         fprintf(stderr, "[blooddesk] portal session failed: %s\n", why);
+        if (getenv("NIRI_SOCKET")) {
+            fprintf(stderr, "[blooddesk] niri hint: ensure xdg-desktop-portal-gnome and pipewire are installed and running.\n");
+        }
         P.state = (no == 1u) ? PS_STOPPED : PS_SHUT;
         P.retry_at = UINT64_MAX;
     }
     return -1;
+    }
 }
 
 static void do_point(void) {

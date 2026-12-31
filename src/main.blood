@@ -213,7 +213,7 @@ priv fn run_cli() -> u8 needs {
         }
         return run_windows_cli()?
     } else if cmd == "host" {
-        let known = ["--port", "--fps", "--pin", "--password", "--public", "--relay", "--relay-key", "--window", "--gui-ipc", "--hdr", "--view-only", "--no-keyboard", "--no-clipboard", "--no-files", "--no-takeover"]
+        let known = ["--port", "--fps", "--pin", "--password", "--public", "--relay", "--relay-key", "--window", "--gui-ipc", "--hdr", "--eco", "--view-only", "--no-keyboard", "--no-clipboard", "--no-files", "--no-takeover"]
         let takes_val = ["--port", "--fps", "--pin", "--password", "--public", "--relay", "--relay-key", "--window"]
         if validate_cli_flags(args, known, takes_val) is .Some(err) {
             std.sys.Stdio.eprintln("[blooddesk] $err")
@@ -232,7 +232,11 @@ priv fn run_cli() -> u8 needs {
             std.sys.Stdio.eprintln("[blooddesk] invalid --fps value '$raw_fps': must be between 5 and 120")
             return 2
         }
-        let fps = raw_fps
+        let eco_mode = has_flag(args, "--eco")
+        let fps = if eco_mode && raw_fps > 20 { 20 } else { raw_fps }
+        if eco_mode {
+            std.sys.Stdio.eprintln("[blooddesk] Eco mode enabled (max $fps FPS, HDR off — low CPU/RAM profile).")
+        }
         let cli_pin = parse_str_flag(args, "--pin", "")
         let env_pin = std.sys.Env.var("BDK_PIN") ?? ""
         let pin = if !cli_pin.is_empty() { cli_pin } else { env_pin }
@@ -266,7 +270,7 @@ priv fn run_cli() -> u8 needs {
             }
         }
         let gui_ipc = has_flag(args, "--gui-ipc")
-        let allow_hdr = has_flag(args, "--hdr")
+        let allow_hdr = !eco_mode && has_flag(args, "--hdr")
         let view_only = has_flag(args, "--view-only")
         let no_keyboard = view_only || has_flag(args, "--no-keyboard")
         let no_clipboard = view_only || has_flag(args, "--no-clipboard")
@@ -766,8 +770,8 @@ USAGE:
   blooddesk view <code|url|host:port> [--pin 482917]
       Open the native GPU viewer (Windows D3D11 + Media Foundation / Linux X11 + low-delay H.264, global Alt+Tab/Win, F11 fullscreen).
 
-  blooddesk host [--port 21118] [--pin 482917] [--password SECRET] [--fps 120] [--window <title|hwnd>] [--hdr] [--view-only] [--no-keyboard] [--no-clipboard] [--no-files] [--no-takeover] [--public https://tunnel] [--relay h1:21116,h2:21116] [--relay-key SECRET]
-      Start the live desktop host (auto HTTP + TLS 1.3 HTTPS/WSS on the same port) + BloodHTTP + optional relay registration (rendezvous discovery + host standby; viewer-side relay routing pending).
+  blooddesk host [--port 21118] [--pin 482917] [--password SECRET] [--fps 120] [--eco] [--window <title|hwnd>] [--hdr] [--view-only] [--no-keyboard] [--no-clipboard] [--no-files] [--no-takeover] [--public https://tunnel] [--relay h1:21116,h2:21116] [--relay-key SECRET]
+      Start the live desktop host (auto HTTP + TLS 1.3 HTTPS/WSS on the same port) + BloodHTTP + optional relay registration (`--eco`: low-CPU/RAM 20 FPS profile; headless Linux: run under `Xvfb :99 -screen 0 1920x1080x24`; viewer-side relay routing pending).
 
   blooddesk password <set [<SECRET>]|clear>
       Save or clear the persistent unattended password hash in config.ini (min 4 chars; omit <SECRET> to read from stdin).
