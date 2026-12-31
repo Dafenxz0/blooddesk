@@ -515,9 +515,11 @@ int32_t bd_win_monitor_count(void) { return 1; }
 int32_t bd_win_set_monitor(int32_t idx) { (void)idx; return 0; }
 int32_t bd_win_list_windows(uint8_t *dst, size_t cap) { (void)dst; (void)cap; return -1; }
 int32_t bd_win_set_window(const uint8_t *q, size_t q_len) { (void)q; (void)q_len; return -1; }
+#if !defined(__linux__)
 int32_t bd_audio_start(void) { return -1; }
 int32_t bd_audio_read_adpcm(uint8_t *out, size_t out_cap) { (void)out; (void)out_cap; return 0; }
 void bd_audio_stop(void) {}
+#endif
 
 #if defined(__linux__)
 #include <dlfcn.h>
@@ -529,6 +531,199 @@ void bd_audio_stop(void) {}
 #include <signal.h>
 #include <poll.h>
 #include <time.h>
+
+// Linux loopback system audio capture via PipeWire (pw-record) or PulseAudio/pipewire-pulse (parec).
+// Streams 24 kHz mono signed 16-bit PCM and packs the exact IMA-ADPCM frame format as audio_win32.c.
+static int   g_aud_fd = -1;
+static pid_t g_aud_pid = -1;
+static int   g_aud_pred = 0;
+static int   g_aud_idx = 0;
+static int16_t g_aud_left = 0;
+static int   g_aud_left_n = 0;
+static uint8_t g_aud_odd_byte = 0;
+static int   g_aud_odd_n = 0;
+
+static const int BD_IMA_STEP[89] = {
+    7,8,9,10,11,12,13,14,16,17,19,21,23,25,28,31,34,37,41,45,50,55,60,66,73,80,88,97,107,118,
+    130,143,157,173,190,209,230,253,279,307,337,371,408,449,494,544,598,658,724,796,876,963,
+    1060,1166,1282,1411,1552,1707,1878,2066,2272,2499,2749,3024,3327,3660,4026,4428,4871,5358,
+    5894,6484,7132,7845,8630,9493,10442,11487,12635,13899,15289,16818,18500,20350,22385,24623,
+    27086,29794,32767
+};
+static const int BD_IMA_IDX_TBL[16] = { -1,-1,-1,-1,2,4,6,8,-1,-1,-1,-1,2,4,6,8 };
+
+static uint8_t bd_ima_encode_sample(int16_t sample) {
+    int diff = (int)sample - g_aud_pred;
+    int sign = 0;
+    if (diff < 0) { sign = 8; diff = -diff; }
+    int step = BD_IMA_STEP[g_aud_idx];
+    int code = 0;
+    int vpdiff = step >> 3;
+    if (diff >= step) { code |= 4; diff -= step; vpdiff += step; }
+    step >>= 1;
+    if (diff >= step) { code |= 2; diff -= step; vpdiff += step; }
+    step >>= 1;
+    if (diff >= step) { code |= 1; vpdiff += step; }
+    g_aud_pred += sign ? -vpdiff : vpdiff;
+    if (g_aud_pred > 32767) g_aud_pred = 32767;
+    if (g_aud_pred < -32768) g_aud_pred = -32768;
+    code |= sign;
+    g_aud_idx += BD_IMA_IDX_TBL[code];
+    if (g_aud_idx < 0) g_aud_idx = 0;
+    if (g_aud_idx > 88) g_aud_idx = 88;
+    return (uint8_t)(code & 0x0F);
+}
+
+static int bd_in_path(const char *cmd) {
+    const char *path = getenv("PATH");
+    if (!path || !cmd) return 0;
+    const char *p = path;
+    while (*p) {
+        const char *col = strchr(p, ':');
+        size_t len = col ? (size_t)(col - p) : strlen(p);
+        if (len > 0 && len + 1 + strlen(cmd) < 512) {
+            char full[512];
+            memcpy(full, p, len);
+            full[len] = '/';
+            strcpy(full + len + 1, cmd);
+            if (access(full, X_OK) == 0) return 1;
+        }
+        if (!col) break;
+        p = col + 1;
+    }
+    return 0;
+}
+
+void bd_audio_stop(void) {
+    if (g_aud_fd >= 0) { close(g_aud_fd); g_aud_fd = -1; }
+    if (g_aud_pid > 0) {
+        kill(g_aud_pid, SIGTERM);
+        int status = 0;
+        for (int i = 0; i < 10; i++) {
+            if (waitpid(g_aud_pid, &status, WNOHANG) != 0) break;
+            struct timespec ts = { 0, 5000000 };
+            nanosleep(&ts, NULL);
+        }
+        if (waitpid(g_aud_pid, &status, WNOHANG) == 0) {
+            kill(g_aud_pid, SIGKILL);
+            waitpid(g_aud_pid, &status, 0);
+        }
+        g_aud_pid = -1;
+    }
+    g_aud_pred = 0;
+    g_aud_idx = 0;
+    g_aud_left_n = 0;
+    g_aud_odd_n = 0;
+}
+
+static int bd_audio_spawn(char *const argv[]) {
+    int pfd[2];
+    if (pipe(pfd) != 0) return -1;
+    pid_t pid = fork();
+    if (pid < 0) { close(pfd[0]); close(pfd[1]); return -1; }
+    if (pid == 0) {
+        close(pfd[0]);
+        dup2(pfd[1], STDOUT_FILENO);
+        close(pfd[1]);
+        int devnull = open("/dev/null", O_WRONLY);
+        if (devnull >= 0) { dup2(devnull, STDERR_FILENO); close(devnull); }
+        execvp(argv[0], argv);
+        _exit(127);
+    }
+    close(pfd[1]);
+    int fl = fcntl(pfd[0], F_GETFL, 0);
+    if (fl >= 0) fcntl(pfd[0], F_SETFL, fl | O_NONBLOCK);
+    g_aud_fd = pfd[0];
+    g_aud_pid = pid;
+    // Detect immediate daemon failure (e.g. pw-record installed without running PipeWire).
+    struct pollfd pf = { g_aud_fd, POLLIN | POLLHUP | POLLERR, 0 };
+    if (poll(&pf, 1, 60) > 0 && (pf.revents & (POLLHUP | POLLERR)) && !(pf.revents & POLLIN)) {
+        bd_audio_stop();
+        return -1;
+    }
+    int st = 0;
+    if (waitpid(g_aud_pid, &st, WNOHANG) != 0) {
+        close(g_aud_fd);
+        g_aud_fd = -1;
+        g_aud_pid = -1;
+        return -1;
+    }
+    return 0;
+}
+
+int32_t bd_audio_start(void) {
+    if (g_aud_fd >= 0) return 0;
+    g_aud_pred = 0;
+    g_aud_idx = 0;
+    g_aud_left_n = 0;
+    g_aud_odd_n = 0;
+    if (bd_in_path("pw-record")) {
+        char *argv[] = {
+            "pw-record", "-P", "stream.capture.sink=true",
+            "--raw", "--format", "s16", "--rate", "24000", "--channels", "1", "-", NULL
+        };
+        if (bd_audio_spawn(argv) == 0) return 0;
+    }
+    if (bd_in_path("parec")) {
+        char *argv[] = {
+            "parec", "-d", "@DEFAULT_MONITOR@",
+            "--raw", "--format=s16le", "--rate=24000", "--channels=1", NULL
+        };
+        if (bd_audio_spawn(argv) == 0) return 0;
+    }
+    return -1;
+}
+
+int32_t bd_audio_read_adpcm(uint8_t *out, size_t out_cap) {
+    if (g_aud_fd < 0 || !out || out_cap < 32u) return -1;
+    int16_t pcm24[1024];
+    size_t pcm_n = 0;
+    if (g_aud_left_n) { pcm24[pcm_n++] = g_aud_left; g_aud_left_n = 0; }
+    uint8_t raw[1921];
+    size_t off = 0;
+    if (g_aud_odd_n) { raw[0] = g_aud_odd_byte; off = 1; g_aud_odd_n = 0; }
+    size_t want = (960u - pcm_n) * 2u;
+    if (want > sizeof(raw) - off) want = sizeof(raw) - off;
+    ssize_t n = read(g_aud_fd, raw + off, want);
+    if (n < 0) {
+        if (errno == EAGAIN || errno == EWOULDBLOCK) {
+            if (off) { g_aud_odd_byte = raw[0]; g_aud_odd_n = 1; }
+            return 0;
+        }
+        bd_audio_stop();
+        return -1;
+    }
+    if (n == 0) {
+        bd_audio_stop();
+        return -1;
+    }
+    size_t total_b = off + (size_t)n;
+    if (total_b & 1u) { g_aud_odd_byte = raw[--total_b]; g_aud_odd_n = 1; }
+    size_t ns = total_b / 2u;
+    int non_silent = 0;
+    for (size_t i = 0; i < ns && pcm_n < 1024u; i++) {
+        int16_t s = (int16_t)((uint16_t)raw[i * 2u] | ((uint16_t)raw[i * 2u + 1u] << 8));
+        if (s > 40 || s < -40) non_silent = 1;
+        pcm24[pcm_n++] = s;
+    }
+    if (pcm_n & 1u) { g_aud_left = pcm24[--pcm_n]; g_aud_left_n = 1; }
+    if (pcm_n < 4u || !non_silent) return 0;
+    size_t nib_bytes = (pcm_n + 1u) / 2u;
+    if (4u + nib_bytes > out_cap) {
+        pcm_n = (out_cap - 4u) * 2u;
+        nib_bytes = (pcm_n + 1u) / 2u;
+    }
+    out[0] = 24u;
+    out[1] = (uint8_t)(g_aud_pred & 0xFF);
+    out[2] = (uint8_t)((g_aud_pred >> 8) & 0xFF);
+    out[3] = (uint8_t)(g_aud_idx & 0xFF);
+    for (size_t i = 0; i < nib_bytes; i++) {
+        uint8_t lo = bd_ima_encode_sample(pcm24[i * 2u]);
+        uint8_t hi = (i * 2u + 1u < pcm_n) ? bd_ima_encode_sample(pcm24[i * 2u + 1u]) : 0u;
+        out[4u + i] = (uint8_t)(lo | (hi << 4));
+    }
+    return (int32_t)(4u + nib_bytes);
+}
 extern int32_t bd_linux_gui_run(int32_t auto_wan);
 extern int32_t bd_portal_start(void);
 extern int32_t bd_portal_is_active(void);

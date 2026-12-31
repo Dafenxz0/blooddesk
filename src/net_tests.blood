@@ -247,6 +247,24 @@ test "relay_auth_allowed enforces constant-time shared key digest when configure
     assert !relay_auth_allowed("s3cr3t-relay", .RendezvousRegister, good)
 }
 
+test "is_relay_data_ack validates exact 24-byte BDK1 RelayData header (#111)" {
+    let good = std.bytes.Bytes.with_capacity(24)
+    blooddesk.proto.encode_header_into(mut good, blooddesk.proto.FrameHeader { kind: .RelayData, flags: 0, seq: 1, payload_len: 8 })
+    good.push_u64_le(482_917_304)
+    assert is_relay_data_ack(good.view_of())
+    assert !is_relay_data_ack(good.view_of()[0..16])
+
+    let wrong_kind = std.bytes.Bytes.with_capacity(24)
+    blooddesk.proto.encode_header_into(mut wrong_kind, blooddesk.proto.FrameHeader { kind: .Ping, flags: 0, seq: 1, payload_len: 8 })
+    wrong_kind.push_u64_le(482_917_304)
+    assert !is_relay_data_ack(wrong_kind.view_of())
+
+    let wrong_magic = std.bytes.Bytes.with_capacity(24)
+    wrong_magic.push_byte('X')
+    wrong_magic.push_bytes(good.view_of()[1..24])
+    assert !is_relay_data_ack(wrong_magic.view_of())
+}
+
 test "next_relay_backoff doubles exponentially from 3s to 30s cap (#50)" {
     assert next_relay_backoff(0) == 3_000_000_000
     assert next_relay_backoff(3_000_000_000) == 6_000_000_000

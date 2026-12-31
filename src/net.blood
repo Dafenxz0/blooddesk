@@ -225,6 +225,23 @@ priv struct ActiveBridge {
     pub bytes: u64
 }
 
+priv struct PendingBridge {
+    pub local_fd: std.os.Fd
+    pub relay_fd: std.os.Fd
+    pub hdr: std.bytes.Bytes
+    pub deadline_ns: u64
+}
+
+/// True when a 24-byte buffer is a complete BDK1 `RelayData` rendezvous-ready header (16B header + 8B token).
+pub fn is_relay_data_ack(buf: [u8]) -> bool {
+    buf.len == 24
+        && buf[0] == blooddesk.proto.MAGIC_0
+        && buf[1] == blooddesk.proto.MAGIC_1
+        && buf[2] == blooddesk.proto.MAGIC_2
+        && buf[3] == blooddesk.proto.MAGIC_3
+        && buf[4] == blooddesk.proto.PacketKind.RelayData.to_u8()
+}
+
 priv const RELAY_CTRL_DEADLINE_NS: u64 = 2_000_000_000
 priv const RELAY_PENDING_TTL_NS: u64 = 30_000_000_000
 priv const RELAY_IDLE_TTL_NS: u64 = 60_000_000_000
@@ -653,6 +670,175 @@ pub fn probe_peer(
             1
         }
     }
+}
+
+/// Runs a local loopback TCP tunnel (`127.0.0.1:<local_port>`) forwarding any BloodDesk viewer (browser, Android,
+/// or native `blooddesk view`) through the rendezvous/relay server to `target_device_id`.
+pub fn relay_bridge(
+    server_addr: str,
+    target_device_id: u32,
+    local_port: u16,
+    relay_key: str,
+) -> u8 needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, blooddesk.platform.DeskPlatform } fails {
+    std.sys.IoError,
+    std.Malformed,
+} {
+    let relay_sa = match resolve_socket_addr(server_addr) {
+        .Some(sa) => sa
+        .None => fail std.Malformed { at: 0 }
+    }
+    let bind_sa = match resolve_socket_addr("127.0.0.1:$local_port") {
+        .Some(sa) => sa
+        .None => fail std.Malformed { at: 0 }
+    }
+    let listener = std.sys.Net.listen(bind_sa, std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    let _ = set_nb(listener, true)
+
+    let id_fmt = blooddesk.proto.format_device_id(target_device_id)
+    let banner = "[blooddesk] Relay tunnel ready for $id_fmt via $server_addr -> http://127.0.0.1:$local_port/ (or: blooddesk view 127.0.0.1:$local_port)\n"
+    std.sys.Stdio.write_out(std.bytes.of_str(banner).view_of())?
+
+    let tok_pl = std.bytes.Bytes.with_capacity(8)
+    tok_pl.push_u64_le(target_device_id.to_u64())
+    let tmp = std.bytes.Bytes.with_capacity(24)
+    let pump_buf = std.bytes.Bytes.with_capacity(16_384)
+    let pending: Vec<PendingBridge> = []
+    let bridges: Vec<ActiveBridge> = []
+
+    while true {
+        let progressed = false
+        let now_ns = std.perf.now_ns()
+
+        let accepts: u32 = 0
+        while accepts < 16 {
+            match try std.sys.Net.accept(listener) {
+                .Ok(lfd) => {
+                    accepts += 1
+                    progressed = true
+                    let r_res = try std.sys.Net.connect(relay_sa, .Some(std.os.Timespec { sec: RELAY_CONNECT_TIMEOUT_SEC, nsec: RELAY_CONNECT_TIMEOUT_NSEC }))
+                    match move r_res {
+                        .Ok(rfd) => {
+                            let ok = send_relay_auth(rfd, relay_key)
+                                && send_bdk_quiet(rfd, .RelayReady, 0, 1, tok_pl.view_of())
+                                && set_nb(rfd, true)
+                                && set_nb(lfd, true)
+                                && pending.len() < 32
+                            if ok {
+                                pending.push(PendingBridge {
+                                    local_fd: move lfd
+                                    relay_fd: move rfd
+                                    hdr: std.bytes.Bytes.with_capacity(24)
+                                    deadline_ns: now_ns + 5_000_000_000
+                                })
+                            } else {
+                                std.sys.Net.close_quiet(move rfd)
+                                std.sys.Net.close_quiet(move lfd)
+                            }
+                        }
+                        .Err(_) => {
+                            std.sys.Net.close_quiet(move lfd)
+                        }
+                    }
+                }
+                .Err(_) => { break }
+            }
+        }
+
+        if pending.len() > 0 {
+            let old_p = move pending
+            pending = []
+            for pb in move old_p {
+                if now_ns >= pb.deadline_ns {
+                    std.sys.Net.close_quiet(move pb.local_fd)
+                    std.sys.Net.close_quiet(move pb.relay_fd)
+                    continue
+                }
+                let alive = true
+                let need = 24 - pb.hdr.len()
+                tmp.clear()
+                match try std.sys.Net.recv_upto(pb.relay_fd, mut tmp, need) {
+                    .Ok(0) => { alive = false }
+                    .Ok(_) => {
+                        pb.hdr.push_bytes(tmp.view_of())
+                        progressed = true
+                    }
+                    .Err(err) => {
+                        if !(err.kind is .WouldBlock) { alive = false }
+                    }
+                }
+                if !alive {
+                    std.sys.Net.close_quiet(move pb.local_fd)
+                    std.sys.Net.close_quiet(move pb.relay_fd)
+                } else if pb.hdr.len() == 24 {
+                    if is_relay_data_ack(pb.hdr.view_of()) && bridges.len() < MAX_RELAY_BRIDGES {
+                        bridges.push(ActiveBridge { a: move pb.local_fd, b: move pb.relay_fd, last_io_ns: now_ns, bytes: 0 })
+                    } else {
+                        std.sys.Net.close_quiet(move pb.local_fd)
+                        std.sys.Net.close_quiet(move pb.relay_fd)
+                    }
+                } else {
+                    pending.push(move pb)
+                }
+            }
+        }
+
+        if bridges.len() > 0 {
+            let old_b = move bridges
+            bridges = []
+            for br in move old_b {
+                let br_alive = true
+                let moved: u64 = 0
+                pump_buf.clear()
+                match try std.sys.Net.recv_upto(br.a, mut pump_buf, 16_384) {
+                    .Ok(na) => {
+                        if na == 0 || !send_bytes_quiet(br.b, pump_buf.view_of()) { br_alive = false }
+                        else { moved += na }
+                    }
+                    .Err(err) => {
+                        if !(err.kind is .WouldBlock) { br_alive = false }
+                    }
+                }
+                if br_alive {
+                    pump_buf.clear()
+                    match try std.sys.Net.recv_upto(br.b, mut pump_buf, 16_384) {
+                        .Ok(nb) => {
+                            if nb == 0 || !send_bytes_quiet(br.a, pump_buf.view_of()) { br_alive = false }
+                            else { moved += nb }
+                        }
+                        .Err(err) => {
+                            if !(err.kind is .WouldBlock) { br_alive = false }
+                        }
+                    }
+                }
+                let new_io = if moved > 0 { now_ns } else { br.last_io_ns }
+                if moved > 0 {
+                    progressed = true
+                } else if now_ns > new_io && (now_ns - new_io) > RELAY_IDLE_TTL_NS {
+                    br_alive = false
+                }
+                if br_alive {
+                    bridges.push(ActiveBridge { a: move br.a, b: move br.b, last_io_ns: new_io, bytes: br.bytes + moved })
+                } else {
+                    std.sys.Net.close_quiet(move br.a)
+                    std.sys.Net.close_quiet(move br.b)
+                }
+            }
+        }
+
+        if !progressed {
+            std.sys.Clock.sleep(std.time.Duration { ns: 1_000_000 })
+        }
+    }
+    for pb in move pending {
+        std.sys.Net.close_quiet(move pb.local_fd)
+        std.sys.Net.close_quiet(move pb.relay_fd)
+    }
+    for br in move bridges {
+        std.sys.Net.close_quiet(move br.a)
+        std.sys.Net.close_quiet(move br.b)
+    }
+    0
 }
 
 /// Global cross-connection brute-force guard (survives TCP reconnects!).
@@ -1155,7 +1341,8 @@ pub fn run_host(cfg: HostConfig) needs {
     // Trim idle working set before waiting for connections (keeps idle host RAM at ~0.3-5 MiB!).
     blooddesk.platform.DeskPlatform.trim_memory()
 
-    let relay_rx = std.bytes.Bytes.with_capacity(64)
+    let relay_rx = std.bytes.Bytes.with_capacity(24)
+    let relay_tmp = std.bytes.Bytes.with_capacity(24)
     let http_accept_ttl_ns: u64 = 10_000_000_000
     while true {
         let now_ns = std.perf.now_ns()
@@ -1199,21 +1386,12 @@ pub fn run_host(cfg: HostConfig) needs {
             }
             match move relay_standby {
                 .Some(rfd) => {
-                    relay_rx.clear()
-                    match try std.sys.Net.recv_upto(rfd, mut relay_rx, 24) {
+                    let need = 24 - relay_rx.len()
+                    relay_tmp.clear()
+                    match try std.sys.Net.recv_upto(rfd, mut relay_tmp, need) {
                         .Ok(n) => {
-                            if n >= 16 && relay_rx.byte(0) == 'B' && relay_rx.byte(4) == blooddesk.proto.PacketKind.RelayData.to_u8() {
-                                let _ = set_nb(rfd, true)
-                                relay_standby = .None
-                                last_relay_arm_ns = 0
-                                relay_ka.backoff_ns = RELAY_BACKOFF_MIN_NS
-                                if pending_http.len() < 16 {
-                                    pending_http.push(blooddesk.lan_tls.PendingConn.new(move rfd, now_ns + http_accept_ttl_ns))
-                                    progressed = true
-                                } else {
-                                    std.sys.Net.close_quiet(move rfd)
-                                }
-                            } else if n == 0 {
+                            if n == 0 {
+                                relay_rx.clear()
                                 std.sys.Net.close_quiet(move rfd)
                                 relay_standby = .None
                                 last_relay_arm_ns = now_ns
@@ -1221,13 +1399,36 @@ pub fn run_host(cfg: HostConfig) needs {
                                     relay_ka.idx = (relay_ka.idx + 1) % relay_ka.addrs.len()
                                 }
                             } else {
-                                relay_standby = .Some(move rfd)
+                                relay_rx.push_bytes(relay_tmp.view_of())
+                                if relay_rx.len() == 24 {
+                                    let valid_ack = is_relay_data_ack(relay_rx.view_of())
+                                    relay_rx.clear()
+                                    if valid_ack {
+                                        let _ = set_nb(rfd, true)
+                                        relay_standby = .None
+                                        last_relay_arm_ns = 0
+                                        relay_ka.backoff_ns = RELAY_BACKOFF_MIN_NS
+                                        if pending_http.len() < 16 {
+                                            pending_http.push(blooddesk.lan_tls.PendingConn.new(move rfd, now_ns + http_accept_ttl_ns))
+                                            progressed = true
+                                        } else {
+                                            std.sys.Net.close_quiet(move rfd)
+                                        }
+                                    } else {
+                                        std.sys.Net.close_quiet(move rfd)
+                                        relay_standby = .None
+                                        last_relay_arm_ns = now_ns
+                                    }
+                                } else {
+                                    relay_standby = .Some(move rfd)
+                                }
                             }
                         }
                         .Err(err) => {
                             if err.kind is .WouldBlock {
                                 relay_standby = .Some(move rfd)
                             } else {
+                                relay_rx.clear()
                                 std.sys.Net.close_quiet(move rfd)
                                 relay_standby = .None
                                 last_relay_arm_ns = now_ns
