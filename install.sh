@@ -99,7 +99,7 @@ fi
 
 chmod 755 "$TMP"
 mv -f "$TMP" "$INSTALL_DIR/$PRIMARY"
-ln -sf "$INSTALL_DIR/$PRIMARY" "$INSTALL_DIR/$ALIAS"
+ln -sf "$PRIMARY" "$INSTALL_DIR/$ALIAS"
 trap - EXIT
 
 echo "  Installed -> $INSTALL_DIR/$PRIMARY ($BYTES bytes) + alias $ALIAS"
