@@ -11,6 +11,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <errno.h>
 #include <dirent.h>
 #include <fcntl.h>
@@ -162,10 +163,17 @@ static size_t posix_clean_utf8_filename(const uint8_t *name, size_t name_len, ch
     return len;
 }
 
+// "<name>.part" is the temporary file of an upload, so it cannot be a final name.
+static int is_part_name(const char *clean) {
+    size_t n = strlen(clean);
+    return n >= 5 && strcasecmp(clean + n - 5, ".part") == 0;
+}
+
 static int sanitize_posix_download(const uint8_t *name, size_t name_len, char *full, size_t full_cap) {
     if (!name || name_len == 0 || !full || full_cap < 64u) return 0;
     char clean[256];
     posix_clean_utf8_filename(name, name_len, clean, sizeof(clean), 180);
+    if (is_part_name(clean)) return 0;
     const char *home = getenv("HOME");
     char dl[384], dir[448];
     snprintf(dl, sizeof(dl), "%s/Downloads", (home && home[0]) ? home : ".");

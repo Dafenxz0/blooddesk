@@ -1520,6 +1520,12 @@ static size_t clean_utf8_filename(const uint8_t *name, size_t name_len, char *ou
     return len;
 }
 
+// "<name>.part" is the temporary file of an upload, so it cannot be a final name.
+static int is_part_name(const char *clean) {
+    size_t n = strlen(clean);
+    return n >= 5 && _stricmp(clean + n - 5, ".part") == 0;
+}
+
 static int sanitize_download_path(const uint8_t *name, size_t name_len, wchar_t *full_out, size_t full_cap) {
     if (!name || name_len == 0 || !full_out || full_cap < 64u) return 0;
     wchar_t dir[MAX_PATH];
@@ -1530,6 +1536,7 @@ static int sanitize_download_path(const uint8_t *name, size_t name_len, wchar_t 
     size_t max_b = avail < 180 ? avail : 180;
     char clean[256];
     clean_utf8_filename(name, name_len, clean, sizeof(clean), max_b);
+    if (is_part_name(clean)) return 0;
     wchar_t wname[256];
     if (MultiByteToWideChar(CP_UTF8, 0, clean, -1, wname, 256) <= 0) return 0;
     int nw = _snwprintf(full_out, full_cap, L"%ls\\%ls", dir, wname);
