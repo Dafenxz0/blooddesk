@@ -85,6 +85,7 @@ public final class PairingCodec {
             int hash = rest.indexOf('#');
             if (hash >= 0) {
                 pin = rest.substring(hash + 1).trim();
+                if (pin.startsWith("pin=")) pin = extractQueryParam(pin, "pin");
                 rest = rest.substring(0, hash);
             }
             int q = rest.indexOf('?');
