@@ -487,6 +487,50 @@ static void mv_split_host_port(const char *in, char *host_out, size_t host_cap, 
     snprintf(host_out, host_cap, "%s", in);
 }
 
+// WAN codes and links leave out ".trycloudflare.com"; a name without a dot gets it back.
+static void mv_set_wan_host(const char *name, MvTarget *out) {
+    char full[224];
+    int short_name = !strchr(name, '.') && !strchr(name, ':');
+    snprintf(full, sizeof(full), "%s%s", name, short_name ? ".trycloudflare.com" : "");
+    mv_split_host_port(full, out->host, sizeof(out->host), &out->port);
+}
+
+// Decodes a WAN pairing code ("W..."): mode bit, 6-bit length, 20-bit PIN, host name, 10-bit CRC (see
+// format_wan_pair_code in src/qr.blood). The CRC keeps plain computer names that start with W out of here.
+static int mv_parse_wan_code(const char *clean, int cn, MvTarget *out) {
+    if (cn <= 8 || clean[0] != 'W') return 0;
+    uint8_t bits[660] = {0};
+    int nb = 0;
+    for (int i = 1; i < cn && nb + 5 <= 660; i++) {
+        int v = mv_b32(clean[i]);
+        if (v < 0) return 0;
+        for (int b = 4; b >= 0; b--) bits[nb++] = (uint8_t)((v >> b) & 1);
+    }
+    if (nb < 37) return 0;
+    int mode = bits[0], tlen = 0;
+    for (int i = 0; i < 6; i++) tlen = (tlen << 1) | bits[1 + i];
+    uint32_t pv = 0;
+    for (int i = 0; i < 20; i++) pv = (pv << 1) | bits[7 + i];
+    int width = mode ? 8 : 5, pos = 27, end = pos + tlen * width;
+    if (tlen <= 0 || pv > 999999u || end + 10 > nb) return 0;
+    uint8_t packed[83] = {0};
+    for (int i = 0; i < end; i++) packed[i >> 3] |= (uint8_t)(bits[i] << (7 - (i & 7)));
+    uint32_t got = 0;
+    for (int i = 0; i < 10; i++) got = (got << 1) | bits[end + i];
+    if (got != (mv_crc16_ccitt(packed, (size_t)(end + 7) / 8u) & 0x03FFu)) return 0;
+    char slug[64] = {0};
+    for (int i = 0; i < tlen; i++) {
+        int v = 0;
+        for (int b = 0; b < width; b++) v = (v << 1) | bits[pos++];
+        if (mode ? (v <= 0x20 || v >= 0x7F) : (v > 26)) return 0;
+        slug[i] = mode ? (char)v : (v == 26 ? '-' : (char)('a' + v));
+    }
+    out->port = 443; out->tls = 1;
+    mv_set_wan_host(slug, out);
+    if (!out->pin[0]) snprintf(out->pin, sizeof(out->pin), "%06u", (unsigned)pv);
+    return 1;
+}
+
 static int mv_parse_target(const char *raw, const char *opt_pin, MvTarget *out) {
     memset(out, 0, sizeof(*out));
     out->port = 21118;
@@ -511,6 +555,16 @@ static int mv_parse_target(const char *raw, const char *opt_pin, MvTarget *out) 
             if (strncasecmp(hash, "pin=", 4) == 0) hash += 4;
             if (*hash && !out->pin[0]) snprintf(out->pin, sizeof(out->pin), "%s", hash);
         }
+        char *q = strchr(rest, '?');
+        if (q) {
+            *q++ = '\0';
+            char *pp = strstr(q, "pin=");
+            if (pp && !out->pin[0]) {
+                pp += 4; size_t k = 0;
+                while (pp[k] && pp[k] != '&' && k + 1 < sizeof(out->pin)) { out->pin[k] = pp[k]; k++; }
+                out->pin[k] = '\0';
+            }
+        }
         char *sl = strchr(rest, '/'); if (sl) *sl = '\0';
         mv_split_host_port(rest, out->host, sizeof(out->host), &out->port);
         return out->host[0] ? 0 : -1;
@@ -522,7 +576,7 @@ static int mv_parse_target(const char *raw, const char *opt_pin, MvTarget *out) 
         *sl++ = '\0';
         if (*sl && !out->pin[0]) snprintf(out->pin, sizeof(out->pin), "%s", sl);
         out->tls = 1; out->port = 443;
-        mv_split_host_port(rest, out->host, sizeof(out->host), &out->port);
+        mv_set_wan_host(rest, out);
         return out->host[0] ? 0 : -1;
     }
     if (strncasecmp(p, "bdk@", 4) == 0) {
@@ -532,6 +586,10 @@ static int mv_parse_target(const char *raw, const char *opt_pin, MvTarget *out) 
         if (strchr(rest, '.')) snprintf(out->host, sizeof(out->host), "%s", rest);
         else snprintf(out->host, sizeof(out->host), "%s.trycloudflare.com", rest);
         return out->host[0] ? 0 : -1;
+    }
+    if (strncasecmp(p, "blooddesk://p/", 14) == 0) {
+        p += 14;
+        char *q = strchr(p, '?'); if (q) *q = '\0';
     }
     const char *bstart = p;
     if (strncasecmp(bstart, "BDK-", 4) == 0) bstart += 4;
@@ -576,10 +634,10 @@ static int mv_parse_target(const char *raw, const char *opt_pin, MvTarget *out) 
                 }
             }
             uint16_t want_crc = (uint16_t)(((uint16_t)raw12[10] << 8) | raw12[11]);
+            uint16_t port = (uint16_t)(((uint16_t)raw12[4] << 8) | raw12[5]);
+            uint32_t pin = ((uint32_t)raw12[6] << 24) | ((uint32_t)raw12[7] << 16) |
+                           ((uint32_t)raw12[8] << 8) | raw12[9];
             if (oi == 12 && mv_crc16_ccitt(raw12, 10) == want_crc) {
-                uint16_t port = (uint16_t)(((uint16_t)raw12[4] << 8) | raw12[5]);
-                uint32_t pin = ((uint32_t)raw12[6] << 24) | ((uint32_t)raw12[7] << 16) |
-                               ((uint32_t)raw12[8] << 8) | raw12[9];
                 snprintf(out->host, sizeof(out->host), "%u.%u.%u.%u", raw12[0], raw12[1], raw12[2], raw12[3]);
                 out->port = port ? port : 21118;
                 out->tls = (out->port == 443);
@@ -588,50 +646,7 @@ static int mv_parse_target(const char *raw, const char *opt_pin, MvTarget *out) 
             }
         }
     }
-    if (cn > 8 && clean[0] == 'W' && !strchr(p, '.') && !strchr(p, ':')) {
-        static const char B32[] = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
-        uint8_t bits[660]; int nb = 0, ok = 1;
-        for (int i = 1; i < cn && nb + 5 <= 660; i++) {
-            const char *bp = strchr(B32, clean[i]);
-            if (!bp) { ok = 0; break; }
-            int v = (int)(bp - B32);
-            for (int b = 4; b >= 0; b--) bits[nb++] = (uint8_t)((v >> b) & 1);
-        }
-        if (ok && nb >= 37) {
-            int mode = bits[0], tlen = 0;
-            for (int i = 0; i < 6; i++) tlen = (tlen << 1) | bits[1 + i];
-            uint32_t pv = 0;
-            for (int i = 0; i < 20; i++) pv = (pv << 1) | bits[7 + i];
-            int pos = 27; char slug[96] = {0};
-            if (pv <= 999999u && mode == 0 && tlen >= 4 && tlen < 80 && pos + tlen * 5 <= nb && nb - (pos + tlen * 5) < 5) {
-                int sok = 1;
-                for (int i = 0; i < tlen; i++) {
-                    int v = 0; for (int b = 0; b < 5; b++) v = (v << 1) | bits[pos++];
-                    if (v > 26) { sok = 0; break; }
-                    slug[i] = (v == 26) ? '-' : (char)('a' + v);
-                }
-                if (sok) {
-                    snprintf(out->host, sizeof(out->host), "%s.trycloudflare.com", slug);
-                    out->port = 443; out->tls = 1;
-                    if (!out->pin[0]) snprintf(out->pin, sizeof(out->pin), "%06u", pv);
-                    return 0;
-                }
-            } else if (pv <= 999999u && mode == 1 && tlen >= 4 && tlen < 80 && pos + tlen * 8 <= nb && nb - (pos + tlen * 8) < 5) {
-                int sok = 1;
-                for (int i = 0; i < tlen; i++) {
-                    int v = 0; for (int b = 0; b < 8; b++) v = (v << 1) | bits[pos++];
-                    if (v < 0x2D || v > 0x7A) { sok = 0; break; }
-                    slug[i] = (char)v;
-                }
-                if (sok && strchr(slug, '.')) {
-                    snprintf(out->host, sizeof(out->host), "%s", slug);
-                    out->port = 443; out->tls = 1;
-                    if (!out->pin[0]) snprintf(out->pin, sizeof(out->pin), "%06u", pv);
-                    return 0;
-                }
-            }
-        }
-    }
+    if (!strchr(p, '.') && !strchr(p, ':') && mv_parse_wan_code(clean, cn, out)) return 0;
     mv_split_host_port(p, out->host, sizeof(out->host), &out->port);
     if (out->port == 443) out->tls = 1;
     return out->host[0] ? 0 : -1;
@@ -1108,10 +1123,11 @@ static int mv_ws_connect(MvConn *c, const MvTarget *t) {
     }
 
     char req[512];
+    int v6 = strchr(t->host, ':') != NULL; // an IPv6 address goes back into brackets in the Host header
     int rlen = snprintf(req, sizeof(req),
-        "GET /ws HTTP/1.1\r\nHost: %s:%u\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+        "GET /ws HTTP/1.1\r\nHost: %s%s%s:%u\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
         "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
-        t->host, (unsigned)t->port);
+        v6 ? "[" : "", t->host, v6 ? "]" : "", (unsigned)t->port);
     if (mv_conn_write_all(c, (const uint8_t *)req, (size_t)rlen) != 0) return -6;
 
     char resp[1024];
@@ -1765,11 +1781,11 @@ typedef void *(*pCGColorSpaceCreateDeviceRGB)(void);
 typedef void *(*pCGImageCreate)(size_t, size_t, size_t, size_t, size_t, void *, uint32_t, void *, const double *, uint8_t, int);
 typedef void (*pCGRelease)(void *);
 
-static void mv_map_and_send_move(MvApp *a, MvPoint pt, MvRect bounds) {
-    uint32_t rw = a->remote_w ? a->remote_w : 1920u;
-    uint32_t rh = a->remote_h ? a->remote_h : 1080u;
+// Maps a window point to the remote screen. Returns 1 when it is on the picture, 0 on the black bars around it.
+static int mv_map_pointer(uint32_t rw, uint32_t rh, MvPoint pt, MvRect bounds, uint16_t *px, uint16_t *py) {
+    *px = 0; *py = 0;
     double vw = bounds.size.w, vh = bounds.size.h;
-    if (vw <= 1.0 || vh <= 1.0) return;
+    if (vw <= 1.0 || vh <= 1.0) return 0;
     // Aspect-fitted sub-rect matching kCAGravityResizeAspect
     double scale = fmin(vw / (double)rw, vh / (double)rh);
     double dw = (double)rw * scale, dh = (double)rh * scale;
@@ -1777,13 +1793,25 @@ static void mv_map_and_send_move(MvApp *a, MvPoint pt, MvRect bounds) {
     double rx = (pt.x - ox) / dw;
     // Cocoa Y origin is bottom-left; PC screen Y origin is top-left!
     double ry = 1.0 - ((pt.y - oy) / dh);
+    int inside = rx >= 0.0 && rx <= 1.0 && ry >= 0.0 && ry <= 1.0;
     if (rx < 0.0) rx = 0.0; else if (rx > 1.0) rx = 1.0;
     if (ry < 0.0) ry = 0.0; else if (ry > 1.0) ry = 1.0;
-    uint16_t px = (uint16_t)(rx * (double)(rw - 1));
-    uint16_t py = (uint16_t)(ry * (double)(rh - 1));
+    *px = (uint16_t)(rx * (double)(rw - 1));
+    *py = (uint16_t)(ry * (double)(rh - 1));
+    return inside;
+}
+
+// Moves the remote pointer; with only_inside, does nothing on the black bars. Returns 1 when on the picture.
+static int mv_map_and_send_move(MvApp *a, MvPoint pt, MvRect bounds, int only_inside) {
+    uint32_t rw = a->remote_w ? a->remote_w : 1920u;
+    uint32_t rh = a->remote_h ? a->remote_h : 1080u;
+    uint16_t px, py;
+    int inside = mv_map_pointer(rw, rh, pt, bounds, &px, &py);
+    if (only_inside && !inside) return 0;
     uint8_t b[8];
     mv_put16(b, px); mv_put16(b + 2, py); mv_put16(b + 4, (uint16_t)rw); mv_put16(b + 6, (uint16_t)rh);
     mv_send_bdk(a, MV_KIND_MOUSE_MOVE, 0, b, 8);
+    return inside;
 }
 
 static int mv_run_selftest(void) {
@@ -1824,6 +1852,18 @@ static int mv_run_selftest(void) {
         if (bits > 0) code20[ei++] = B32[(acc << (5 - bits)) & 31];
         code20[ei] = '\0';
         if (mv_parse_target(code20, NULL, &t) != 0 || strcmp(t.host, "192.168.1.50") != 0 || t.port != 22222 || strcmp(t.pin, "482917") != 0) return -4;
+    }
+    // WAN code for big-red-fox-jumps.trycloudflare.com PIN 482917, then the same code with one wrong character
+    if (mv_parse_target("W4BN WS8A 1PM9 0YHB NYJD 33WP 88", NULL, &t) != 0 || !t.tls || t.port != 443 ||
+        strcmp(t.host, "big-red-fox-jumps.trycloudflare.com") != 0 || strcmp(t.pin, "482917") != 0) return -4;
+    if (mv_parse_target("W4BN WS8A 1PM9 0YHB NYJD 33W0 88", NULL, &t) != 0 || t.tls) return -4;
+    // A 1000x1000 window showing a 16:9 screen: the middle is on the picture, the bars above and below are not
+    {
+        MvRect bw = { {0, 0}, {1000, 1000} };
+        uint16_t bx, by;
+        if (mv_map_pointer(1920, 1080, (MvPoint){ 500, 500 }, bw, &bx, &by) != 1 || bx != 959 || by != 539) return -4;
+        if (mv_map_pointer(1920, 1080, (MvPoint){ 500, 990 }, bw, &bx, &by) != 0 || by != 0) return -4;
+        if (mv_map_pointer(1920, 1080, (MvPoint){ 500, 10 }, bw, &bx, &by) != 0 || by != 1079) return -4;
     }
     if (mv_mac_keycode_to_vk(61) != 0xA5 || mv_mac_keycode_to_vk(58) != 0x12 ||
         mv_mac_keycode_to_vk(10) != 0xE2 || mv_mac_keycode_to_vk(57) != 0x14 ||
@@ -2021,7 +2061,7 @@ int32_t bd_viewer_run(const uint8_t *target, size_t target_len, const uint8_t *p
                 if (etype == 5 || etype == 6 || etype == 7 || etype == 27) { // MouseMoved / Dragged
                     MvPoint pt = ((fn_msg_pt)fSend)(ev, fSel("locationInWindow"));
                     if (pt.x >= 0.0 && pt.y >= 0.0 && pt.x < bnds.size.w && pt.y < bnds.size.h) {
-                        mv_map_and_send_move(&app, pt, bnds);
+                        (void)mv_map_and_send_move(&app, pt, bnds, 0);
                     }
                 } else if (etype == 1 || etype == 2 || etype == 3 || etype == 4 || etype == 25 || etype == 26) {
                     int btn = (etype == 1 || etype == 2) ? 0 : ((etype == 3 || etype == 4) ? 1 : 2);
@@ -2033,9 +2073,9 @@ int32_t bd_viewer_run(const uint8_t *target, size_t target_len, const uint8_t *p
                     if (btn >= 0) {
                         MvPoint pt = ((fn_msg_pt)fSend)(ev, fSel("locationInWindow"));
                         int in_view = (pt.x >= 0.0 && pt.y >= 0.0 && pt.x < bnds.size.w && pt.y < bnds.size.h);
-                        // Ignore clicks on the title bar / window frame; still allow releasing held drag buttons.
-                        if ((down && in_view) || (!down && held_btns[btn])) {
-                            if (in_view) mv_map_and_send_move(&app, pt, bnds);
+                        // Ignore clicks on the title bar, window frame and black bars; still allow releasing held drag buttons.
+                        if ((down && in_view && mv_map_and_send_move(&app, pt, bnds, 1)) || (!down && held_btns[btn])) {
+                            if (in_view && !down) (void)mv_map_and_send_move(&app, pt, bnds, 0);
                             held_btns[btn] = down;
                             uint8_t mb[2] = { (uint8_t)btn, (uint8_t)down };
                             mv_send_bdk(&app, MV_KIND_MOUSE_BUTTON, 0, mb, 2);

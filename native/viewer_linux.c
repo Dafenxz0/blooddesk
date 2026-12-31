@@ -545,6 +545,87 @@ static int lv_b32(char c) {
     return p ? (int)(p - a) : -1;
 }
 
+static uint16_t lv_crc16_ccitt(const uint8_t *data, size_t len) {
+    uint16_t crc = 0xFFFFu;
+    for (size_t i = 0; i < len; i++) {
+        crc ^= (uint16_t)((uint16_t)data[i] << 8);
+        for (int b = 0; b < 8; b++) crc = (crc & 0x8000u) ? (uint16_t)((crc << 1) ^ 0x1021u) : (uint16_t)(crc << 1);
+    }
+    return crc;
+}
+
+static void lv_split_host_port(const char *in, char *host_out, size_t host_cap, uint16_t *port_io) {
+    if (in[0] == '[') {
+        const char *rb = strchr(in + 1, ']');
+        if (rb) {
+            size_t hl = (size_t)(rb - (in + 1));
+            if (hl >= host_cap) hl = host_cap - 1;
+            memcpy(host_out, in + 1, hl);
+            host_out[hl] = '\0';
+            if (rb[1] == ':' && rb[2]) {
+                int pv = atoi(rb + 2);
+                if (pv > 0 && pv <= 65535) *port_io = (uint16_t)pv;
+            }
+            return;
+        }
+    }
+    const char *col = strrchr(in, ':');
+    if (col && col == strchr(in, ':') && col[1]) {
+        size_t hl = (size_t)(col - in);
+        if (hl >= host_cap) hl = host_cap - 1;
+        memcpy(host_out, in, hl);
+        host_out[hl] = '\0';
+        int pv = atoi(col + 1);
+        if (pv > 0 && pv <= 65535) *port_io = (uint16_t)pv;
+        return;
+    }
+    snprintf(host_out, host_cap, "%s", in);
+}
+
+// WAN codes and links leave out ".trycloudflare.com"; a name without a dot gets it back.
+static void lv_set_wan_host(const char *name, LvTarget *out) {
+    char full[224];
+    int short_name = !strchr(name, '.') && !strchr(name, ':');
+    snprintf(full, sizeof(full), "%s%s", name, short_name ? ".trycloudflare.com" : "");
+    lv_split_host_port(full, out->host, sizeof(out->host), &out->port);
+}
+
+// Decodes a WAN pairing code ("W..."): mode bit, 6-bit length, 20-bit PIN, host name, 10-bit CRC (see
+// format_wan_pair_code in src/qr.blood). The CRC keeps plain computer names that start with W out of here.
+static int lv_parse_wan_code(const char *clean, int cn, LvTarget *out) {
+    if (cn <= 8 || clean[0] != 'W') return 0;
+    uint8_t bits[660] = {0};
+    int nb = 0;
+    for (int i = 1; i < cn && nb + 5 <= 660; i++) {
+        int v = lv_b32(clean[i]);
+        if (v < 0) return 0;
+        for (int b = 4; b >= 0; b--) bits[nb++] = (uint8_t)((v >> b) & 1);
+    }
+    if (nb < 37) return 0;
+    int mode = bits[0], tlen = 0;
+    for (int i = 0; i < 6; i++) tlen = (tlen << 1) | bits[1 + i];
+    uint32_t pv = 0;
+    for (int i = 0; i < 20; i++) pv = (pv << 1) | bits[7 + i];
+    int width = mode ? 8 : 5, pos = 27, end = pos + tlen * width;
+    if (tlen <= 0 || pv > 999999u || end + 10 > nb) return 0;
+    uint8_t packed[83] = {0};
+    for (int i = 0; i < end; i++) packed[i >> 3] |= (uint8_t)(bits[i] << (7 - (i & 7)));
+    uint32_t got = 0;
+    for (int i = 0; i < 10; i++) got = (got << 1) | bits[end + i];
+    if (got != (lv_crc16_ccitt(packed, (size_t)(end + 7) / 8u) & 0x03FFu)) return 0;
+    char slug[64] = {0};
+    for (int i = 0; i < tlen; i++) {
+        int v = 0;
+        for (int b = 0; b < width; b++) v = (v << 1) | bits[pos++];
+        if (mode ? (v <= 0x20 || v >= 0x7F) : (v > 26)) return 0;
+        slug[i] = mode ? (char)v : (v == 26 ? '-' : (char)('a' + v));
+    }
+    out->port = 443; out->tls = 1;
+    lv_set_wan_host(slug, out);
+    if (!out->pin[0]) snprintf(out->pin, sizeof(out->pin), "%06u", (unsigned)pv);
+    return 1;
+}
+
 static int lv_parse_target(const char *raw, const char *opt_pin, LvTarget *out) {
     memset(out, 0, sizeof(*out));
     out->port = 21118;
@@ -580,9 +661,7 @@ static int lv_parse_target(const char *raw, const char *opt_pin, LvTarget *out) 
             }
         }
         char *sl = strchr(rest, '/'); if (sl) *sl = '\0';
-        char *col = strrchr(rest, ':');
-        if (col && col[1]) { *col++ = '\0'; int pv = atoi(col); if (pv > 0 && pv <= 65535) out->port = (uint16_t)pv; }
-        snprintf(out->host, sizeof(out->host), "%s", rest);
+        lv_split_host_port(rest, out->host, sizeof(out->host), &out->port);
         return out->host[0] ? 0 : -1;
     }
     if (strncasecmp(p, "blooddesk://w/", 14) == 0) {
@@ -592,9 +671,7 @@ static int lv_parse_target(const char *raw, const char *opt_pin, LvTarget *out) 
         *sl++ = '\0';
         if (*sl && !out->pin[0]) snprintf(out->pin, sizeof(out->pin), "%s", sl);
         out->tls = 1; out->port = 443;
-        char *col = strrchr(rest, ':');
-        if (col && col[1]) { *col++ = '\0'; out->port = (uint16_t)atoi(col); }
-        snprintf(out->host, sizeof(out->host), "%s", rest);
+        lv_set_wan_host(rest, out);
         return out->host[0] ? 0 : -1;
     }
     if (strncasecmp(p, "blooddesk://p/", 14) == 0) {
@@ -615,37 +692,38 @@ static int lv_parse_target(const char *raw, const char *opt_pin, LvTarget *out) 
         if (p[i] != ' ' && p[i] != '-') clean[cn++] = (p[i] >= 'a' && p[i] <= 'z') ? (char)(p[i] - 32) : p[i];
     }
     clean[cn] = '\0';
-    if (cn == 12 && !strchr(p, '.') && !strchr(p, ':')) {
+    const char *c12 = (cn == 15 && strncmp(clean, "BDK", 3) == 0) ? (clean + 3) : clean;
+    if ((cn == 12 || c12 != clean) && !strchr(p, '.') && !strchr(p, ':')) {
         uint64_t v60 = 0; int ok = 1;
-        for (int i = 0; i < 12; i++) { int v = lv_b32(clean[i]); if (v < 0) { ok = 0; break; } v60 = (v60 << 5) | (uint64_t)v; }
-        if (ok) {
+        for (int i = 0; i < 12; i++) { int v = lv_b32(c12[i]); if (v < 0) { ok = 0; break; } v60 = (v60 << 5) | (uint64_t)v; }
+        uint32_t pv = (uint32_t)((v60 >> 8) & 0xFFFFFu);
+        uint8_t chk[7] = { (uint8_t)(v60 >> 52), (uint8_t)(v60 >> 44), (uint8_t)(v60 >> 36), (uint8_t)(v60 >> 28),
+                           (uint8_t)(pv >> 16), (uint8_t)(pv >> 8), (uint8_t)pv };
+        // The CRC-8 and PIN range tell a code from a 12-letter computer name such as "workstation1".
+        if (ok && pv <= 999999u && (lv_crc16_ccitt(chk, 7) & 0xFFu) == (uint32_t)(v60 & 0xFFu)) {
             snprintf(out->host, sizeof(out->host), "%u.%u.%u.%u",
-                (unsigned)((v60 >> 52) & 0xFFu), (unsigned)((v60 >> 44) & 0xFFu),
-                (unsigned)((v60 >> 36) & 0xFFu), (unsigned)((v60 >> 28) & 0xFFu));
+                (unsigned)chk[0], (unsigned)chk[1], (unsigned)chk[2], (unsigned)chk[3]);
             out->port = 21118; out->tls = 0;
-            if (!out->pin[0]) snprintf(out->pin, sizeof(out->pin), "%06u", (unsigned)((v60 >> 8) & 0xFFFFFu));
+            if (!out->pin[0]) snprintf(out->pin, sizeof(out->pin), "%06u", (unsigned)pv);
             return 0;
         }
     }
     if ((cn == 20 || (cn == 23 && strncmp(clean, "BDK", 3) == 0)) && !strchr(p, '.') && !strchr(p, ':')) {
         const char *c20 = (cn == 23) ? (clean + 3) : clean;
         uint8_t raw[12] = {0};
-        int acc = 0, bits = 0, out_i = 0, ok = 1;
+        uint32_t acc = 0;
+        int bits = 0, out_i = 0, ok = 1;
         for (int i = 0; i < 20; i++) {
             int v = lv_b32(c20[i]); if (v < 0) { ok = 0; break; }
-            acc = (acc << 5) | v; bits += 5;
+            acc = (acc << 5) | (uint32_t)v; bits += 5;
             if (bits >= 8 && out_i < 12) { bits -= 8; raw[out_i++] = (uint8_t)((acc >> bits) & 0xFF); }
         }
         if (ok) {
-            uint16_t crc = 0xFFFFu;
-            for (int i = 0; i < 10; i++) {
-                crc ^= (uint16_t)((uint16_t)raw[i] << 8);
-                for (int b = 0; b < 8; b++) crc = (crc & 0x8000u) ? (uint16_t)((crc << 1) ^ 0x1021u) : (uint16_t)(crc << 1);
-            }
+            uint16_t crc = lv_crc16_ccitt(raw, 10);
             uint16_t want = (uint16_t)(((uint16_t)raw[10] << 8) | raw[11]);
             uint16_t port = (uint16_t)(((uint16_t)raw[4] << 8) | raw[5]);
             uint32_t pv = ((uint32_t)raw[6] << 24) | ((uint32_t)raw[7] << 16) | ((uint32_t)raw[8] << 8) | raw[9];
-            if (crc == want && port > 0 && pv <= 999999u) {
+            if (crc == want && port > 0 && pv <= 999999999u) {
                 snprintf(out->host, sizeof(out->host), "%u.%u.%u.%u", raw[0], raw[1], raw[2], raw[3]);
                 out->port = port; out->tls = (port == 443);
                 if (!out->pin[0]) snprintf(out->pin, sizeof(out->pin), "%06u", pv);
@@ -653,37 +731,10 @@ static int lv_parse_target(const char *raw, const char *opt_pin, LvTarget *out) 
             }
         }
     }
-    if (cn > 8 && clean[0] == 'W' && !strchr(p, '.') && !strchr(p, ':')) {
-        uint8_t bits[660]; int nb = 0, ok = 1;
-        for (int i = 1; i < cn && nb + 5 <= 660; i++) {
-            int v = lv_b32(clean[i]); if (v < 0) { ok = 0; break; }
-            for (int b = 4; b >= 0; b--) bits[nb++] = (uint8_t)((v >> b) & 1);
-        }
-        if (ok && nb >= 37) {
-            int mode = bits[0], tlen = 0;
-            for (int i = 0; i < 6; i++) tlen = (tlen << 1) | bits[1 + i];
-            uint32_t pv = 0;
-            for (int i = 0; i < 20; i++) pv = (pv << 1) | bits[7 + i];
-            int pos = 27; char slug[96] = {0};
-            if (mode == 0 && pos + tlen * 5 <= nb && tlen < 80) {
-                for (int i = 0; i < tlen; i++) { int v = 0; for (int b = 0; b < 5; b++) v = (v << 1) | bits[pos++]; slug[i] = (v == 26) ? '-' : (char)('a' + v); }
-                snprintf(out->host, sizeof(out->host), "%s.trycloudflare.com", slug);
-                out->port = 443; out->tls = 1;
-                if (!out->pin[0]) snprintf(out->pin, sizeof(out->pin), "%06u", pv);
-                return 0;
-            } else if (mode == 1 && pos + tlen * 8 <= nb && tlen < 80) {
-                for (int i = 0; i < tlen; i++) { int v = 0; for (int b = 0; b < 8; b++) v = (v << 1) | bits[pos++]; slug[i] = (char)v; }
-                snprintf(out->host, sizeof(out->host), "%s", slug);
-                out->port = 443; out->tls = 1;
-                if (!out->pin[0]) snprintf(out->pin, sizeof(out->pin), "%06u", pv);
-                return 0;
-            }
-        }
-    }
-    char *col = strrchr(p, ':');
-    if (col && col[1]) { *col++ = '\0'; int pv = atoi(col); if (pv > 0 && pv <= 65535) out->port = (uint16_t)pv; }
+    if (!strchr(p, '.') && !strchr(p, ':') && lv_parse_wan_code(clean, cn, out)) return 0;
+
+    lv_split_host_port(p, out->host, sizeof(out->host), &out->port);
     if (out->port == 443) out->tls = 1;
-    snprintf(out->host, sizeof(out->host), "%s", p);
     return out->host[0] ? 0 : -1;
 }
 
@@ -791,10 +842,12 @@ static int lv_ws_connect(LvConn *c, const LvTarget *t) {
     }
 
     char host_hdr[224];
+    int v6 = strchr(t->host, ':') != NULL; // an IPv6 address goes back into brackets in the Host header
+    const char *lb = v6 ? "[" : "", *rb = v6 ? "]" : "";
     if ((t->tls && t->port == 443) || (!t->tls && t->port == 80)) {
-        snprintf(host_hdr, sizeof(host_hdr), "%s", t->host);
+        snprintf(host_hdr, sizeof(host_hdr), "%s%s%s", lb, t->host, rb);
     } else {
-        snprintf(host_hdr, sizeof(host_hdr), "%s:%u", t->host, (unsigned)t->port);
+        snprintf(host_hdr, sizeof(host_hdr), "%s%s%s:%u", lb, t->host, rb, (unsigned)t->port);
     }
     char req[512];
     int rn = snprintf(req, sizeof(req),
@@ -926,12 +979,14 @@ static void lv_fit_rect(int win_w, int win_h, uint32_t src_w, uint32_t src_h,
     *out_y = (win_h - dh) / 2;
 }
 
-static void lv_map_pointer(int px, int py, int win_w, int win_h, uint32_t fw, uint32_t fh,
-                           uint16_t *out_rx, uint16_t *out_ry) {
+// Returns 1 when the pointer is on the picture, 0 when it is on the black bars around it.
+static int lv_map_pointer(int px, int py, int win_w, int win_h, uint32_t fw, uint32_t fh,
+                          uint16_t *out_rx, uint16_t *out_ry) {
     int dx, dy, dw, dh;
     lv_fit_rect(win_w, win_h, fw, fh, &dx, &dy, &dw, &dh);
     int lx = px - dx;
     int ly = py - dy;
+    int inside = lx >= 0 && lx < dw && ly >= 0 && ly < dh;
     if (lx < 0) lx = 0;
     if (lx >= dw) lx = dw - 1;
     if (ly < 0) ly = 0;
@@ -944,6 +999,7 @@ static void lv_map_pointer(int px, int py, int win_w, int win_h, uint32_t fw, ui
     if ((uint32_t)ry >= fh) ry = (int)(fh - 1);
     *out_rx = (uint16_t)rx;
     *out_ry = (uint16_t)ry;
+    return inside;
 }
 
 static void lv_scale_bgra(const uint8_t *src, uint32_t sw, uint32_t sh,
@@ -1329,6 +1385,7 @@ int32_t bd_viewer_run(const uint8_t *target, size_t target_len, const uint8_t *p
     int grabbed = 0, fullscr = 0, ever_authed = 0, exit_code = 0;
     int backoff_ms = 1000;
     uint8_t held[256] = {0}; // keys the host still sees as pressed
+    uint8_t held_btn[4] = {0}; // X11 buttons 1-3 whose press was sent to the host
     uint8_t *disp_buf = NULL;
     uint32_t disp_w = 0, disp_h = 0;
     uint8_t *scaled_buf = NULL;
@@ -1486,9 +1543,14 @@ int32_t bd_viewer_run(const uint8_t *target, size_t target_len, const uint8_t *p
                         uint8_t wb[4]; lv_put16(wb, 0); lv_put16(wb + 2, (uint16_t)(b == 4 ? 120 : -120));
                         lv_send_bdk(&app, LV_KIND_MOUSE_WHEEL, 0, wb, 4);
                     } else if (b >= 1 && b <= 3) {
-                        if (disp_w > 0 && disp_h > 0) {
-                            uint16_t rx, ry;
+                        // A press on the black bars is not a click on the remote screen; a release always
+                        // goes through when its press did, so a drag may end outside the picture.
+                        uint16_t rx = 0, ry = 0;
+                        int inside = disp_w > 0 && disp_h > 0 &&
                             lv_map_pointer(ev.xbutton.x, ev.xbutton.y, win_w, win_h, disp_w, disp_h, &rx, &ry);
+                        if (down ? !inside : !held_btn[b]) continue;
+                        held_btn[b] = (uint8_t)down;
+                        if (disp_w > 0 && disp_h > 0) {
                             uint8_t mb[8];
                             lv_put16(mb, rx); lv_put16(mb + 2, ry); lv_put16(mb + 4, (uint16_t)disp_w); lv_put16(mb + 6, (uint16_t)disp_h);
                             lv_send_bdk(&app, LV_KIND_MOUSE_MOVE, 0, mb, 8);
