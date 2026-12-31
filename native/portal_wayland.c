@@ -709,13 +709,15 @@ static int open_session(void) {
     char why[256];
     uint32_t no = 2u;
     int tried_cast_only = 0;
-    int had_token;
+    /* Only true when this attempt actually sent restore_token to the portal.
+       P.token may still hold an old token after a fallback retries without it. */
+    int used_token;
     static uint32_t sess_seq = 0u;
     char session_tok[32];
 retry_open:
     {
     const char *sess_iface = P.has_remote ? BD_PORTAL_REMOTE : BD_PORTAL_CAST;
-    had_token = P.token[0] != '\0';
+    used_token = 0;
     P.closed = 0;
     P.complained = 0;
 
@@ -728,10 +730,14 @@ retry_open:
         uint32_t req_dev = P.avail_dev_types & 3u;
         m = call_new(BD_PORTAL_REMOTE, "SelectDevices", NULL, 1, 1);
         if (m) p_sd_bus_message_append(m, "{sv}{sv}", "types", "u", (uint32_t)req_dev, "persist_mode", "u", (uint32_t)2u);
-        if (m && P.token[0]) p_sd_bus_message_append(m, "{sv}", "restore_token", "s", (const char *)P.token);
+        if (m && P.token[0] && p_sd_bus_message_append(m, "{sv}", "restore_token", "s", (const char *)P.token) >= 0) {
+            used_token = 1;
+        }
         if ((no = ask_portal(m, why, sizeof(why))) != 0u) {
             if (no == 1u) goto fail;
-            /* Some portals (e.g. niri / older xdg-desktop-portal-gnome) reject persist_mode or restore_token. */
+            /* Some portals (e.g. niri / older xdg-desktop-portal-gnome) reject persist_mode or restore_token.
+               The retry deliberately omits restore_token, so no token was used for this attempt. */
+            used_token = 0;
             m = call_new(BD_PORTAL_REMOTE, "SelectDevices", NULL, 1, 1);
             if (m) p_sd_bus_message_append(m, "{sv}", "types", "u", (uint32_t)req_dev);
             if ((no = ask_portal(m, why, sizeof(why))) != 0u) goto fail;
@@ -746,7 +752,9 @@ retry_open:
         if (cursor_mode != 0u) p_sd_bus_message_append(m, "{sv}", "cursor_mode", "u", (uint32_t)cursor_mode);
         if (!P.has_remote) {
             p_sd_bus_message_append(m, "{sv}", "persist_mode", "u", (uint32_t)2u);
-            if (P.token[0]) p_sd_bus_message_append(m, "{sv}", "restore_token", "s", (const char *)P.token);
+            if (P.token[0] && p_sd_bus_message_append(m, "{sv}", "restore_token", "s", (const char *)P.token) >= 0) {
+                used_token = 1;
+            }
         }
     }
     if ((no = ask_portal(m, why, sizeof(why))) != 0u) goto fail;
@@ -762,7 +770,7 @@ retry_open:
     /* GNOME's "Allow Remote Interaction" switch defaults to off while "Remember" defaults to on.
        A restored token can therefore carry devices=0 forever; drop it and ask once with a fresh
        session so the user can enable keyboard/pointer control. */
-    if (had_token && P.has_remote && (P.devices & 3u) != 3u && !P.input_retry) {
+    if (used_token && P.has_remote && (P.devices & 3u) != 3u && !P.input_retry) {
         P.input_retry = 1;
         fprintf(stderr, "[blooddesk] portal restored screen-only permission (devices=0x%x); re-requesting remote interaction...\n", P.devices);
         P.token[0] = '\0';
