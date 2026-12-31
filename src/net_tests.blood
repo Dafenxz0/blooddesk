@@ -390,6 +390,13 @@ test "push_json_escaped escapes control bytes and preserves leading spaces (#99)
     assert out.to_str()? == "\"  \\\"\\\\\\u0000\\u0001\\u0008\\t\\n\\u000c\\r\\u001b\\u001fok\""
 }
 
+test "video waits at most one second for WebRTC after an H.265 answer (#26)" {
+    assert !rtc_wait_expired(5_000_000_000, 5_000_000_000)
+    assert !rtc_wait_expired(5_000_000_000, 5_999_999_999)
+    assert rtc_wait_expired(5_000_000_000, 6_000_000_000)
+    assert !rtc_wait_expired(5_000_000_000, 4_000_000_000)
+}
+
 test "RendezvousPunch echo, loss-aware bitrate adaptation, and shell target parsing" {
     let dir = blooddesk.session.RendezvousDirectory.new()
     let reply = std.bytes.Bytes.with_capacity(64)
