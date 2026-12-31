@@ -22,10 +22,6 @@ pub fn main() -> u8 {
                 std.sys.Stdio.eprintln("blooddesk error: malformed CLI argument")
                 1
             }
-            std.Overflow => {
-                std.sys.Stdio.eprintln("blooddesk error: numeric argument out of range")
-                1
-            }
             blooddesk.platform.PlatformError.CaptureFailed { code } => {
                 std.sys.Stdio.eprintln("blooddesk capture error: code $code")
                 1
@@ -65,7 +61,6 @@ priv fn run_cli() -> u8 needs {
     std.sys.IoError,
     std.os.Errno,
     std.Malformed,
-    std.Overflow,
     blooddesk.platform.PlatformError,
     blooddesk.codec.CodecError,
     blooddesk.crypto.CryptoError,
@@ -102,11 +97,13 @@ priv fn run_cli() -> u8 needs {
             print_usage()?
             return 2
         }
-        if args.len() < 2 {
-            std.sys.Stdio.eprintln("Usage: blooddesk view <code|url|host:port> [--pin 482917]")
-            return 2
+        let target = match find_positional_arg(args, ["--pin"]) {
+            .Some(t) => t
+            .None => {
+                std.sys.Stdio.eprintln("Usage: blooddesk view <code|url|host:port> [--pin 482917]")
+                return 2
+            }
         }
-        let target = args[1]
         let pin = parse_str_flag(args, "--pin", "")
         let rc = blooddesk.platform.DeskPlatform.viewer_run(target, pin)
         if rc == -99 {
@@ -237,8 +234,9 @@ priv fn run_cli() -> u8 needs {
                 std.sys.Stdio.eprintln("[blooddesk] invalid --pin value '$pin': PIN must contain only digits")
                 return 2
             }
-            if pin.len() > 9 {
-                std.sys.Stdio.eprintln("[blooddesk] invalid --pin value '$pin': PIN must be at most 9 digits")
+            // Pairing codes and QR links always carry a 6-digit PIN, so any other length could not sign in from them.
+            if pin.len() != 6 {
+                std.sys.Stdio.eprintln("[blooddesk] invalid --pin value '$pin': PIN must have exactly 6 digits (e.g. 482917)")
                 return 2
             }
         }
@@ -502,10 +500,26 @@ priv fn run_status_cli(as_json: bool) needs {
     }
 }
 
+/// Parses dotted IPv4 into the network-order value `udp_wol` expects.
+priv fn parse_broadcast_ipv4(ip: str) -> Option<u32> {
+    let parts = ip.split(".")
+    if parts.len() != 4 { return Option.None }
+    let out: u32 = 0
+    for i in 0..4 {
+        let part = parts[i]
+        if part.len() > 3 || !is_digits_only(part) { return Option.None }
+        let parsed: Option<u64> = try std.num.parse_u64(part)
+        let v = parsed ?? 256
+        if v > 255 { return Option.None }
+        out = out | (v.to_u32() << (i * 8).to_u32())
+    }
+    Option.Some(out)
+}
+
 priv fn run_wake_cli(args: Vec<str>) -> u8 needs {
     std.sys.Stdio,
     blooddesk.platform.DeskPlatform,
-} fails { std.sys.IoError, std.Malformed, std.Overflow } {
+} fails { std.sys.IoError } {
     let mac_str = match find_positional_arg(args, ["--ip", "--port"]) {
         .Some(m) => m
         .None => {
@@ -526,23 +540,12 @@ priv fn run_wake_cli(args: Vec<str>) -> u8 needs {
         .Some(v) => v
         .None => return 2
     }
-    let bcast_be: u32 = if ip_str == "255.255.255.255" {
-        0xffff_ffff
-    } else {
-        let parts = ip_str.split(".")
-        if parts.len() != 4 {
+    let bcast_be: u32 = match parse_broadcast_ipv4(ip_str) {
+        .Some(v) => v
+        .None => {
             std.sys.Stdio.eprintln("[blooddesk] invalid broadcast IPv4 address '$ip_str'")
             return 2
         }
-        let b0 = std.num.parse_u64(parts[0])?
-        let b1 = std.num.parse_u64(parts[1])?
-        let b2 = std.num.parse_u64(parts[2])?
-        let b3 = std.num.parse_u64(parts[3])?
-        if b0 > 255 || b1 > 255 || b2 > 255 || b3 > 255 {
-            std.sys.Stdio.eprintln("[blooddesk] invalid broadcast IPv4 address '$ip_str'")
-            return 2
-        }
-        b0.to_u32() | (b1.to_u32() << 8) | (b2.to_u32() << 16) | (b3.to_u32() << 24)
     }
     if blooddesk.platform.DeskPlatform.udp_wol(mac, bcast_be, port) {
         std.sys.Stdio.write_out(std.bytes.of_str("[blooddesk] Sent ${magic.len}-byte Wake-on-LAN Magic Packet to $mac_str via $ip_str:$port\n").view_of())?
