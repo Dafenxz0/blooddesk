@@ -2571,22 +2571,57 @@ int32_t bd_resolve_ipv4(const uint8_t *host, size_t host_len, uint8_t *out_ip4) 
 }
 
 // Prompts the host user with a foreground modal Yes/No dialog when `--ask` is enabled.
-int32_t bd_ask_approval(const uint8_t *label, size_t label_len) {
-    wchar_t wlabel[256];
-    wcscpy(wlabel, L"Remote viewer");
-    if (label && label_len > 0) {
-        char tmp[256];
-        size_t take = label_len < 255u ? label_len : 255u;
-        memcpy(tmp, label, take);
-        tmp[take] = '\0';
-        int n = MultiByteToWideChar(CP_UTF8, 0, tmp, -1, wlabel, 256);
-        if (n <= 0) wcscpy(wlabel, L"Remote viewer");
-    }
-    wchar_t msg[384];
-    _snwprintf(msg, 384, L"%ls has verified the PIN/password.\nAllow this remote session?", wlabel);
-    int ans = MessageBoxW(NULL, msg, L"BloodDesk — Connection Request",
+// The dialog runs on its own thread so the host can keep talking to the viewer while it is open.
+static wchar_t g_ask_msg[384];
+static HANDLE  g_ask_thread = NULL;
+static DWORD   g_ask_tid = 0;
+
+static DWORD WINAPI ask_approval_thread(LPVOID param) {
+    (void)param;
+    int ans = MessageBoxW(NULL, g_ask_msg, L"BloodDesk — Connection Request",
         MB_YESNO | MB_ICONQUESTION | MB_SYSTEMMODAL | MB_SETFOREGROUND);
-    return (ans == IDYES) ? 1 : 0;
+    return (ans == IDYES) ? 1u : 0u;
+}
+
+static BOOL CALLBACK ask_dismiss_cb(HWND h, LPARAM lp) {
+    (void)lp;
+    PostMessageW(h, WM_COMMAND, IDNO, 0);
+    return TRUE;
+}
+
+// Opens the dialog on the first call, then waits up to 1 s: 1 = allowed, 0 = refused, -1 = no answer yet.
+int32_t bd_ask_approval(const uint8_t *label, size_t label_len) {
+    if (!g_ask_thread) {
+        wchar_t wlabel[256];
+        wcscpy(wlabel, L"Remote viewer");
+        if (label && label_len > 0) {
+            char tmp[256];
+            size_t take = label_len < 255u ? label_len : 255u;
+            memcpy(tmp, label, take);
+            tmp[take] = '\0';
+            int n = MultiByteToWideChar(CP_UTF8, 0, tmp, -1, wlabel, 256);
+            if (n <= 0) wcscpy(wlabel, L"Remote viewer");
+        }
+        _snwprintf(g_ask_msg, 384, L"%ls has verified the PIN/password.\nAllow this remote session?", wlabel);
+        g_ask_thread = CreateThread(NULL, 0, ask_approval_thread, NULL, 0, &g_ask_tid);
+        if (!g_ask_thread) return 0;
+    }
+    DWORD code = 0;
+    if (WaitForSingleObject(g_ask_thread, 1000u) == WAIT_TIMEOUT) return -1;
+    GetExitCodeThread(g_ask_thread, &code);
+    CloseHandle(g_ask_thread);
+    g_ask_thread = NULL;
+    return code == 1u ? 1 : 0;
+}
+
+// Closes a dialog whose viewer has already left.
+void bd_ask_approval_cancel(void) {
+    if (!g_ask_thread) return;
+    do {
+        EnumThreadWindows(g_ask_tid, ask_dismiss_cb, 0);
+    } while (WaitForSingleObject(g_ask_thread, 100u) == WAIT_TIMEOUT);
+    CloseHandle(g_ask_thread);
+    g_ask_thread = NULL;
 }
 
 // ---- Pipe-backed headless remote shell (cmd.exe, non-blocking PeekNamedPipe, zero zombies) ----

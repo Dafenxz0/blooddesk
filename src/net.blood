@@ -2922,7 +2922,17 @@ priv fn serve_ws_session(
                                                 let _ = send_ws_bdk_checked(mut client, .ApprovalPending, 0, ctrl_seq, std.bytes.of_str("waiting").view_of(), mut bdk_frame, mut ws_out)
                                                 ctrl_seq += 1
                                                 auth_deadline_ns = std.perf.now_ns() + 45_000_000_000
-                                                let approved = blooddesk.platform.DeskPlatform.ask_approval("BloodDesk viewer")
+                                                // Native viewers drop a silent connection after 10 s: repeat ApprovalPending while the dialog is open.
+                                                let answer = blooddesk.platform.DeskPlatform.ask_approval("BloodDesk viewer")
+                                                while answer < 0 {
+                                                    if !send_ws_bdk_checked(mut client, .ApprovalPending, 0, ctrl_seq, std.bytes.of_str("waiting").view_of(), mut bdk_frame, mut ws_out) {
+                                                        blooddesk.platform.DeskPlatform.ask_approval_cancel()
+                                                        break
+                                                    }
+                                                    ctrl_seq += 1
+                                                    answer = blooddesk.platform.DeskPlatform.ask_approval("BloodDesk viewer")
+                                                }
+                                                let approved = answer == 1
                                                 let dec_b: [u8; 1] = [if approved { 1 } else { 0 }]
                                                 let _ = send_ws_bdk_checked(mut client, .ApprovalDecision, 0, ctrl_seq, dec_b, mut bdk_frame, mut ws_out)
                                                 ctrl_seq += 1
@@ -3525,7 +3535,22 @@ priv fn serve_ws_session(
                         .Keep { tc: keep_tc } => { takeover = .Some(move keep_tc) }
                         .Closed => { takeover = .None }
                         .Handoff { conn: new_conn, pa: new_pa } => {
-                            if hctx.ask_approval && !blooddesk.platform.DeskPlatform.ask_approval("BloodDesk takeover viewer") {
+                            let answer = if hctx.ask_approval {
+                                blooddesk.platform.DeskPlatform.ask_approval("BloodDesk takeover viewer")
+                            } else {
+                                1
+                            }
+                            while answer < 0 {
+                                // Keep both the waiting viewer and the current one connected while the dialog is open.
+                                let _ = send_ws_session_pkt(mut client, mut e2ee_ch, e2ee_aad.view_of(), .Pong, 0, ctrl_seq, [], mut bdk_frame, mut enc_tmp, mut ws_out)
+                                ctrl_seq += 1
+                                if !send_ws_bdk_checked(mut new_conn, .ApprovalPending, 0, 2, std.bytes.of_str("waiting").view_of(), mut bdk_frame, mut ws_out) {
+                                    blooddesk.platform.DeskPlatform.ask_approval_cancel()
+                                    break
+                                }
+                                answer = blooddesk.platform.DeskPlatform.ask_approval("BloodDesk takeover viewer")
+                            }
+                            if answer != 1 {
                                 let _ = send_ws_bdk_checked(mut new_conn, .AuthReject, 0, 2, std.bytes.of_str("denied").view_of(), mut bdk_frame, mut ws_out)
                                 new_conn.close()
                                 takeover = .None

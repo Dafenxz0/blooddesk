@@ -156,6 +156,7 @@ extern service NativeHost {
     fn host_is_mac() -> i32 = "bd_host_is_mac"
     fn resolve_ipv4(@ptr host: [u8], host_len: u64, @ptr mut out_ip4: [u8]) -> i32 = "bd_resolve_ipv4"
     fn ask_approval(@ptr label: [u8], label_len: u64) -> i32 = "bd_ask_approval"
+    fn ask_approval_cancel() = "bd_ask_approval_cancel"
     fn shell_open(cols: u16, rows: u16) -> i32 = "bd_shell_open"
     fn shell_read(@ptr mut dst: [u8], dst_cap: u64) -> i32 = "bd_shell_read"
     fn shell_write(@ptr src: [u8], len: u64) -> i32 = "bd_shell_write"
@@ -240,7 +241,8 @@ pub service DeskPlatform {
     fn term_init() -> bool
     fn host_is_mac() -> bool
     fn resolve_ipv4(host: str) -> Option<[u8; 4]>
-    fn ask_approval(peer_label: str) -> bool
+    fn ask_approval(peer_label: str) -> i32
+    fn ask_approval_cancel()
     fn shell_open(cols: u16, rows: u16) -> bool
     fn shell_read(mut dst: Vec<u8>) -> i32
     fn shell_write(data: [u8]) -> i32
@@ -600,9 +602,14 @@ pub layer DeskPlatform.Live: DeskPlatform needs { NativeHost } {
         }
     }
 
-    fn ask_approval(peer_label: str) -> bool {
+    /// 1 = allowed, 0 = refused, -1 = no answer yet (call again; each call waits up to 1 s).
+    fn ask_approval(peer_label: str) -> i32 {
         let lb = std.bytes.of_str(peer_label)
-        NativeHost.ask_approval(lb.view_of(), lb.len()) == 1
+        NativeHost.ask_approval(lb.view_of(), lb.len())
+    }
+
+    fn ask_approval_cancel() {
+        NativeHost.ask_approval_cancel()
     }
 
     fn shell_open(cols: u16, rows: u16) -> bool {

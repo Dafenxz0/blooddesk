@@ -1671,6 +1671,8 @@ int32_t bd_ask_approval(const uint8_t *label, size_t label_len) {
     return 0;
 }
 
+void bd_ask_approval_cancel(void) {}
+
 static pid_t g_sh_pid = -1;
 static int   g_sh_in_fd = -1;
 static int   g_sh_out_fd = -1;
