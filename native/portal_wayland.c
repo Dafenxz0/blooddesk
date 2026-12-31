@@ -129,6 +129,7 @@ static struct {
     int complained;
     int gnome;
     int has_remote;
+    int input_retry;
     uint32_t avail_dev_types;
     uint32_t avail_cursor_modes;
     uint32_t avail_src_types;
@@ -708,14 +709,19 @@ static int open_session(void) {
     char why[256];
     uint32_t no = 2u;
     int tried_cast_only = 0;
+    int had_token;
+    static uint32_t sess_seq = 0u;
+    char session_tok[32];
 retry_open:
     {
     const char *sess_iface = P.has_remote ? BD_PORTAL_REMOTE : BD_PORTAL_CAST;
+    had_token = P.token[0] != '\0';
     P.closed = 0;
     P.complained = 0;
 
+    snprintf(session_tok, sizeof(session_tok), "bds%u", ++sess_seq);
     sd_bus_message *m = call_new(sess_iface, "CreateSession", NULL, 0, 1);
-    if (m) p_sd_bus_message_append(m, "{sv}", "session_handle_token", "s", "blooddesk");
+    if (m) p_sd_bus_message_append(m, "{sv}", "session_handle_token", "s", session_tok);
     if ((no = ask_portal(m, why, sizeof(why))) != 0u) goto fail;
 
     if (P.has_remote) {
@@ -753,11 +759,24 @@ retry_open:
         goto fail;
     }
 
+    /* GNOME's "Allow Remote Interaction" switch defaults to off while "Remember" defaults to on.
+       A restored token can therefore carry devices=0 forever; drop it and ask once with a fresh
+       session so the user can enable keyboard/pointer control. */
+    if (had_token && P.has_remote && (P.devices & 3u) != 3u && !P.input_retry) {
+        P.input_retry = 1;
+        fprintf(stderr, "[blooddesk] portal restored screen-only permission (devices=0x%x); re-requesting remote interaction...\n", P.devices);
+        P.token[0] = '\0';
+        if (P.token_path[0]) unlink(P.token_path);
+        shut_session();
+        goto retry_open;
+    }
+
     atomic_store(&P.has_kbd, P.has_remote && ((P.devices & 1u) != 0u));
     atomic_store(&P.has_mouse, P.has_remote && ((P.devices & 2u) != 0u));
     if (P.has_remote && (P.devices & 3u) != 3u) {
-        fprintf(stderr, "[blooddesk] portal granted screen capture without full input (devices=0x%x)\n", P.devices);
+        fprintf(stderr, "[blooddesk] portal granted screen capture without full input (devices=0x%x); on GNOME enable \"Allow Remote Interaction\" in the screen-sharing prompt\n", P.devices);
     }
+    P.input_retry = 0;
     P.state = PS_OPEN;
     return 0;
 
