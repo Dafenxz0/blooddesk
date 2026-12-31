@@ -60,6 +60,8 @@
 #define BD_CUR_VERSION  "3.4.11"
 #define BD_REPO_SLUG    "Dafenxz0/blooddesk"
 
+extern int32_t bd_win_list_windows(uint8_t *dst, size_t cap);
+
 // ==================== 8-LANGUAGE I18N TABLE (ES, EN, FR, DE, PT, IT, JA, ZH) ====================
 enum {
     L_ES = 0, L_EN, L_FR, L_DE, L_PT, L_IT, L_JA, L_ZH, LANG_COUNT
@@ -110,6 +112,8 @@ typedef struct {
     const char *upd_btn;
     const char *upd_busy;
     const char *t_upd_fail;
+    const char *src_lbl;
+    const char *full_screen;
 } LangPack;
 
 static const LangPack LANGS[LANG_COUNT] = {
@@ -126,7 +130,8 @@ static const LangPack LANGS[LANG_COUNT] = {
       "Contraseña fija guardada", "Contraseña fija eliminada", "Mínimo 4 caracteres",
       "Inicio con Windows activado", "Inicio con Windows desactivado", "Modo %d FPS activado", "PC Remoto",
       "Ej: PC de Dafenx", "Nombre guardado",
-      "Actualizar %s", "Actualizando...", "Abriendo página de descarga..." },
+      "Actualizar %s", "Actualizando...", "Abriendo página de descarga...",
+      "Fuente", "Pantalla completa" },
     // 1: English
     { "EN", "In session", "Online · 4G", "Tailscale P2P", "Starting...", "Ready · Wi-Fi",
       "Generating QR...", "Scan with BloodDesk Android", "Copy access code", "New",
@@ -140,7 +145,8 @@ static const LangPack LANGS[LANG_COUNT] = {
       "Unattended password saved", "Unattended password cleared", "Minimum 4 characters",
       "Auto-start enabled", "Auto-start disabled", "%d FPS mode active", "Remote PC",
       "e.g. Dafenx's PC", "Name saved",
-      "Update %s", "Updating...", "Opening release page..." },
+      "Update %s", "Updating...", "Opening release page...",
+      "Source", "Full screen" },
     // 2: Français
     { "FR", "En session", "En ligne · 4G", "Tailscale P2P", "Connexion...", "Prêt",
       "Chargement QR...", "Scannez avec BloodDesk Android", "Copier le code d'accès", "Nouveau",
@@ -154,7 +160,8 @@ static const LangPack LANGS[LANG_COUNT] = {
       "Mot de passe enregistré", "Mot de passe supprimé", "4 caractères minimum",
       "Démarrage auto activé", "Démarrage auto désactivé", "Mode %d FPS actif", "PC Distant",
       "ex. PC de Dafenx", "Nom enregistré",
-      "MàJ %s", "Mise à jour...", "Ouverture de la page..." },
+      "MàJ %s", "Mise à jour...", "Ouverture de la page...",
+      "Source", "Plein écran" },
     // 3: Deutsch
     { "DE", "Verbunden", "Online · 4G", "Tailscale P2P", "Verbinde...", "Bereit",
       "QR wird geladen...", "Mit BloodDesk Android scannen", "Zugangscode kopieren", "Neu",
@@ -168,7 +175,8 @@ static const LangPack LANGS[LANG_COUNT] = {
       "Passwort gespeichert", "Passwort entfernt", "Mindestens 4 Zeichen",
       "Autostart aktiviert", "Autostart deaktiviert", "%d-FPS-Modus aktiv", "Remote-PC",
       "z. B. Dafenx' PC", "Name gespeichert",
-      "Update %s", "Lade Update...", "Öffne Downloadseite..." },
+      "Update %s", "Lade Update...", "Öffne Downloadseite...",
+      "Quelle", "Vollbild" },
     // 4: Português
     { "PT", "Em sessão", "Online · 4G", "Tailscale P2P", "Conectando...", "Pronto",
       "Carregando QR...", "Escaneie no BloodDesk Android", "Copiar código de acesso", "Novo",
@@ -182,7 +190,8 @@ static const LangPack LANGS[LANG_COUNT] = {
       "Senha permanente salva", "Senha removida", "Mínimo 4 caracteres",
       "Início automático ativado", "Início automático desativado", "Modo %d FPS ativo", "PC Remoto",
       "Ex: PC do Dafenx", "Nome salvo",
-      "Atualizar %s", "Atualizando...", "Abrindo página de download..." },
+      "Atualizar %s", "Atualizando...", "Abrindo página de download...",
+      "Fonte", "Tela cheia" },
     // 5: Italiano
     { "IT", "In sessione", "Online · 4G", "Tailscale P2P", "Connessione...", "Pronto",
       "Caricamento QR...", "Scansiona con BloodDesk Android", "Copia codice di accesso", "Nuovo",
@@ -196,7 +205,8 @@ static const LangPack LANGS[LANG_COUNT] = {
       "Password fissa salvata", "Password rimossa", "Minimo 4 caratteri",
       "Avvio con Windows attivo", "Avvio con Windows disattivo", "Modalità %d FPS attiva", "PC Remoto",
       "Es: PC di Dafenx", "Nome salvato",
-      "Aggiorna %s", "Aggiorno...", "Apertura pagina download..." },
+      "Aggiorna %s", "Aggiorno...", "Apertura pagina download...",
+      "Sorgente", "Schermo intero" },
     // 6: 日本語
     { "JA", "接続中", "オンライン · 4G", "Tailscale P2P", "接続中...", "待機中",
       "QR読込中...", "BloodDesk Androidでスキャン", "アクセスコードをコピー", "更新",
@@ -210,7 +220,8 @@ static const LangPack LANGS[LANG_COUNT] = {
       "固定パスワードを保存しました", "固定パスワードを削除しました", "4文字以上で入力してください",
       "自動起動を有効にしました", "自動起動を無効にしました", "%d FPS モード有効", "リモートPC",
       "例: 自宅PC", "名前を保存しました",
-      "更新 %s", "更新中...", "リリースページを開きます..." },
+      "更新 %s", "更新中...", "リリースページを開きます...",
+      "画面", "フルスクリーン" },
     // 7: 中文
     { "ZH", "会话中", "在线 · 4G", "Tailscale 直连", "连接中...", "就绪",
       "正在生成二维码...", "使用 BloodDesk Android 扫码", "复制访问码", "刷新",
@@ -224,7 +235,8 @@ static const LangPack LANGS[LANG_COUNT] = {
       "固定密码已保存", "固定密码已清除", "密码至少 4 个字符",
       "已开启开机自启", "已关闭开机自启", "已切换至 %d FPS", "远程电脑",
       "例如: 朋友的电脑", "名称已保存",
-      "更新 %s", "更新中...", "正在打开下载页..." }
+      "更新 %s", "更新中...", "正在打开下载页...",
+      "画面源", "全屏" }
 };
 
 // ==================== COMPACT PURE-C FIPS 180-4 SHA-256 ====================
@@ -298,6 +310,7 @@ typedef enum {
     ACT_REGEN_PIN,
     ACT_FPS_60,
     ACT_FPS_120,
+    ACT_PICK_SOURCE,
     ACT_CYCLE_LANG,
     ACT_CONNECT,
     ACT_SAVE_PASS,
@@ -396,6 +409,10 @@ typedef struct {
     int update_avail;
     int update_busy;
     char update_tag[32];
+
+    char target_win_hwnd[32];
+    char target_win_label[64];
+    RECT src_btn_rc;
 } GuiApp;
 
 static GuiApp g_app;
@@ -1044,17 +1061,22 @@ static void start_host_process(void) {
     wchar_t exe_path[MAX_PATH];
     GetModuleFileNameW(NULL, exe_path, MAX_PATH);
 
-    wchar_t pin_w[32] = {0}, wan_w[192] = {0}, cmd[1024];
+    wchar_t pin_w[32] = {0}, wan_w[192] = {0}, win_arg[96] = {0}, cmd[1024];
     MultiByteToWideChar(CP_UTF8, 0, g_app.pin, -1, pin_w, 32);
+    if (g_app.target_win_hwnd[0]) {
+        wchar_t win_w[32] = {0};
+        MultiByteToWideChar(CP_UTF8, 0, g_app.target_win_hwnd, -1, win_w, 32);
+        _snwprintf(win_arg, 96, L" --window %ls", win_w);
+    }
     // Pass PIN via child environment variable so other local users cannot read it via Task Manager / process command line!
     SetEnvironmentVariableW(L"BDK_PIN", pin_w);
     if (g_app.wan_ready && g_app.wan_host[0]) {
         MultiByteToWideChar(CP_UTF8, 0, g_app.wan_host, -1, wan_w, 192);
-        _snwprintf(cmd, 1024, L"\"%ls\" host --port %d --fps %d --public https://%ls --gui-ipc",
-            exe_path, g_app.port, g_app.target_fps, wan_w);
+        _snwprintf(cmd, 1024, L"\"%ls\" host --port %d --fps %d%ls --public https://%ls --gui-ipc",
+            exe_path, g_app.port, g_app.target_fps, win_arg, wan_w);
     } else {
-        _snwprintf(cmd, 1024, L"\"%ls\" host --port %d --fps %d --gui-ipc",
-            exe_path, g_app.port, g_app.target_fps);
+        _snwprintf(cmd, 1024, L"\"%ls\" host --port %d --fps %d%ls --gui-ipc",
+            exe_path, g_app.port, g_app.target_fps, win_arg);
     }
 
     SECURITY_ATTRIBUTES sa = { sizeof(sa), NULL, TRUE };
@@ -1942,6 +1964,22 @@ static void paint_app(HDC hdc) {
     add_hit(seg_x, seg_y, seg_w / 2, seg_h, ACT_FPS_60);
     add_hit(seg_x + seg_w / 2, seg_y, seg_w / 2, seg_h, ACT_FPS_120);
 
+    // Compact single-window capture selector (full screen vs any open occluded window)
+    int r4_y = r3_y + dp(32);
+    draw_text_utf8(lp->src_lbl, sx, r4_y, dp(64), dp(26), g_app.f_small, C_MUTED, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    int src_bw = sw - dp(68);
+    int src_bx = sx + sw - src_bw;
+    int src_by = r4_y + dp(1);
+    int src_hov = (g_app.hover_id == ACT_PICK_SOURCE);
+    fill_round_rect(src_bx, src_by, src_bw, dp(24), (float)dp(7), src_hov ? C_SURFACE_HI : C_SURFACE, src_hov ? C_BORDER_HI : C_BORDER);
+    const char *src_txt = g_app.target_win_hwnd[0] ? g_app.target_win_label : lp->full_screen;
+    draw_text_utf8(src_txt, src_bx + dp(8), src_by, src_bw - dp(24), dp(24), g_app.f_small,
+        g_app.target_win_hwnd[0] ? C_TEXT : C_SEC, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    draw_text_utf8("\xE2\x96\xBE", src_bx + src_bw - dp(18), src_by, dp(14), dp(24), g_app.f_small, C_MUTED, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    add_hit(src_bx, src_by, src_bw, dp(24), ACT_PICK_SOURCE);
+    g_app.src_btn_rc.left = src_bx; g_app.src_btn_rc.top = src_by;
+    g_app.src_btn_rc.right = src_bx + src_bw; g_app.src_btn_rc.bottom = src_by + dp(24);
+
     // Quiet darkroom footer anchored to sidebar bottom
     {
         char foot[64];
@@ -2147,6 +2185,71 @@ static ActionId hit_test(int x, int y) {
     return ACT_NONE;
 }
 
+static void pick_capture_source_menu(void) {
+    const LangPack *lp = L();
+    HMENU menu = CreatePopupMenu();
+    if (!menu) return;
+
+    wchar_t wfull[64] = {0};
+    MultiByteToWideChar(CP_UTF8, 0, lp->full_screen, -1, wfull, 64);
+    AppendMenuW(menu, MF_STRING | (g_app.target_win_hwnd[0] ? 0 : MF_CHECKED), 1, wfull);
+
+    uint8_t list_buf[16384];
+    char hwnds[32][32];
+    char labels[32][64];
+    int count = 0;
+    int32_t n = bd_win_list_windows(list_buf, sizeof(list_buf));
+    if (n > 0) {
+        list_buf[(size_t)n < sizeof(list_buf) ? (size_t)n : sizeof(list_buf) - 1] = 0;
+        AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
+        char *line = (char *)list_buf;
+        while (*line && count < 32) {
+            char *nl = strchr(line, '\n');
+            if (nl) *nl = '\0';
+            char *t1 = strchr(line, '\t');
+            char *t2 = t1 ? strchr(t1 + 1, '\t') : NULL;
+            char *t3 = t2 ? strchr(t2 + 1, '\t') : NULL;
+            if (t1 && t2 && t3) {
+                *t1 = '\0'; *t2 = '\0'; *t3 = '\0';
+                const char *hw = line, *st = t2 + 1, *title = t3 + 1;
+                snprintf(hwnds[count], sizeof(hwnds[count]), "%s", hw);
+                sanitize_label(labels[count], sizeof(labels[count]), title);
+                char item_utf8[128];
+                snprintf(item_utf8, sizeof(item_utf8), "%s%s", labels[count],
+                    strcmp(st, "min") == 0 ? " (min)" : "");
+                wchar_t witem[128] = {0};
+                MultiByteToWideChar(CP_UTF8, 0, item_utf8, -1, witem, 128);
+                UINT fl = MF_STRING | (strcmp(g_app.target_win_hwnd, hw) == 0 ? MF_CHECKED : 0);
+                AppendMenuW(menu, fl, (UINT_PTR)(2 + count), witem);
+                count++;
+            }
+            if (!nl) break;
+            line = nl + 1;
+        }
+    }
+
+    POINT pt = { g_app.src_btn_rc.left, g_app.src_btn_rc.bottom };
+    ClientToScreen(g_app.hwnd, &pt);
+    UINT cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RIGHTBUTTON,
+        pt.x, pt.y, 0, g_app.hwnd, NULL);
+    DestroyMenu(menu);
+
+    if (cmd == 1) {
+        if (g_app.target_win_hwnd[0]) {
+            g_app.target_win_hwnd[0] = '\0';
+            g_app.target_win_label[0] = '\0';
+            start_host_process();
+            show_toast(lp->full_screen);
+        }
+    } else if (cmd >= 2 && (int)(cmd - 2) < count) {
+        int idx = (int)(cmd - 2);
+        snprintf(g_app.target_win_hwnd, sizeof(g_app.target_win_hwnd), "%s", hwnds[idx]);
+        snprintf(g_app.target_win_label, sizeof(g_app.target_win_label), "%s", labels[idx]);
+        start_host_process();
+        show_toast(g_app.target_win_label);
+    }
+}
+
 static void on_action(ActionId id) {
     const LangPack *lp = L();
     if (id == ACT_COPY_CODE && g_app.pair_code[0]) {
@@ -2172,6 +2275,8 @@ static void on_action(ActionId id) {
             snprintf(msg, sizeof(msg), lp->t_fps_set, g_app.target_fps);
             show_toast(msg);
         }
+    } else if (id == ACT_PICK_SOURCE) {
+        pick_capture_source_menu();
     } else if (id == ACT_CYCLE_LANG) {
         g_app.lang = (g_app.lang + 1) % LANG_COUNT;
         save_config();
