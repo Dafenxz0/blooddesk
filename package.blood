@@ -64,6 +64,7 @@ Package {
             "bd_service_run",
             "bd_send_sas",
             "bd_term_init",
+            "bd_host_is_mac",
             "bd_resolve_ipv4",
         ]
         windows: Link {

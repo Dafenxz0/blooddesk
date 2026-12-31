@@ -1911,7 +1911,8 @@ priv fn handle_bloodhttp_request(
 
     if req_line.starts_with("GET /api/status") {
         let svc_st = blooddesk.platform.DeskPlatform.service_manage(0)
-        let body = "{\"version\":\"${blooddesk.term.VERSION}\",\"status\":\"running\",\"busy\":$in_session,\"view_only\":${hctx.view_only},\"no_keyboard\":${hctx.no_keyboard},\"no_clipboard\":${hctx.no_clipboard},\"no_files\":${hctx.no_files},\"takeover\":${!hctx.no_takeover},\"device_id\":\"$device_id_label\",\"lan\":\"$lan_text\",\"tailscale\":\"$ts_ip\",\"port\":$port,\"service\":$svc_st}"
+        let host_os = if blooddesk.platform.DeskPlatform.host_is_mac() { "macos" } else { "other" }
+        let body = "{\"version\":\"${blooddesk.term.VERSION}\",\"os\":\"$host_os\",\"status\":\"running\",\"busy\":$in_session,\"view_only\":${hctx.view_only},\"no_keyboard\":${hctx.no_keyboard},\"no_clipboard\":${hctx.no_clipboard},\"no_files\":${hctx.no_files},\"takeover\":${!hctx.no_takeover},\"device_id\":\"$device_id_label\",\"lan\":\"$lan_text\",\"tailscale\":\"$ts_ip\",\"port\":$port,\"service\":$svc_st}"
         let r200 = blooddesk.web.build_http_response("200 OK", "application/json", body)
         let _ = conn.send_all(std.bytes.of_str(r200).view_of())
         return

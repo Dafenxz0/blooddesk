@@ -677,6 +677,9 @@ pub fn viewer_html(
       if (!res.ok) return;
       const st = await res.json();
       if (!st || typeof st !== 'object') return;
+      hostIsMac = st.os === 'macos';
+      document.querySelector('[data-combo="copy"]').textContent = hostIsMac ? 'Cmd+C' : 'Ctrl+C';
+      document.querySelector('[data-combo="paste"]').textContent = hostIsMac ? 'Cmd+V' : 'Ctrl+V';
       hostLimits = {
         view_only: !!st.view_only,
         no_keyboard: !!(st.no_keyboard || st.view_only),
@@ -705,7 +708,10 @@ pub fn viewer_html(
   const isMac = /Mac|iPhone|iPad|iPod/.test(navigator.platform || '') || /Macintosh/.test(navigator.userAgent || '');
   const MOD_VKS = new Set([16, 17, 18, 91, 92, 160, 161, 162, 163, 164, 165]);
   const heldBtns = new Set(), heldKeys = new Set(), heldVks = new Set();
-  let macCmdPending = false, macCmdCtrlSent = false;
+  let macCmdPending = false, macCmdModVk = 0;
+  // Shortcut modifier the host expects: Command (91) on a Mac host, Ctrl (17) elsewhere.
+  let hostIsMac = false;
+  function shortcutVk() { return hostIsMac ? 91 : 17; }
   let wheelAccY = 0, pasteHandled = false, pasteTimer = 0;
   const textEnc = new TextEncoder();
   const MAX_CLIPBOARD_BYTES = 1048000;
@@ -1138,13 +1144,13 @@ pub fn viewer_html(
     sendPacket(23, b);
   }
   const combos = {
-    cad: [17, 18, 46], win: [91], atab: [18, 9], af4: [18, 115], copy: [17, 67], paste: [17, 86]
+    cad: [17, 18, 46], win: [91], atab: [18, 9], af4: [18, 115], copy: [0, 67], paste: [0, 86]
   };
   for (const b of document.querySelectorAll('[data-combo]')) {
     b.onclick = () => {
       if (hostLimits.view_only || hostLimits.no_keyboard) { notifyLimited(T().disabledByHost); return; }
       if (!allowControl) return;
-      const ks = combos[b.dataset.combo] || [];
+      const ks = (combos[b.dataset.combo] || []).map((k) => k || shortcutVk());
       for (const k of ks) sendKey(k, true);
       for (let i = ks.length - 1; i >= 0; i--) sendKey(ks[i], false);
       closePop('keysPop');
@@ -1616,20 +1622,25 @@ pub fn viewer_html(
     heldKeys.clear();
     heldVks.clear();
     macCmdPending = false;
-    macCmdCtrlSent = false;
+    macCmdModVk = 0;
     for (const b of heldBtns) sendPacket(21, new Uint8Array([b, 0]));
     heldBtns.clear();
     wheelAccY = 0;
   }
   function sendCtrlV() {
     if (hostLimits.view_only || hostLimits.no_keyboard) return;
+    const mod = shortcutVk();
     for (const mk of [91, 92, 93]) {
-      if (heldKeys.has(mk)) { heldKeys.delete(mk); sendKey(mk, false); }
+      if (mk !== mod && heldKeys.has(mk)) { heldKeys.delete(mk); sendKey(mk, false); }
     }
-    const hadCtrl = heldKeys.has(17);
-    if (!hadCtrl) sendKey(17, true);
+    // A Mac host would read a held Ctrl plus Command+V as another shortcut: lift Ctrl for the paste only.
+    const liftCtrl = mod !== 17 && heldKeys.has(17);
+    if (liftCtrl) sendKey(17, false);
+    const hadMod = heldKeys.has(mod);
+    if (!hadMod) sendKey(mod, true);
     sendKey(86, true); sendKey(86, false);
-    if (!hadCtrl) sendKey(17, false);
+    if (!hadMod) sendKey(mod, false);
+    if (liftCtrl) sendKey(17, true);
   }
   window.addEventListener('blur', releaseAllInputs);
   document.addEventListener('visibilitychange', () => { if (document.hidden) releaseAllInputs(); });
@@ -1690,7 +1701,9 @@ pub fn viewer_html(
       return;
     }
     const vk = eventToVk(e);
-    if ((e.ctrlKey || e.metaKey) && !e.altKey && (e.key === 'v' || e.key === 'V' || vk === 86)) {
+    // Between two Macs, Control+V is its own shortcut and only Cmd+V pastes.
+    const plainCtrlV = isMac && hostIsMac && e.ctrlKey && !e.metaKey;
+    if ((e.ctrlKey || e.metaKey) && !e.altKey && !plainCtrlV && (e.key === 'v' || e.key === 'V' || vk === 86)) {
       if (hostLimits.no_clipboard) { e.preventDefault(); sendCtrlV(); return; }
       // Let the browser fire its native `paste` event (works on plain http:// too!) to sync local text before Ctrl+V.
       pasteHandled = false;
@@ -1711,15 +1724,17 @@ pub fn viewer_html(
     e.preventDefault();
     if (!vk) return;
     if (isMac && (e.key === 'Meta' || vk === 91 || vk === 92)) {
-      if (!macCmdPending && !macCmdCtrlSent) macCmdPending = true;
+      if (!macCmdPending && !macCmdModVk) macCmdPending = true;
       return;
     }
     if (isMac && (macCmdPending || e.metaKey) && !MOD_VKS.has(vk)) {
       macCmdPending = false;
-      if (!heldKeys.has(17)) {
-        macCmdCtrlSent = true;
-        heldKeys.add(17);
-        sendKey(17, true);
+      const mod = shortcutVk();
+      // Keep the modifier of this press until Cmd goes up, even if the host's system becomes known meanwhile.
+      if (!macCmdModVk && !heldKeys.has(mod)) {
+        macCmdModVk = mod;
+        heldKeys.add(mod);
+        sendKey(mod, true);
       }
     }
     heldKeys.add(vk);
@@ -1736,9 +1751,10 @@ pub fn viewer_html(
     if (isMac && (e.key === 'Meta' || vk === 91 || vk === 92)) {
       if (e.target === canvas || e.target === rtcVideo || e.target === kbTrap) e.preventDefault();
       releaseHeldVks();
-      if (macCmdCtrlSent) {
-        macCmdCtrlSent = false;
-        if (heldKeys.has(17)) { heldKeys.delete(17); sendKey(17, false); }
+      if (macCmdModVk) {
+        const mod = macCmdModVk;
+        macCmdModVk = 0;
+        if (heldKeys.has(mod)) { heldKeys.delete(mod); sendKey(mod, false); }
       }
       macCmdPending = false;
       return;
