@@ -91,5 +91,16 @@ test "http header lookup and embedded viewer html" {
     assert html.contains("sendClipboardSafe")
     assert html.contains("Text too large (max 1 MB)")
     assert !html.contains("sendPacket(24, new TextEncoder()")
+    // #78: iPad virtual keyboard UX, shared trailing move flush, proportional 2-axis scroll.
+    assert html.contains("font-size: 16px; opacity: 0; pointer-events: none;")
+    assert html.contains("inputmode=\"text\" enterkeyhint=\"send\"")
+    assert html.contains("if (document.activeElement === kbTrap) kbTrap.blur();")
+    assert html.contains("kbTrap.addEventListener('blur'")
+    assert html.contains("queueMovePt(t.clientX, t.clientY)")
+    assert html.contains("dv.setInt16(0, outX, true); dv.setInt16(2, outY, true);")
+    // #97: audio-unavailable feedback when host replies with empty kind 17 packet.
+    assert html.contains("audioUnavail:'Audio unavailable on host'")
+    assert html.contains("kind === 17 && plen === 0")
+    assert html.contains("showToast(T().audioUnavail)")
     assert viewer_manifest().contains("\"name\":\"BloodDesk\"")
 }

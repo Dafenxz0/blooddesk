@@ -1521,9 +1521,17 @@ static size_t clean_utf8_filename(const uint8_t *name, size_t name_len, char *ou
 }
 
 // "<name>.part" is the temporary file of an upload, so it cannot be a final name.
-static int is_part_name(const char *clean) {
-    size_t n = strlen(clean);
-    return n >= 5 && _stricmp(clean + n - 5, ".part") == 0;
+static int is_part_name(const char *s, size_t n) {
+    return n >= 5 && _strnicmp(s + n - 5, ".part", 5) == 0;
+}
+
+static int is_valid_download_name(const char *nm, size_t nlen) {
+    if (!nm || nlen == 0 || nm[0] == '.') return 0;
+    for (size_t i = 0; i < nlen; i++) {
+        uint8_t c = (uint8_t)nm[i];
+        if (c < 0x20 || c == 0x7F || c == '/' || c == '\\' || c == '|') return 0;
+    }
+    return !is_part_name(nm, nlen);
 }
 
 static int sanitize_download_path(const uint8_t *name, size_t name_len, wchar_t *full_out, size_t full_cap) {
@@ -1536,7 +1544,7 @@ static int sanitize_download_path(const uint8_t *name, size_t name_len, wchar_t 
     size_t max_b = avail < 180 ? avail : 180;
     char clean[256];
     clean_utf8_filename(name, name_len, clean, sizeof(clean), max_b);
-    if (is_part_name(clean)) return 0;
+    if (is_part_name(clean, strlen(clean))) return 0;
     wchar_t wname[256];
     if (MultiByteToWideChar(CP_UTF8, 0, clean, -1, wname, 256) <= 0) return 0;
     int nw = _snwprintf(full_out, full_cap, L"%ls\\%ls", dir, wname);
@@ -1544,13 +1552,8 @@ static int sanitize_download_path(const uint8_t *name, size_t name_len, wchar_t 
 }
 
 static int resolve_existing_download_win(const uint8_t *name, size_t name_len, wchar_t *full_out, size_t full_cap) {
-    if (!name || name_len == 0 || !full_out || full_cap < 64u) return 0;
-    if (name[0] == '.') return 0;
-    for (size_t i = 0; i < name_len; i++) {
-        uint8_t c = name[i];
-        if (c < 0x20 || c == 0x7F || c == '/' || c == '\\' || c == '|') return 0;
-    }
-    if (name_len >= 5 && memcmp(name + name_len - 5, ".part", 5) == 0) return 0;
+    if (!name || !full_out || full_cap < 64u) return 0;
+    if (!is_valid_download_name((const char *)name, name_len)) return 0;
     wchar_t dir[MAX_PATH], pat[MAX_PATH];
     DWORD n = GetEnvironmentVariableW(L"USERPROFILE", dir, MAX_PATH);
     if (n == 0 || n >= MAX_PATH - 48) return 0;
@@ -1636,6 +1639,88 @@ static FILE *win_open_regular_nofollow(const wchar_t *path, int for_write, int t
     FILE *fp = _fdopen(fd, stdio_mode);
     if (!fp) _close(fd);
     return fp;
+}
+
+// Updates pass_hash= in %LOCALAPPDATA%\BloodDesk\config.ini (matches gui_win32.c), preserving other keys. len == 0 removes it.
+int32_t bd_win_save_password_hash(const uint8_t *hash, size_t len) {
+    if (len > 240u) return -1;
+    if (len > 0) {
+        if (!hash) return -1;
+        for (size_t i = 0; i < len; i++) {
+            uint8_t c = hash[i];
+            if (c < 0x20 || c == 0x7F) return -1;
+        }
+    }
+    wchar_t path[MAX_PATH];
+    bd_win_config_path_w(L"config.ini", path);
+    SetLastError(0);
+    FILE *in = win_open_regular_nofollow(path, 0, 0, "rb");
+    if (!in) {
+        DWORD we = GetLastError();
+        if (we != ERROR_FILE_NOT_FOUND && we != ERROR_PATH_NOT_FOUND) return -2;
+        if (len == 0) return 0;
+    }
+    wchar_t tmp[MAX_PATH + 32];
+    int nw = _snwprintf(tmp, MAX_PATH + 32, L"%ls.tmp.%lu.%llu", path,
+        (unsigned long)GetCurrentProcessId(), (unsigned long long)GetTickCount64());
+    if (nw <= 0 || (size_t)nw >= MAX_PATH + 32) {
+        if (in) fclose(in);
+        return -2;
+    }
+    HANDLE ht = CreateFileW(tmp, GENERIC_WRITE, 0, NULL, CREATE_NEW,
+        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+    if (ht == INVALID_HANDLE_VALUE) {
+        if (in) fclose(in);
+        return -2;
+    }
+    int fd = _open_osfhandle((intptr_t)ht, _O_BINARY);
+    if (fd < 0) {
+        CloseHandle(ht);
+        DeleteFileW(tmp);
+        if (in) fclose(in);
+        return -2;
+    }
+    FILE *out = _fdopen(fd, "wb");
+    if (!out) {
+        _close(fd);
+        DeleteFileW(tmp);
+        if (in) fclose(in);
+        return -2;
+    }
+    int ok = 1;
+    int need_nl = 0;
+    if (in) {
+        char line[1024];
+        int at_bol = 1;
+        int skip = 0;
+        while (fgets(line, sizeof(line), in)) {
+            size_t ll = strlen(line);
+            int has_nl = (ll > 0 && line[ll - 1] == '\n');
+            if (at_bol) skip = (strncmp(line, "pass_hash=", 10) == 0);
+            if (!skip) {
+                if (fwrite(line, 1, ll, out) != ll) { ok = 0; break; }
+                need_nl = !has_nl;
+            }
+            at_bol = has_nl;
+        }
+        if (ferror(in)) ok = 0;
+        fclose(in);
+    }
+    if (ok && len > 0) {
+        if (need_nl && fputc('\n', out) == EOF) ok = 0;
+        if (ok && fprintf(out, "pass_hash=%.*s\n", (int)len, (const char *)hash) < 0) ok = 0;
+    }
+    if (ok && fflush(out) != 0) ok = 0;
+    if (fclose(out) != 0) ok = 0;
+    if (!ok) {
+        DeleteFileW(tmp);
+        return -3;
+    }
+    if (!MoveFileExW(tmp, path, MOVEFILE_REPLACE_EXISTING)) {
+        DeleteFileW(tmp);
+        return -4;
+    }
+    return 0;
 }
 
 static void win_wr_abort(void) {
@@ -1764,8 +1849,7 @@ int32_t bd_win_file_list(uint8_t *dst, size_t cap) {
         int ulen = WideCharToMultiByte(CP_UTF8, 0, fd.cFileName, -1, utf8, (int)sizeof(utf8), NULL, NULL);
         if (ulen <= 1) continue;
         size_t nlen = (size_t)(ulen - 1);
-        if (nlen >= 5 && strcmp(utf8 + nlen - 5, ".part") == 0) continue;
-        if (strchr(utf8, '|') || strchr(utf8, '\n') || strchr(utf8, '\r')) continue;
+        if (!is_valid_download_name(utf8, nlen)) continue;
         uint64_t fsz = ((uint64_t)fd.nFileSizeHigh << 32) | (uint64_t)fd.nFileSizeLow;
         char line[1100];
         int wrote = snprintf(line, sizeof(line), "%s|%llu\n", utf8, (unsigned long long)fsz);

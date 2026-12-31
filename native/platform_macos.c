@@ -499,16 +499,24 @@ static size_t mac_clean_utf8_filename(const uint8_t *name, size_t name_len, char
 }
 
 // "<name>.part" is the temporary file of an upload, so it cannot be a final name.
-static int is_part_name(const char *clean) {
-    size_t n = strlen(clean);
-    return n >= 5 && strcasecmp(clean + n - 5, ".part") == 0;
+static int is_part_name(const char *s, size_t n) {
+    return n >= 5 && strncasecmp(s + n - 5, ".part", 5) == 0;
+}
+
+static int is_valid_download_name(const char *nm, size_t nlen) {
+    if (!nm || nlen == 0 || nm[0] == '.') return 0;
+    for (size_t i = 0; i < nlen; i++) {
+        uint8_t c = (uint8_t)nm[i];
+        if (c < 0x20 || c == 0x7F || c == '/' || c == '\\' || c == '|') return 0;
+    }
+    return !is_part_name(nm, nlen);
 }
 
 static int sanitize_mac_download(const uint8_t *name, size_t name_len, char *full, size_t full_cap) {
     if (!name || name_len == 0 || !full || full_cap < 64u) return 0;
     char clean[256];
     mac_clean_utf8_filename(name, name_len, clean, sizeof(clean), 180);
-    if (is_part_name(clean)) return 0;
+    if (is_part_name(clean, strlen(clean))) return 0;
     const char *home = getenv("HOME");
     char dl[384], dir[448];
     snprintf(dl, sizeof(dl), "%s/Downloads", (home && home[0]) ? home : ".");
@@ -520,13 +528,8 @@ static int sanitize_mac_download(const uint8_t *name, size_t name_len, char *ful
 }
 
 static int resolve_existing_mac_download(const uint8_t *name, size_t name_len, char *full, size_t full_cap) {
-    if (!name || name_len == 0 || !full || full_cap < 64u) return 0;
-    if (name[0] == '.') return 0;
-    for (size_t i = 0; i < name_len; i++) {
-        uint8_t c = name[i];
-        if (c < 0x20 || c == 0x7F || c == '/' || c == '\\' || c == '|') return 0;
-    }
-    if (name_len >= 5 && memcmp(name + name_len - 5, ".part", 5) == 0) return 0;
+    if (!name || !full || full_cap < 64u) return 0;
+    if (!is_valid_download_name((const char *)name, name_len)) return 0;
     const char *home = getenv("HOME");
     char dir[448];
     snprintf(dir, sizeof(dir), "%s/Downloads/BloodDesk", (home && home[0]) ? home : ".");
@@ -600,6 +603,85 @@ static FILE *bd_open_regular_nofollow(const char *path, int flags, mode_t mode, 
     FILE *fp = fdopen(fd, stdio_mode);
     if (!fp) close(fd);
     return fp;
+}
+
+// Updates pass_hash= in config.ini atomically (0600 temp file + rename), preserving other keys. len == 0 removes it.
+int32_t bd_win_save_password_hash(const uint8_t *hash, size_t len) {
+    if (len > 240u) return -1;
+    if (len > 0) {
+        if (!hash) return -1;
+        for (size_t i = 0; i < len; i++) {
+            uint8_t c = hash[i];
+            if (c < 0x20 || c == 0x7F) return -1;
+        }
+    }
+    char dir[448], path[512];
+    if (!get_config_dir(dir, sizeof(dir))) return -2;
+    snprintf(path, sizeof(path), "%s/config.ini", dir);
+    errno = 0;
+    FILE *in = bd_open_regular_nofollow(path, O_RDONLY, 0, "r");
+    if (!in) {
+        if (errno != ENOENT) return -2;
+        if (len == 0) return 0;
+    }
+    char tmp[544];
+    int nw = snprintf(tmp, sizeof(tmp), "%s.tmp.XXXXXX", path);
+    if (nw <= 0 || (size_t)nw >= sizeof(tmp)) {
+        if (in) fclose(in);
+        return -2;
+    }
+    int fd = mkstemp(tmp);
+    if (fd < 0) {
+        if (in) fclose(in);
+        return -2;
+    }
+    if (fchmod(fd, 0600) != 0) {
+        close(fd);
+        unlink(tmp);
+        if (in) fclose(in);
+        return -2;
+    }
+    FILE *out = fdopen(fd, "w");
+    if (!out) {
+        close(fd);
+        unlink(tmp);
+        if (in) fclose(in);
+        return -2;
+    }
+    int ok = 1;
+    int need_nl = 0;
+    if (in) {
+        char line[1024];
+        int at_bol = 1;
+        int skip = 0;
+        while (fgets(line, sizeof(line), in)) {
+            size_t ll = strlen(line);
+            int has_nl = (ll > 0 && line[ll - 1] == '\n');
+            if (at_bol) skip = (strncmp(line, "pass_hash=", 10) == 0);
+            if (!skip) {
+                if (fwrite(line, 1, ll, out) != ll) { ok = 0; break; }
+                need_nl = !has_nl;
+            }
+            at_bol = has_nl;
+        }
+        if (ferror(in)) ok = 0;
+        fclose(in);
+    }
+    if (ok && len > 0) {
+        if (need_nl && fputc('\n', out) == EOF) ok = 0;
+        if (ok && fprintf(out, "pass_hash=%.*s\n", (int)len, (const char *)hash) < 0) ok = 0;
+    }
+    if (ok && fflush(out) != 0) ok = 0;
+    if (fclose(out) != 0) ok = 0;
+    if (!ok) {
+        unlink(tmp);
+        return -3;
+    }
+    if (rename(tmp, path) != 0) {
+        unlink(tmp);
+        return -4;
+    }
+    return 0;
 }
 
 static void mac_wr_abort(void) {
@@ -708,10 +790,7 @@ int32_t bd_win_file_list(uint8_t *dst, size_t cap) {
     struct dirent *de;
     while ((de = readdir(dp)) != NULL) {
         const char *nm = de->d_name;
-        if (!nm || nm[0] == '.') continue;
-        size_t nlen = strlen(nm);
-        if (nlen >= 5 && strcmp(nm + nlen - 5, ".part") == 0) continue;
-        if (strchr(nm, '|') || strchr(nm, '\n') || strchr(nm, '\r')) continue;
+        if (!nm || !is_valid_download_name(nm, strlen(nm))) continue;
         char full[720];
         snprintf(full, sizeof(full), "%s/%s", dir, nm);
         struct stat st;

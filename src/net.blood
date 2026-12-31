@@ -703,6 +703,33 @@ priv struct HostRuntimeCtx {
     pub no_takeover: bool
 }
 
+priv struct RelayKeepalive {
+    pub addrs: Vec<std.sys.SocketAddr>
+    pub idx: u64
+    pub device_id: u32
+    pub pubkey_hex: str
+    pub relay_key: str
+    pub next_reg_ns: u64
+    pub backoff_ns: u64
+}
+
+priv fn tick_relay_keepalive(
+    mut ka: RelayKeepalive,
+    lan_host: str,
+    port: u16,
+    now_ns: u64,
+) needs { std.sys.Net, std.sys.Clock } {
+    if ka.addrs.len() == 0 || now_ns < ka.next_reg_ns { return }
+    let rsa = ka.addrs[ka.idx % ka.addrs.len()]
+    if register_with_relay(rsa, ka.device_id, lan_host, port, ka.pubkey_hex, ka.relay_key) {
+        ka.backoff_ns = RELAY_BACKOFF_MIN_NS
+        ka.next_reg_ns = now_ns + RELAY_REREG_INTERVAL_NS
+    } else {
+        ka.next_reg_ns = now_ns + ka.backoff_ns
+        ka.backoff_ns = next_relay_backoff(ka.backoff_ns)
+    }
+}
+
 priv struct PreauthInfo {
     pub want_e2ee: bool
     pub host_sk: [u8; 32]
@@ -1099,7 +1126,15 @@ pub fn run_host(cfg: HostConfig) needs {
             }
         }
     }
-    let relay_idx: u64 = 0
+    let relay_ka = RelayKeepalive {
+        addrs: move relay_addrs
+        idx: 0
+        device_id
+        pubkey_hex: pubkey_hex.clone()
+        relay_key: relay_key.clone()
+        next_reg_ns: 0
+        backoff_ns: RELAY_BACKOFF_MIN_NS
+    }
     let relay_standby: Option<std.os.Fd> = .None
     defer {
         match move relay_standby {
@@ -1108,8 +1143,6 @@ pub fn run_host(cfg: HostConfig) needs {
         }
     }
     let last_relay_arm_ns: u64 = 0
-    let next_relay_reg_ns: u64 = 0
-    let relay_backoff_ns: u64 = RELAY_BACKOFF_MIN_NS
     // Always keep the main listener non-blocking so idle/half-open TCP connections NEVER block real viewers!
     let _ = set_nb(listener, true)
     let pending_http: Vec<blooddesk.lan_tls.PendingConn> = []
@@ -1129,42 +1162,33 @@ pub fn run_host(cfg: HostConfig) needs {
         let progressed = false
 
         // 1. Maintain optional relay standby connection with exponential backoff, immediate rotation, and 25s keepalive re-registration.
-        if relay_addrs.len() > 0 {
+        if relay_ka.addrs.len() > 0 {
             relay_standby = match move relay_standby {
                 .Some(existing) => {
-                    if now_ns >= next_relay_reg_ns {
-                        let rsa = relay_addrs[relay_idx % relay_addrs.len()]
-                        if register_with_relay(rsa, device_id, lan_text, port, pubkey_hex, relay_key) {
-                            relay_backoff_ns = RELAY_BACKOFF_MIN_NS
-                            next_relay_reg_ns = now_ns + RELAY_REREG_INTERVAL_NS
-                        } else {
-                            next_relay_reg_ns = now_ns + relay_backoff_ns
-                            relay_backoff_ns = next_relay_backoff(relay_backoff_ns)
-                        }
-                    }
+                    tick_relay_keepalive(mut relay_ka, lan_text, port, now_ns)
                     .Some(move existing)
                 }
                 .None => {
-                    if last_relay_arm_ns == 0 || (now_ns > last_relay_arm_ns && (now_ns - last_relay_arm_ns) >= relay_backoff_ns) {
+                    if last_relay_arm_ns == 0 || (now_ns > last_relay_arm_ns && (now_ns - last_relay_arm_ns) >= relay_ka.backoff_ns) {
                         last_relay_arm_ns = now_ns
-                        let rsa = relay_addrs[relay_idx % relay_addrs.len()]
-                        let reg_ok = register_with_relay(rsa, device_id, lan_text, port, pubkey_hex, relay_key)
+                        let rsa = relay_ka.addrs[relay_ka.idx % relay_ka.addrs.len()]
+                        let reg_ok = register_with_relay(rsa, relay_ka.device_id, lan_text, port, relay_ka.pubkey_hex, relay_ka.relay_key)
                         if !reg_ok {
-                            relay_backoff_ns = next_relay_backoff(relay_backoff_ns)
-                            if relay_addrs.len() > 1 {
-                                relay_idx = (relay_idx + 1) % relay_addrs.len()
+                            relay_ka.backoff_ns = next_relay_backoff(relay_ka.backoff_ns)
+                            if relay_ka.addrs.len() > 1 {
+                                relay_ka.idx = (relay_ka.idx + 1) % relay_ka.addrs.len()
                             }
                             .None
                         } else {
-                            let armed = arm_relay_standby(rsa, device_id, relay_key)
+                            let armed = arm_relay_standby(rsa, relay_ka.device_id, relay_ka.relay_key)
                             if armed is .None {
-                                relay_backoff_ns = next_relay_backoff(relay_backoff_ns)
-                                if relay_addrs.len() > 1 {
-                                    relay_idx = (relay_idx + 1) % relay_addrs.len()
+                                relay_ka.backoff_ns = next_relay_backoff(relay_ka.backoff_ns)
+                                if relay_ka.addrs.len() > 1 {
+                                    relay_ka.idx = (relay_ka.idx + 1) % relay_ka.addrs.len()
                                 }
                             } else {
-                                relay_backoff_ns = RELAY_BACKOFF_MIN_NS
-                                next_relay_reg_ns = now_ns + RELAY_REREG_INTERVAL_NS
+                                relay_ka.backoff_ns = RELAY_BACKOFF_MIN_NS
+                                relay_ka.next_reg_ns = now_ns + RELAY_REREG_INTERVAL_NS
                             }
                             move armed
                         }
@@ -1182,7 +1206,7 @@ pub fn run_host(cfg: HostConfig) needs {
                                 let _ = set_nb(rfd, true)
                                 relay_standby = .None
                                 last_relay_arm_ns = 0
-                                relay_backoff_ns = RELAY_BACKOFF_MIN_NS
+                                relay_ka.backoff_ns = RELAY_BACKOFF_MIN_NS
                                 if pending_http.len() < 16 {
                                     pending_http.push(blooddesk.lan_tls.PendingConn.new(move rfd, now_ns + http_accept_ttl_ns))
                                     progressed = true
@@ -1193,8 +1217,8 @@ pub fn run_host(cfg: HostConfig) needs {
                                 std.sys.Net.close_quiet(move rfd)
                                 relay_standby = .None
                                 last_relay_arm_ns = now_ns
-                                if relay_addrs.len() > 1 {
-                                    relay_idx = (relay_idx + 1) % relay_addrs.len()
+                                if relay_ka.addrs.len() > 1 {
+                                    relay_ka.idx = (relay_ka.idx + 1) % relay_ka.addrs.len()
                                 }
                             } else {
                                 relay_standby = .Some(move rfd)
@@ -1207,8 +1231,8 @@ pub fn run_host(cfg: HostConfig) needs {
                                 std.sys.Net.close_quiet(move rfd)
                                 relay_standby = .None
                                 last_relay_arm_ns = now_ns
-                                if relay_addrs.len() > 1 {
-                                    relay_idx = (relay_idx + 1) % relay_addrs.len()
+                                if relay_ka.addrs.len() > 1 {
+                                    relay_ka.idx = (relay_ka.idx + 1) % relay_ka.addrs.len()
                                 }
                             }
                         }
@@ -1271,7 +1295,7 @@ pub fn run_host(cfg: HostConfig) needs {
                                             let cur_preauth: Option<PreauthInfo> = .None
                                             let keep_sess = true
                                             while keep_sess {
-                                                let next_ho = serve_ws_session(mut client, listener, mut tls_srv, hctx, sz.width, sz.height, mut guard, move cur_preauth)
+                                                let next_ho = serve_ws_session(mut client, listener, mut tls_srv, hctx, sz.width, sz.height, mut guard, mut relay_ka, move cur_preauth)
                                                 let _ = set_nb(listener, true)
                                                 match move next_ho {
                                                     .Some((next_conn, next_pa)) => {
@@ -1807,6 +1831,7 @@ priv fn step_active_download(
 }
 
 priv fn push_json_escaped(mut out: std.bytes.Bytes, s: str) {
+    let hex = "0123456789abcdef"
     out.push_byte('"')
     for i in 0..s.len() {
         let c = s.byte(i)
@@ -1814,7 +1839,17 @@ priv fn push_json_escaped(mut out: std.bytes.Bytes, s: str) {
             out.push_str("\\\"")
         } else if c == '\\' {
             out.push_str("\\\\")
-        } else if c >= 32 {
+        } else if c == 0x09 {
+            out.push_str("\\t")
+        } else if c == 0x0D {
+            out.push_str("\\r")
+        } else if c == 0x0A {
+            out.push_str("\\n")
+        } else if c < 32 {
+            out.push_str("\\u00")
+            out.push_byte(hex.byte((c >> 4).to_u64()))
+            out.push_byte(hex.byte((c & 0x0F).to_u64()))
+        } else {
             out.push_byte(c)
         }
     }
@@ -2223,6 +2258,7 @@ priv fn serve_ws_session(
     init_w: u32,
     init_h: u32,
     mut guard: AuthGuard,
+    mut relay_ka: RelayKeepalive,
     move preauth: Option<PreauthInfo>,
 ) -> Option<(blooddesk.lan_tls.Conn, PreauthInfo)> needs {
     std.sys.Net,
@@ -2859,6 +2895,10 @@ priv fn serve_ws_session(
                                         if sess.can_receive_frames() && pl.len >= 1 {
                                             if pl[0] != 0 {
                                                 audio_active = blooddesk.platform.DeskPlatform.audio_start()
+                                                if !audio_active {
+                                                    let _ = send_ws_session_pkt(mut client, mut e2ee_ch, e2ee_aad.view_of(), .AudioFrame, 0, ctrl_seq, [], mut bdk_frame, mut enc_tmp, mut ws_out)
+                                                    ctrl_seq += 1
+                                                }
                                             } else {
                                                 blooddesk.platform.DeskPlatform.audio_stop()
                                                 audio_active = false
@@ -3307,6 +3347,11 @@ priv fn serve_ws_session(
         if now_loop > last_rx_ns && (now_loop - last_rx_ns) > idle_limit {
             alive = false
             break
+        }
+
+        // Keep relay rendezvous entry alive (< PEER_TTL_NS = 60 s) during live sessions.
+        if alive && sess.can_receive_frames() {
+            tick_relay_keepalive(mut relay_ka, lan_ip_str, hctx.port, now_loop)
         }
 
         // Automatic PC -> Client clipboard sync (every 500ms, skips password-manager entries & disabled in --view-only / --no-clipboard!).

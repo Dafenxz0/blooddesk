@@ -112,6 +112,7 @@ extern service NativeHost {
     fn load_identity(@ptr mut out_seed: [u8], cap: u64) -> i32 = "bd_win_load_identity"
     fn save_identity(@ptr seed: [u8], len: u64) -> i32 = "bd_win_save_identity"
     fn load_password_hash(@ptr mut dst: [u8], cap: u64) -> i32 = "bd_win_load_password_hash"
+    fn save_password_hash(@ptr hash: [u8], len: u64) -> i32 = "bd_win_save_password_hash"
     fn monitor_count() -> i32 = "bd_win_monitor_count"
     fn set_monitor(idx: i32) -> i32 = "bd_win_set_monitor"
     fn list_windows(@ptr mut dst: [u8], cap: u64) -> i32 = "bd_win_list_windows"
@@ -203,6 +204,7 @@ pub service DeskPlatform {
     fn load_identity() -> Option<[u8; 32]>
     fn save_identity(seed: [u8; 32]) -> bool
     fn load_password_hash() -> str
+    fn save_password_hash(hash: str) -> bool
     fn monitor_count() -> u8
     fn set_monitor(idx: u8) -> u8
     fn list_windows() -> str
@@ -429,6 +431,11 @@ pub layer DeskPlatform.Live: DeskPlatform needs { NativeHost } {
         let n = NativeHost.load_password_hash(mut buf.items.slice_mut(0, 256), 256)
         if n <= 0 { return "" }
         std.text.from_utf8_slice(buf.view_of()[0..n.to_u64()]) ?? ""
+    }
+
+    fn save_password_hash(hash: str) -> bool {
+        let bytes = std.bytes.of_str(hash)
+        NativeHost.save_password_hash(bytes.view_of(), bytes.len()) == 0
     }
 
     fn monitor_count() -> u8 {

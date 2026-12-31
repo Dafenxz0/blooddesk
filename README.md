@@ -153,6 +153,8 @@ powershell -ExecutionPolicy Bypass -File scripts/build-cli.ps1   # Windows (1.28
 bash scripts/build-cli.sh                                       # Linux
 ```
 
+<sub>`blooddesk server` currently handles rendezvous discovery and host standby only; viewer-side relay routing is not wired yet.</sub>
+
 ```powershell
 # Build & sign the 185 KB Android APK (also built automatically in GitHub Actions)
 powershell -ExecutionPolicy Bypass -File android/build.ps1

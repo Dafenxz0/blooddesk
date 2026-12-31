@@ -36,6 +36,7 @@ Package {
             "bd_win_load_identity",
             "bd_win_save_identity",
             "bd_win_load_password_hash",
+            "bd_win_save_password_hash",
             "bd_win_monitor_count",
             "bd_win_set_monitor",
             "bd_win_list_windows",

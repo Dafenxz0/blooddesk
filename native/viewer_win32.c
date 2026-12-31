@@ -646,7 +646,13 @@ static int vw_parse_wan_code(const char *clean, int cn, ParsedTarget *out) {
     for (int i = 0; i < tlen; i++) {
         int v = 0;
         for (int b = 0; b < width; b++) v = (v << 1) | bits[pos++];
-        if (mode ? (v <= 0x20 || v >= 0x7F) : (v > 26)) return 0;
+        if (mode) {
+            int safe = (v >= 'A' && v <= 'Z') || (v >= 'a' && v <= 'z') || (v >= '0' && v <= '9') ||
+                       v == '.' || v == '-' || v == ':' || v == '[' || v == ']';
+            if (!safe) return 0;
+        } else if (v > 26) {
+            return 0;
+        }
         slug[i] = mode ? (char)v : (v == 26 ? '-' : (char)('a' + v));
     }
     out->port = 443; out->tls = 1;
@@ -1234,6 +1240,7 @@ typedef struct {
     volatile LONG fps;
     volatile LONG rtt_ms;
     volatile LONG frames_total;
+    volatile LONG jpeg_warned;
     volatile LONG avg_dec_us;
     volatile LONG max_dec_us;
     volatile LONG hud_visible;
@@ -2025,6 +2032,13 @@ static void vw_dispatch_bdk_frame(const uint8_t *pkt, size_t len) {
                 if (IsWindow(g_vw.hwnd)) PostMessageW(g_vw.hwnd, WM_BD_HUD_UPDATE, 0, 0);
             }
             break;
+        case BD_KIND_JPEG_FRAME:
+            if (InterlockedExchange(&g_vw.jpeg_warned, 1) == 0) {
+                snprintf(g_vw.status_text, sizeof(g_vw.status_text),
+                    "This host sends JPEG instead of H.264 (install ffmpeg on Linux or use the web viewer)");
+                if (IsWindow(g_vw.hwnd)) PostMessageW(g_vw.hwnd, WM_BD_STATUS, 0, 0);
+            }
+            break;
         case BD_KIND_H264_FRAME:
             if (plen >= 10) {
                 uint8_t ab[4];
@@ -2057,11 +2071,11 @@ static int is_private_or_loopback_ipv4(const char *host) {
 
 static DWORD WINAPI vw_ws_thread(LPVOID param) {
     (void)param;
-    wchar_t whost[192] = {0};
-    char chost[192];
+    wchar_t whost[196] = {0};
+    char chost[196];
     // WinHTTP takes an IPv6 address only in brackets.
     snprintf(chost, sizeof(chost), strchr(g_vw.tgt.host, ':') ? "[%s]" : "%s", g_vw.tgt.host);
-    MultiByteToWideChar(CP_UTF8, 0, chost, -1, whost, 192);
+    MultiByteToWideChar(CP_UTF8, 0, chost, -1, whost, 196);
 
     DWORD last_err = 0;
     DWORD last_http = 0;
@@ -2241,7 +2255,11 @@ static void vw_update_title(void) {
     const wchar_t *gpu = g_vw.vid.gpu_ready ? L"D3D11" : L"SW";
     wchar_t wh[128] = {0};
     MultiByteToWideChar(CP_UTF8, 0, g_vw.tgt.host, -1, wh, 128);
-    if (g_vw.authed) {
+    if (g_vw.jpeg_warned && g_vw.frames_total == 0) {
+        wchar_t wmsg[192] = {0};
+        MultiByteToWideChar(CP_UTF8, 0, g_vw.status_text, -1, wmsg, 192);
+        _snwprintf(title, 256, L"BloodDesk — %ls", wmsg);
+    } else if (g_vw.authed) {
         _snwprintf(title, 256, L"BloodDesk — %ls · %ld FPS · %ld ms · %ls · %ls · %ls (F11 Full · Ctrl+Alt+Home Grab)",
             wh, g_vw.fps, g_vw.rtt_ms, tr, gpu, gr);
     } else {

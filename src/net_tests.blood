@@ -346,3 +346,24 @@ test "video size keeps the desktop's proportions at the 3840x2160 limit (#109)" 
     assert compute_h264_dims(1, 1, 1) == (2, 2)
     assert compute_h264_dims(3, 1081, 2) == (2, 540)
 }
+
+test "push_json_escaped escapes control bytes and preserves leading spaces (#99)" {
+    let raw = std.bytes.Bytes.with_capacity(32)
+    raw.push_byte(' ')
+    raw.push_byte(' ')
+    raw.push_byte('"')
+    raw.push_byte('\\')
+    raw.push_byte(0x00)
+    raw.push_byte(0x01)
+    raw.push_byte(0x08)
+    raw.push_byte(0x09)
+    raw.push_byte(0x0A)
+    raw.push_byte(0x0C)
+    raw.push_byte(0x0D)
+    raw.push_byte(0x1B)
+    raw.push_byte(0x1F)
+    raw.push_str("ok")
+    let out = std.bytes.Bytes.with_capacity(64)
+    push_json_escaped(mut out, raw.to_str()?)
+    assert out.to_str()? == "\"  \\\"\\\\\\u0000\\u0001\\u0008\\t\\n\\u000c\\r\\u001b\\u001fok\""
+}
