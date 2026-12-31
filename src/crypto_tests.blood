@@ -23,6 +23,18 @@ test "aead channel seals opens and blocks replay or tampering" {
     let cn = std.bytes.of_str("client-nonce-bb")
     let keys = derive_session_keys(secret.view_of(), "482917", hn.view_of(), cn.view_of())?
 
+    // Verify full 16-byte session_id copy (including byte 0) against direct HKDF-SHA256.
+    let expected_salt = std.bytes.Bytes.with_capacity(64)
+    expected_salt.push_str("BDK1-SALT")
+    expected_salt.push_bytes(hn.view_of())
+    expected_salt.push_bytes(cn.view_of())
+    expected_salt.push_str("482917")
+    let expected_prk = std.crypto.hkdf_sha256_extract(expected_salt.view_of(), secret.view_of())
+    let expected_sid = std.crypto.hkdf_sha256_expand(expected_prk, std.bytes.of_str("blooddesk-sid-v1").view_of(), 16)?
+    for i in 0..16 {
+        assert keys.session_id[i] == expected_sid[i]
+    }
+
     let host = AeadChannel.for_host(keys)
     let client = AeadChannel.for_client(keys)
 
@@ -75,6 +87,15 @@ test "unattended persistent password salted sha256 and challenge-response proof"
     assert ct_eq_bytes(p_good, p_good)
     assert !ct_eq_bytes(p_good, p_bad)
     assert extract_password_salt("malformed").is_empty()
+    assert extract_password_hash("malformed").is_empty()
+    // Non-empty salt with wrong-length hash (>= 66 total bytes) must still be rejected.
+    let bad_hash_len = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef:short"
+    assert extract_password_hash(bad_hash_len).is_empty()
+    assert extract_password_salt(bad_hash_len).is_empty()
+    // Empty salt with overlong digest (>= 66 total bytes) must be rejected.
+    let empty_salt = ":0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0"
+    assert extract_password_hash(empty_salt).is_empty()
+    assert extract_password_salt(empty_salt).is_empty()
 }
 
 test "e2ee v2 x25519 challenge-response and aes-256-gcm channel with anti-replay" {

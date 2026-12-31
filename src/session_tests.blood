@@ -43,13 +43,49 @@ impl verify.Model<SessionState, SessionAction> for SessionModel {
     }
 
     fn step(_m: SessionModel, s: SessionState, a: SessionAction) -> Option<SessionState> {
-        // Bound sequence counters so the state space is finite and exhaustively explorable.
+        // Independent specification of the session state machine so `sp.conform`
+        // catches transition-guard regressions in `SessionState.step` instead of
+        // comparing `SessionState.step` against itself.
         if s.last_seq >= 3 && (a is .SendFrame { .. } || a is .InjectInput { .. }) {
             return .None
         }
-        match try s.step(a) {
-            .Ok(next) => .Some(next)
-            .Err(_) => .None
+        match a {
+            .ClientHello => {
+                if !(s.phase is .Disconnected) { return .None }
+                .Some(SessionState { phase: .Handshaking, ..s })
+            }
+            .HostChallenge => {
+                if !(s.phase is .Handshaking) { return .None }
+                .Some(SessionState { phase: .Authenticating, ..s })
+            }
+            .SubmitValidAuth { full_control } => {
+                if s.phase is .LockedOut || !(s.phase is .Authenticating) { return .None }
+                let role: AccessRole = if full_control { .FullControl } else { .ViewOnly }
+                .Some(SessionState { phase: .Connected, role, failed_attempts: 0, ..s })
+            }
+            .SubmitInvalidAuth => {
+                if s.phase is .LockedOut || !(s.phase is .Authenticating) { return .None }
+                let attempts = s.failed_attempts + 1
+                let next_phase: Phase = if attempts >= MAX_AUTH_ATTEMPTS { .LockedOut } else { .Authenticating }
+                .Some(SessionState { phase: next_phase, role: .None, failed_attempts: attempts, ..s })
+            }
+            .SendFrame { seq } => {
+                if !(s.phase is .Connected) || s.role is .None || seq <= s.last_seq { return .None }
+                .Some(SessionState { last_seq: seq, frames_sent: s.frames_sent + 1, ..s })
+            }
+            .InjectInput { seq } => {
+                if !(s.phase is .Connected) || !(s.role is .FullControl) || seq <= s.last_seq { return .None }
+                .Some(SessionState { last_seq: seq, inputs_applied: s.inputs_applied + 1, ..s })
+            }
+            .ToggleControl { allow } => {
+                if !(s.phase is .Connected) { return .None }
+                let next_role: AccessRole = if allow { .FullControl } else { .ViewOnly }
+                .Some(SessionState { role: next_role, ..s })
+            }
+            .Close => {
+                if s.phase is .Closed { return .None }
+                .Some(SessionState { phase: .Closed, role: .None, ..s })
+            }
         }
     }
 
@@ -105,6 +141,22 @@ test "formal model check: exhaustive exploration and implementation conformance"
     sp.conform(space, mut sut, verify.ConformOptions { name: "blooddesk_session_sut" })
 }
 
+test "security: SubmitValidAuth requires Authenticating phase and enforces handshake order" {
+    let s0 = SessionState.new()
+    assert (try s0.step(.SubmitValidAuth { full_control: true })) is .Err(.InvalidTransition)
+
+    let s1 = s0.step(.ClientHello)?
+    assert (try s1.step(.SubmitValidAuth { full_control: true })) is .Err(.InvalidTransition)
+
+    let s2 = s1.step(.HostChallenge)?
+    let full = s2.step(.SubmitValidAuth { full_control: true })?
+    assert full.phase is .Connected && full.role is .FullControl
+    assert (try full.step(.SubmitValidAuth { full_control: false })) is .Err(.InvalidTransition)
+
+    let view = s2.step(.SubmitValidAuth { full_control: false })?
+    assert view.phase is .Connected && view.role is .ViewOnly
+}
+
 test "security: lockout blocks valid auth after 3 invalid attempts" {
     let s = SessionState.new()
     s = s.step(.ClientHello)?
@@ -126,6 +178,9 @@ test "rendezvous directory registration lookup relay and ttl eviction" {
 
     let found = dir.lookup(482_917_304, 10_000)
     assert found is .Some(_)
+    if found is .Some(rec) {
+        assert rec.relay_ready
+    }
 
     let ticket = dir.allocate_relay(482_917_304, 901_234_567, 10_000)
     assert ticket is .Some(_)
