@@ -193,15 +193,15 @@ public final class RemoteSurfaceView extends FrameLayout implements TextureView.
                 canvas.drawCircle(rippleX, rippleY, r, ripplePaint);
             }
 
-            int rw = remoteW;
-            int rh = remoteH;
-            if (localCursorEnabled && !touchMode && cursorInitialized && rw > 0 && rh > 0
+            int remW = remoteW;
+            int remH = remoteH;
+            if (localCursorEnabled && !touchMode && cursorInitialized && remW > 0 && remH > 0
                     && lastLocalCursorMoveMs > 0L
                     && (SystemClock.uptimeMillis() - lastLocalCursorMoveMs) < LOCAL_CURSOR_TIMEOUT_MS) {
                 // Recompute so H.264 mode always aligns with zoom/pan transforms.
-                computeDstRect(vw, vh, rw, rh, dstRect);
-                float cx = dstRect.left + (curPxX / rw) * dstRect.width();
-                float cy = dstRect.top + (curPxY / rh) * dstRect.height();
+                computeDstRect(vw, vh, remW, remH, dstRect);
+                float cx = dstRect.left + (curPxX / remW) * dstRect.width();
+                float cy = dstRect.top + (curPxY / remH) * dstRect.height();
                 drawLocalCursor(canvas, cx, cy, dens);
             }
 
