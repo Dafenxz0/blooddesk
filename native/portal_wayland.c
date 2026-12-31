@@ -710,11 +710,15 @@ static int open_session(void) {
     uint32_t no = 2u;
     int tried_cast_only = 0;
     int had_token;
+    /* Scoped to this open_session() call: a ScreenCast-only fallback must not
+       disable RemoteDesktop for later reopens (screen unlock / stream restart). */
+    int has_remote;
     static uint32_t sess_seq = 0u;
     char session_tok[32];
 retry_open:
     {
-    const char *sess_iface = P.has_remote ? BD_PORTAL_REMOTE : BD_PORTAL_CAST;
+    has_remote = P.has_remote;
+    const char *sess_iface = has_remote ? BD_PORTAL_REMOTE : BD_PORTAL_CAST;
     had_token = P.token[0] != '\0';
     P.closed = 0;
     P.complained = 0;
@@ -724,7 +728,7 @@ retry_open:
     if (m) p_sd_bus_message_append(m, "{sv}", "session_handle_token", "s", session_tok);
     if ((no = ask_portal(m, why, sizeof(why))) != 0u) goto fail;
 
-    if (P.has_remote) {
+    if (has_remote) {
         uint32_t req_dev = P.avail_dev_types & 3u;
         m = call_new(BD_PORTAL_REMOTE, "SelectDevices", NULL, 1, 1);
         if (m) p_sd_bus_message_append(m, "{sv}{sv}", "types", "u", (uint32_t)req_dev, "persist_mode", "u", (uint32_t)2u);
@@ -744,7 +748,7 @@ retry_open:
     if (m) {
         p_sd_bus_message_append(m, "{sv}{sv}", "types", "u", (uint32_t)1u, "multiple", "b", (int)0);
         if (cursor_mode != 0u) p_sd_bus_message_append(m, "{sv}", "cursor_mode", "u", (uint32_t)cursor_mode);
-        if (!P.has_remote) {
+        if (!has_remote) {
             p_sd_bus_message_append(m, "{sv}", "persist_mode", "u", (uint32_t)2u);
             if (P.token[0]) p_sd_bus_message_append(m, "{sv}", "restore_token", "s", (const char *)P.token);
         }
@@ -762,7 +766,7 @@ retry_open:
     /* GNOME's "Allow Remote Interaction" switch defaults to off while "Remember" defaults to on.
        A restored token can therefore carry devices=0 forever; drop it and ask once with a fresh
        session so the user can enable keyboard/pointer control. */
-    if (had_token && P.has_remote && (P.devices & 3u) != 3u && !P.input_retry) {
+    if (had_token && has_remote && (P.devices & 3u) != 3u && !P.input_retry) {
         P.input_retry = 1;
         fprintf(stderr, "[blooddesk] portal restored screen-only permission (devices=0x%x); re-requesting remote interaction...\n", P.devices);
         P.token[0] = '\0';
@@ -771,9 +775,9 @@ retry_open:
         goto retry_open;
     }
 
-    atomic_store(&P.has_kbd, P.has_remote && ((P.devices & 1u) != 0u));
-    atomic_store(&P.has_mouse, P.has_remote && ((P.devices & 2u) != 0u));
-    if (P.has_remote && (P.devices & 3u) != 3u) {
+    atomic_store(&P.has_kbd, has_remote && ((P.devices & 1u) != 0u));
+    atomic_store(&P.has_mouse, has_remote && ((P.devices & 2u) != 0u));
+    if (has_remote && (P.devices & 3u) != 3u) {
         fprintf(stderr, "[blooddesk] portal granted screen capture without full input (devices=0x%x); on GNOME enable \"Allow Remote Interaction\" in the screen-sharing prompt\n", P.devices);
     }
     P.input_retry = 0;
@@ -782,9 +786,9 @@ retry_open:
 
 fail:
     shut_session();
-    if (no != 1u && P.has_remote && !tried_cast_only && P.avail_src_types != 0u) {
+    if (no != 1u && has_remote && !tried_cast_only && P.avail_src_types != 0u) {
         fprintf(stderr, "[blooddesk] RemoteDesktop portal failed (%s); retrying ScreenCast-only...\n", why);
-        P.has_remote = 0;
+        has_remote = 0;
         tried_cast_only = 1;
         goto retry_open;
     }
