@@ -1558,7 +1558,6 @@ pub fn viewer_html(
       if (!shouldReconnect) allowControl = true;
       applyHostLimits();
       clearInterval(pingTimer); pingTimer = 0;
-      clearTimeout(moveTimer); moveTimer = 0; pendingMove = null;
       clearTimeout(pasteTimer);
       releaseAllInputs();
       dot.classList.remove('live');
@@ -1644,6 +1643,16 @@ pub fn viewer_html(
     }
     heldVks.clear();
   }
+  function cancelTouch() {
+    clearTimeout(lpTimer); lpTimer = 0;
+    clearTimeout(moveTimer); moveTimer = 0; pendingMove = null;
+    tMoved = true;
+    tapDragArmed = false;
+    tapDragging = false;
+    lastTapMs = -1e9;
+    for (const b of heldBtns) sendPacket(21, new Uint8Array([b, 0]));
+    heldBtns.clear();
+  }
   function releaseAllInputs() {
     panning = false;
     applyWebZoom();
@@ -1652,8 +1661,7 @@ pub fn viewer_html(
     heldVks.clear();
     macCmdPending = false;
     macCmdModVk = 0;
-    for (const b of heldBtns) sendPacket(21, new Uint8Array([b, 0]));
-    heldBtns.clear();
+    cancelTouch();
     wheelAccY = 0;
   }
   function sendCtrlV() {
@@ -1911,15 +1919,6 @@ pub fn viewer_html(
       kbComposing = false;
       if (!hostLimits.view_only && !hostLimits.no_keyboard && allowControl && e.data) sendUnicodeText(e.data);
     });
-    function cancelTouch() {
-      clearTimeout(lpTimer); lpTimer = 0;
-      tMoved = true;
-      tapDragArmed = false;
-      tapDragging = false;
-      lastTapMs = -1e9;
-      for (const b of heldBtns) sendPacket(21, new Uint8Array([b, 0]));
-      heldBtns.clear();
-    }
     surf.addEventListener('touchstart', (e) => {
       if (!allowControl) return; e.preventDefault(); const now = performance.now(); lastTouchMs = now; clearTimeout(lpTimer); lpTimer = 0;
       if (e.touches.length === 1) {
