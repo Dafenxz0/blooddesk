@@ -574,6 +574,87 @@ static int vw_b32_val(char c) {
     return p ? (int)(p - a) : -1;
 }
 
+static uint16_t vw_crc16_ccitt(const uint8_t *data, size_t len) {
+    uint16_t crc = 0xFFFFu;
+    for (size_t i = 0; i < len; i++) {
+        crc ^= (uint16_t)((uint16_t)data[i] << 8);
+        for (int b = 0; b < 8; b++) crc = (crc & 0x8000u) ? (uint16_t)((crc << 1) ^ 0x1021u) : (uint16_t)(crc << 1);
+    }
+    return crc;
+}
+
+static void vw_split_host_port(const char *in, char *host_out, size_t host_cap, uint16_t *port_io) {
+    if (in[0] == '[') {
+        const char *rb = strchr(in + 1, ']');
+        if (rb) {
+            size_t hl = (size_t)(rb - (in + 1));
+            if (hl >= host_cap) hl = host_cap - 1;
+            memcpy(host_out, in + 1, hl);
+            host_out[hl] = '\0';
+            if (rb[1] == ':' && rb[2]) {
+                int pv = atoi(rb + 2);
+                if (pv > 0 && pv <= 65535) *port_io = (uint16_t)pv;
+            }
+            return;
+        }
+    }
+    const char *col = strrchr(in, ':');
+    if (col && col == strchr(in, ':') && col[1]) {
+        size_t hl = (size_t)(col - in);
+        if (hl >= host_cap) hl = host_cap - 1;
+        memcpy(host_out, in, hl);
+        host_out[hl] = '\0';
+        int pv = atoi(col + 1);
+        if (pv > 0 && pv <= 65535) *port_io = (uint16_t)pv;
+        return;
+    }
+    snprintf(host_out, host_cap, "%s", in);
+}
+
+// WAN codes and links leave out ".trycloudflare.com"; a name without a dot gets it back.
+static void vw_set_wan_host(const char *name, ParsedTarget *out) {
+    char full[224];
+    int short_name = !strchr(name, '.') && !strchr(name, ':');
+    snprintf(full, sizeof(full), "%s%s", name, short_name ? ".trycloudflare.com" : "");
+    vw_split_host_port(full, out->host, sizeof(out->host), &out->port);
+}
+
+// Decodes a WAN pairing code ("W..."): mode bit, 6-bit length, 20-bit PIN, host name, 10-bit CRC (see
+// format_wan_pair_code in src/qr.blood). The CRC keeps plain computer names that start with W out of here.
+static int vw_parse_wan_code(const char *clean, int cn, ParsedTarget *out) {
+    if (cn <= 8 || clean[0] != 'W') return 0;
+    uint8_t bits[660] = {0};
+    int nb = 0;
+    for (int i = 1; i < cn && nb + 5 <= 660; i++) {
+        int v = vw_b32_val(clean[i]);
+        if (v < 0) return 0;
+        for (int b = 4; b >= 0; b--) bits[nb++] = (uint8_t)((v >> b) & 1);
+    }
+    if (nb < 37) return 0;
+    int mode = bits[0], tlen = 0;
+    for (int i = 0; i < 6; i++) tlen = (tlen << 1) | bits[1 + i];
+    uint32_t pv = 0;
+    for (int i = 0; i < 20; i++) pv = (pv << 1) | bits[7 + i];
+    int width = mode ? 8 : 5, pos = 27, end = pos + tlen * width;
+    if (tlen <= 0 || pv > 999999u || end + 10 > nb) return 0;
+    uint8_t packed[83] = {0};
+    for (int i = 0; i < end; i++) packed[i >> 3] |= (uint8_t)(bits[i] << (7 - (i & 7)));
+    uint32_t got = 0;
+    for (int i = 0; i < 10; i++) got = (got << 1) | bits[end + i];
+    if (got != (vw_crc16_ccitt(packed, (size_t)(end + 7) / 8u) & 0x03FFu)) return 0;
+    char slug[64] = {0};
+    for (int i = 0; i < tlen; i++) {
+        int v = 0;
+        for (int b = 0; b < width; b++) v = (v << 1) | bits[pos++];
+        if (mode ? (v <= 0x20 || v >= 0x7F) : (v > 26)) return 0;
+        slug[i] = mode ? (char)v : (v == 26 ? '-' : (char)('a' + v));
+    }
+    out->port = 443; out->tls = 1;
+    vw_set_wan_host(slug, out);
+    if (!out->pin[0]) snprintf(out->pin, sizeof(out->pin), "%06u", (unsigned)pv);
+    return 1;
+}
+
 static int parse_viewer_target(const char *raw_target, const char *opt_pin, ParsedTarget *out) {
     memset(out, 0, sizeof(*out));
     out->port = 21118;
@@ -614,13 +695,7 @@ static int parse_viewer_target(const char *raw_target, const char *opt_pin, Pars
         }
         char *sl = strchr(rest, '/');
         if (sl) *sl = '\0';
-        char *col = strrchr(rest, ':');
-        if (col && col[1]) {
-            *col++ = '\0';
-            int pv = atoi(col);
-            if (pv > 0 && pv <= 65535) out->port = (uint16_t)pv;
-        }
-        snprintf(out->host, sizeof(out->host), "%s", rest);
+        vw_split_host_port(rest, out->host, sizeof(out->host), &out->port);
         return out->host[0] ? 0 : -1;
     }
 
@@ -634,9 +709,7 @@ static int parse_viewer_target(const char *raw_target, const char *opt_pin, Pars
         *sl++ = '\0';
         if (*sl && !out->pin[0]) snprintf(out->pin, sizeof(out->pin), "%s", sl);
         out->tls = 1; out->port = 443;
-        char *col = strrchr(rest, ':');
-        if (col && col[1]) { *col++ = '\0'; out->port = (uint16_t)atoi(col); }
-        snprintf(out->host, sizeof(out->host), "%s", rest);
+        vw_set_wan_host(rest, out);
         return out->host[0] ? 0 : -1;
     }
 
@@ -668,43 +741,44 @@ static int parse_viewer_target(const char *raw_target, const char *opt_pin, Pars
         }
     }
     clean[cn] = '\0';
-    if (cn == 12 && !strchr(p, '.') && !strchr(p, ':')) {
+    const char *c12 = (cn == 15 && strncmp(clean, "BDK", 3) == 0) ? (clean + 3) : clean;
+    if ((cn == 12 || c12 != clean) && !strchr(p, '.') && !strchr(p, ':')) {
         uint64_t v60 = 0;
         int ok = 1;
         for (int i = 0; i < 12; i++) {
-            int v = vw_b32_val(clean[i]);
+            int v = vw_b32_val(c12[i]);
             if (v < 0) { ok = 0; break; }
             v60 = (v60 << 5) | (uint64_t)v;
         }
-        if (ok) {
+        uint32_t pv = (uint32_t)((v60 >> 8) & 0xFFFFFu);
+        uint8_t chk[7] = { (uint8_t)(v60 >> 52), (uint8_t)(v60 >> 44), (uint8_t)(v60 >> 36), (uint8_t)(v60 >> 28),
+                           (uint8_t)(pv >> 16), (uint8_t)(pv >> 8), (uint8_t)pv };
+        // The CRC-8 and PIN range tell a code from a 12-letter computer name such as "workstation1".
+        if (ok && pv <= 999999u && (vw_crc16_ccitt(chk, 7) & 0xFFu) == (uint32_t)(v60 & 0xFFu)) {
             snprintf(out->host, sizeof(out->host), "%u.%u.%u.%u",
-                (uint32_t)((v60 >> 52) & 0xFFu), (uint32_t)((v60 >> 44) & 0xFFu),
-                (uint32_t)((v60 >> 36) & 0xFFu), (uint32_t)((v60 >> 28) & 0xFFu));
+                (unsigned)chk[0], (unsigned)chk[1], (unsigned)chk[2], (unsigned)chk[3]);
             out->port = 21118; out->tls = 0;
-            if (!out->pin[0]) snprintf(out->pin, sizeof(out->pin), "%06u", (uint32_t)((v60 >> 8) & 0xFFFFFu));
+            if (!out->pin[0]) snprintf(out->pin, sizeof(out->pin), "%06u", (unsigned)pv);
             return 0;
         }
     }
     if ((cn == 20 || (cn == 23 && strncmp(clean, "BDK", 3) == 0)) && !strchr(p, '.') && !strchr(p, ':')) {
         const char *c20 = (cn == 23) ? (clean + 3) : clean;
         uint8_t raw[12] = {0};
-        int acc = 0, bits = 0, out_i = 0, ok = 1;
+        uint32_t acc = 0;
+        int bits = 0, out_i = 0, ok = 1;
         for (int i = 0; i < 20; i++) {
             int v = vw_b32_val(c20[i]);
             if (v < 0) { ok = 0; break; }
-            acc = (acc << 5) | v; bits += 5;
+            acc = (acc << 5) | (uint32_t)v; bits += 5;
             if (bits >= 8 && out_i < 12) { bits -= 8; raw[out_i++] = (uint8_t)((acc >> bits) & 0xFF); }
         }
         if (ok) {
-            uint16_t crc = 0xFFFFu;
-            for (int i = 0; i < 10; i++) {
-                crc ^= (uint16_t)((uint16_t)raw[i] << 8);
-                for (int b = 0; b < 8; b++) crc = (crc & 0x8000u) ? (uint16_t)((crc << 1) ^ 0x1021u) : (uint16_t)(crc << 1);
-            }
+            uint16_t crc = vw_crc16_ccitt(raw, 10);
             uint16_t want = (uint16_t)(((uint16_t)raw[10] << 8) | raw[11]);
             uint16_t port = (uint16_t)(((uint16_t)raw[4] << 8) | raw[5]);
             uint32_t pv = ((uint32_t)raw[6] << 24) | ((uint32_t)raw[7] << 16) | ((uint32_t)raw[8] << 8) | raw[9];
-            if (crc == want && port > 0 && pv <= 999999u) {
+            if (crc == want && port > 0 && pv <= 999999999u) {
                 snprintf(out->host, sizeof(out->host), "%u.%u.%u.%u", raw[0], raw[1], raw[2], raw[3]);
                 out->port = port; out->tls = (port == 443);
                 if (!out->pin[0]) snprintf(out->pin, sizeof(out->pin), "%06u", pv);
@@ -712,54 +786,11 @@ static int parse_viewer_target(const char *raw_target, const char *opt_pin, Pars
             }
         }
     }
-    if (cn > 8 && clean[0] == 'W' && !strchr(p, '.') && !strchr(p, ':')) {
-        uint8_t bits[660];
-        int nb = 0, ok = 1;
-        for (int i = 1; i < cn && nb + 5 <= 660; i++) {
-            int v = vw_b32_val(clean[i]);
-            if (v < 0) { ok = 0; break; }
-            for (int b = 4; b >= 0; b--) bits[nb++] = (uint8_t)((v >> b) & 1);
-        }
-        if (ok && nb >= 37) {
-            int mode = bits[0], tlen = 0;
-            for (int i = 0; i < 6; i++) tlen = (tlen << 1) | bits[1 + i];
-            uint32_t pv = 0;
-            for (int i = 0; i < 20; i++) pv = (pv << 1) | bits[7 + i];
-            int pos = 27;
-            char slug[96] = {0};
-            if (mode == 0 && pos + tlen * 5 <= nb && tlen < 80) {
-                for (int i = 0; i < tlen; i++) {
-                    int v = 0;
-                    for (int b = 0; b < 5; b++) v = (v << 1) | bits[pos++];
-                    slug[i] = (v == 26) ? '-' : (char)('a' + v);
-                }
-                snprintf(out->host, sizeof(out->host), "%s.trycloudflare.com", slug);
-                out->port = 443; out->tls = 1;
-                if (!out->pin[0]) snprintf(out->pin, sizeof(out->pin), "%06u", pv);
-                return 0;
-            } else if (mode == 1 && pos + tlen * 8 <= nb && tlen < 80) {
-                for (int i = 0; i < tlen; i++) {
-                    int v = 0;
-                    for (int b = 0; b < 8; b++) v = (v << 1) | bits[pos++];
-                    slug[i] = (char)v;
-                }
-                snprintf(out->host, sizeof(out->host), "%s", slug);
-                out->port = 443; out->tls = 1;
-                if (!out->pin[0]) snprintf(out->pin, sizeof(out->pin), "%06u", pv);
-                return 0;
-            }
-        }
-    }
+    if (!strchr(p, '.') && !strchr(p, ':') && vw_parse_wan_code(clean, cn, out)) return 0;
 
     // 5. Bare host[:port]
-    char *col = strrchr(p, ':');
-    if (col && col[1]) {
-        *col++ = '\0';
-        int pv = atoi(col);
-        if (pv > 0 && pv <= 65535) out->port = (uint16_t)pv;
-    }
+    vw_split_host_port(p, out->host, sizeof(out->host), &out->port);
     if (out->port == 443) out->tls = 1;
-    snprintf(out->host, sizeof(out->host), "%s", p);
     return out->host[0] ? 0 : -1;
 }
 
@@ -2027,7 +2058,10 @@ static int is_private_or_loopback_ipv4(const char *host) {
 static DWORD WINAPI vw_ws_thread(LPVOID param) {
     (void)param;
     wchar_t whost[192] = {0};
-    MultiByteToWideChar(CP_UTF8, 0, g_vw.tgt.host, -1, whost, 192);
+    char chost[192];
+    // WinHTTP takes an IPv6 address only in brackets.
+    snprintf(chost, sizeof(chost), strchr(g_vw.tgt.host, ':') ? "[%s]" : "%s", g_vw.tgt.host);
+    MultiByteToWideChar(CP_UTF8, 0, chost, -1, whost, 192);
 
     DWORD last_err = 0;
     DWORD last_http = 0;
