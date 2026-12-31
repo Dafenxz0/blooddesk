@@ -1770,7 +1770,14 @@ int32_t bd_h264_encode_rgba(
     }
     if (!force_encode && g_ff_prev_buf && memcmp(src_ptr, g_ff_prev_buf, frame_bytes) == 0) {
         // Flush up to 2 duplicate frames so the 1-frame AUD pipeline emits the last change.
-        if (g_ff_idle_repeats >= 2) return 0;
+        if (g_ff_idle_repeats >= 2) {
+            // Nothing more to send, but ffmpeg may still owe output for frames it already has.
+            int idle_eof = 0;
+            if (ff_drain_stdout(&idle_eof) < 0) return -2;
+            size_t late = ff_extract_au(out_buf, out_cap, idle_eof, out_flags);
+            if (late > 0u) g_ff_frames_emitted++;
+            return (late <= (size_t)INT32_MAX) ? (int32_t)late : 0;
+        }
         g_ff_idle_repeats++;
     } else {
         if (g_ff_prev_buf && g_ff_prev_cap >= frame_bytes) {

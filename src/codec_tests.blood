@@ -196,10 +196,32 @@ test "merged dirty-rect baseline jpeg achieves >15x compression with valid SOI/E
     }
 }
 
+/// Real time for the ffmpeg process to work; it offers no event to wait on through this interface.
+priv fn encoder_pause() needs { std.sys.Clock } {
+    std.sys.Clock.sleep(std.time.Duration { ns: 5_000_000 })
+}
+
+/// Encodes the same frame until the encoder answers, for at most about 5 seconds.
+priv fn h264_wait_output(
+    rgba: [u8],
+    w: u32,
+    h: u32,
+    force_key: bool,
+    mut out: Vec<u8>,
+) -> (i32, u8) needs { std.sys.Clock, blooddesk.platform.DeskPlatform } {
+    for i in 0..1000 {
+        let (n, flags) = blooddesk.platform.DeskPlatform.h264_encode_rgba(rgba, w, h, force_key && i == 0, 2_000_000, mut out)
+        if n != 0 { return (n, flags) }
+        encoder_pause()
+    }
+    (0, 0)
+}
+
 test "native hardware h264 encoder produces valid annex-b idr keyframe skips idle and emits tiny p-frame" {
     provide {
         blooddesk.platform.NativeHost,
         blooddesk.platform.DeskPlatform.Live,
+        std.sys.Clock.Live,
     } {
         let w: u32 = 320
         let h: u32 = 192
@@ -218,15 +240,28 @@ test "native hardware h264 encoder produces valid annex-b idr keyframe skips idl
             }
         }
         let out: Vec<u8> = []
-        let (klen, kflags) = blooddesk.platform.DeskPlatform.h264_encode_rgba(src.view_of(), w, h, true, 2_000_000, mut out)
+        // Linux encodes in a separate ffmpeg process, whose output can come some calls later.
+        let (klen, kflags) = h264_wait_output(src.view_of(), w, h, true, mut out)
         assert klen > 32
         assert (kflags & 1) == 1
         let kv = out.view_of()
         assert kv[0] == 0 && kv[1] == 0 && kv[2] == 0 && kv[3] == 1
 
-        // Identical frame -> 0 bytes (idle skip!)
-        let (ilen, _) = blooddesk.platform.DeskPlatform.h264_encode_rgba(src.view_of(), w, h, false, 2_000_000, mut out)
-        assert ilen == 0
+        // Identical frames -> 0 bytes (idle skip!), after at most 2 repeats that push the last change out of ffmpeg.
+        let late: u32 = 0
+        let quiet: u32 = 0
+        while quiet < 40 {
+            let (ilen, _) = blooddesk.platform.DeskPlatform.h264_encode_rgba(src.view_of(), w, h, false, 2_000_000, mut out)
+            assert ilen >= 0
+            if ilen == 0 {
+                quiet += 1
+            } else {
+                late += 1
+                quiet = 0
+            }
+            assert late <= 2
+            encoder_pause()
+        }
 
         // Mutate a small box -> compact P-frame!
         for dy in 16..48 {
@@ -237,7 +272,7 @@ test "native hardware h264 encoder produces valid annex-b idr keyframe skips idl
                 src[p + 2] = 62
             }
         }
-        let (plen, pflags) = blooddesk.platform.DeskPlatform.h264_encode_rgba(src.view_of(), w, h, false, 2_000_000, mut out)
+        let (plen, pflags) = h264_wait_output(src.view_of(), w, h, false, mut out)
         assert plen > 8 && (pflags & 1) == 0
     }
 }
