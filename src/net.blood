@@ -3833,26 +3833,28 @@ priv fn encode_qr_bits(q: blooddesk.qr.QrCode) -> str {
     out.to_str() ?? ""
 }
 
+/// Video stream size for a captured desktop: at most 3840x2160, both sides scaled by the same
+/// factor so ultrawide, portrait and 16:10 screens keep their proportions, rounded down to even.
+priv fn compute_h264_dims(full_w: u32, full_h: u32, quality: u8) -> (u32, u32) {
+    let half = quality == 2 && (full_w > 1920 || full_h > 1080)
+    let w: u64 = if half { (full_w / 2).to_u64() } else { full_w.to_u64() }
+    let h: u64 = if half { (full_h / 2).to_u64() } else { full_h.to_u64() }
+    // Compare 3840/w with 2160/h without fractions; the smaller factor applies to both sides.
+    let fits = w <= 3840 && h <= 2160
+    let wide = w * 2160 >= h * 3840
+    let sw: u64 = if fits { w } else if wide { 3840 } else { (w * 2160 + h / 2) / h }
+    let sh: u64 = if fits { h } else if wide { (h * 3840 + w / 2) / w } else { 2160 }
+    let ow = sw.to_u32() & 0xfffe
+    let oh = sh.to_u32() & 0xfffe
+    (if ow < 2 { 2 } else { ow }, if oh < 2 { 2 } else { oh })
+}
+
 priv fn compute_h264_w(full_w: u32, full_h: u32, quality: u8) -> u32 {
-    let raw = if quality == 2 && (full_w > 1920 || full_h > 1080) {
-        full_w / 2
-    } else if full_w > 3840 {
-        3840
-    } else {
-        full_w
-    }
-    raw & 0xfffe
+    compute_h264_dims(full_w, full_h, quality).0
 }
 
 priv fn compute_h264_h(full_w: u32, full_h: u32, quality: u8) -> u32 {
-    let raw = if quality == 2 && (full_w > 1920 || full_h > 1080) {
-        full_h / 2
-    } else if full_h > 2160 {
-        2160
-    } else {
-        full_h
-    }
-    raw & 0xfffe
+    compute_h264_dims(full_w, full_h, quality).1
 }
 
 priv fn pick_tailscale_ipv4() -> Option<std.sys.Ipv4Addr> needs { std.sys.Net } {
