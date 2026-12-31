@@ -269,7 +269,10 @@ public final class BdkSelfTest {
         assertEq("a", new String(BdkClient.trimUtf8ToBytes("a\uD83D\uDE00b", 4), StandardCharsets.UTF_8), "UTF-8 trim keeps code-point boundary");
         assertEq("a\uD83D\uDE00", new String(BdkClient.trimUtf8ToBytes("a\uD83D\uDE00b", 5), StandardCharsets.UTF_8), "UTF-8 trim fits emoji");
 
-        System.out.println("PASS: Offline self-tests (RFC 7748 X25519 + AES-256-GCM + 8-lang I18n + BDK1 + PairingCodec + AppUpdater)");
+        // 7f. Decoder range validation, signed int overflow, zero-sized tiles, non-zero offsets, and WS plen checks
+        testDecoderValidation();
+
+        System.out.println("PASS: Offline self-tests (RFC 7748 X25519 + AES-256-GCM + 8-lang I18n + BDK1 + PairingCodec + AppUpdater + decoder validation)");
 
         // 7. Optional live E2EE v2 + H.264 + multi-monitor + lockout verification against running blooddesk host
         if (args.length >= 4 && "--live-e2ee".equals(args[0])) {
@@ -736,6 +739,336 @@ public final class BdkSelfTest {
             }
         }
         System.exit(0);
+    }
+
+    private static final class CountingSink implements BdkClient.TileSink {
+        int resizes;
+        int tiles;
+        int jpegs;
+        int h264s;
+        int lastW;
+        int lastH;
+        boolean lastKey;
+        int lastOff;
+        int lastLen;
+        int lastRx;
+        int lastRy;
+        int lastRw;
+        int lastRh;
+        int lastX0;
+        int lastY0;
+        int lastTw;
+        int lastTh;
+        int lastPx;
+
+        int total() {
+            return resizes + tiles + jpegs + h264s;
+        }
+
+        @Override public void onResize(int w, int h) { resizes++; lastW = w; lastH = h; }
+        @Override public void onTile(int x0, int y0, int tw, int th, int[] argb) {
+            tiles++; lastX0 = x0; lastY0 = y0; lastTw = tw; lastTh = th;
+            if (argb != null && argb.length > 0) lastPx = argb[0];
+        }
+        @Override public void onJpegRect(int x, int y, int w, int h, byte[] data, int off, int len) {
+            jpegs++; lastRx = x; lastRy = y; lastRw = w; lastRh = h; lastOff = off; lastLen = len;
+        }
+        @Override public void onH264Frame(int w, int h, boolean isKey, byte[] data, int off, int len) {
+            h264s++; lastW = w; lastH = h; lastKey = isKey; lastOff = off; lastLen = len;
+        }
+        @Override public void onFrameComplete(int w, int h, int d, int us, int b) {}
+    }
+
+    private static void testDecoderValidation() throws Exception {
+        // 1. Invalid (buf, off, len) ranges across all three decoders -> rejected with zero TileSink callbacks
+        byte[][] bufs = new byte[][] {
+            null,
+            new byte[16],
+            new byte[16],
+            new byte[16],
+            new byte[16],
+            new byte[16],
+            new byte[16],
+            new byte[16],
+            new byte[16],
+            new byte[16],
+            new byte[16]
+        };
+        int[] offs = new int[] { 0, -1, 0, 0, 16, 10, 0, 16, 0x7FFFFFF8, Integer.MAX_VALUE, 0 };
+        int[] lens = new int[] { 16, 10, -1, Integer.MIN_VALUE, 10, 10, 17, 0x7FFFFFF0, 10, 10, 7 };
+        for (int i = 0; i < bufs.length; i++) {
+            CountingSink hSink = new CountingSink();
+            BdkClient hDec = new BdkClient(null);
+            assertTrue(!hDec.decodeH264Frame(bufs[i], offs[i], lens[i], hSink), "h264 invalid range #" + i);
+            assertTrue(hSink.total() == 0 && hDec.getWidth() == 0 && hDec.getHeight() == 0, "h264 no callback #" + i);
+
+            CountingSink jSink = new CountingSink();
+            BdkClient jDec = new BdkClient(null);
+            assertTrue(jDec.decodeJpegFrame(bufs[i], offs[i], lens[i], jSink) == -1, "jpeg invalid range #" + i);
+            assertTrue(jSink.total() == 0 && jDec.getWidth() == 0 && jDec.getHeight() == 0, "jpeg no callback #" + i);
+
+            CountingSink tSink = new CountingSink();
+            BdkClient tDec = new BdkClient(null);
+            assertTrue(tDec.decodeTileFrame(bufs[i], offs[i], lens[i], tSink) == -1, "tile invalid range #" + i);
+            assertTrue(tSink.total() == 0 && tDec.getWidth() == 0 && tDec.getHeight() == 0, "tile no callback #" + i);
+        }
+
+        // Exact header-boundary short len (len == 9 for H.264)
+        CountingSink shortH = new CountingSink();
+        assertTrue(!new BdkClient(null).decodeH264Frame(new byte[16], 0, 9, shortH), "h264 len 9 rejected");
+        assertTrue(shortH.total() == 0, "h264 len 9 no callback");
+
+        // Header fits inside buf, but (off + len) exceeds buf.length (internal checks alone would pass against len)
+        byte[] hOver = new byte[24];
+        putU16(hOver, 4, 64); putU16(hOver, 6, 32); hOver[8] = 1; putU32(hOver, 10, 11);
+        CountingSink hOverSink = new CountingSink();
+        assertTrue(!new BdkClient(null).decodeH264Frame(hOver, 4, 21, hOverSink), "h264 off+len overflow buf rejected");
+        assertTrue(hOverSink.total() == 0, "h264 off+len overflow buf no callback");
+
+        byte[] jOver = new byte[24];
+        putU16(jOver, 4, 64); putU16(jOver, 6, 32); putU16(jOver, 10, 1);
+        putU32(jOver, 20, 1);
+        CountingSink jOverSink = new CountingSink();
+        assertTrue(new BdkClient(null).decodeJpegFrame(jOver, 4, 21, jOverSink) == -1, "jpeg off+len overflow buf rejected");
+        assertTrue(jOverSink.total() == 0, "jpeg off+len overflow buf no callback");
+
+        byte[] tOver = new byte[26];
+        putU16(tOver, 4, 64); putU16(tOver, 6, 64); tOver[9] = 64; putU16(tOver, 10, 1);
+        putU16(tOver, 16, 1); putU16(tOver, 18, 1); tOver[20] = 0; putU32(tOver, 22, 4);
+        CountingSink tOverSink = new CountingSink();
+        assertTrue(new BdkClient(null).decodeTileFrame(tOver, 4, 23, tOverSink) == -1, "tile off+len overflow buf rejected");
+        assertTrue(tOverSink.total() == 0, "tile off+len overflow buf no callback");
+
+        // 2. H.264 header validation, signed int overflow of (10 + nlen), and valid non-zero offset
+        int[] badNlens = new int[] { 0, -1, 5, 0x7FFFFFF6, 0x7FFFFFFF };
+        for (int bad : badNlens) {
+            byte[] h = new byte[14];
+            putU16(h, 0, 128); putU16(h, 2, 72); h[4] = 1; putU32(h, 6, bad);
+            CountingSink s = new CountingSink();
+            assertTrue(!new BdkClient(null).decodeH264Frame(h, 0, h.length, s), "h264 bad nlen " + bad);
+            assertTrue(s.total() == 0, "h264 bad nlen no callback " + bad);
+        }
+        byte[] hZeroW = new byte[14];
+        putU16(hZeroW, 0, 0); putU16(hZeroW, 2, 72); hZeroW[4] = 1; putU32(hZeroW, 6, 4);
+        CountingSink hZeroWSink = new CountingSink();
+        assertTrue(!new BdkClient(null).decodeH264Frame(hZeroW, 0, hZeroW.length, hZeroWSink), "h264 w==0 rejected");
+        assertTrue(hZeroWSink.total() == 0, "h264 w==0 no callback");
+
+        byte[] hValid = new byte[5 + 14 + 3];
+        Arrays.fill(hValid, (byte) 0xAA);
+        putU16(hValid, 5, 320); putU16(hValid, 7, 180); hValid[9] = 1; putU32(hValid, 11, 4);
+        hValid[15] = 0; hValid[16] = 0; hValid[17] = 0; hValid[18] = 1;
+        CountingSink hValidSink = new CountingSink();
+        assertTrue(new BdkClient(null).decodeH264Frame(hValid, 5, 14, hValidSink), "h264 valid non-zero offset");
+        assertTrue(hValidSink.resizes == 1 && hValidSink.h264s == 1 && hValidSink.lastW == 320 && hValidSink.lastH == 180
+                && hValidSink.lastKey && hValidSink.lastOff == 15 && hValidSink.lastLen == 4, "h264 valid slice");
+
+        // 3. JPEG header validation, signed int overflow of (pos + jlen), and valid non-zero offset
+        byte[] jZeroH = new byte[8];
+        putU16(jZeroH, 0, 64); putU16(jZeroH, 2, 0); putU16(jZeroH, 6, 0);
+        CountingSink jZeroHSink = new CountingSink();
+        assertTrue(new BdkClient(null).decodeJpegFrame(jZeroH, 0, jZeroH.length, jZeroHSink) == -1, "jpeg h==0 rejected");
+        assertTrue(jZeroHSink.total() == 0, "jpeg h==0 no callback");
+
+        int[] badJlens = new int[] { 0, -1, 5, 0x7FFFFFF0, 0x7FFFFFFF };
+        for (int bad : badJlens) {
+            byte[] j = new byte[24];
+            putU16(j, 0, 64); putU16(j, 2, 64); putU16(j, 6, 2);
+            putU16(j, 8, 0); putU16(j, 10, 0); putU16(j, 12, 8); putU16(j, 14, 8);
+            putU32(j, 16, bad);
+            CountingSink s = new CountingSink();
+            new BdkClient(null).decodeJpegFrame(j, 0, j.length, s);
+            assertTrue(s.jpegs == 0, "jpeg bad jlen no rect callback " + bad);
+        }
+
+        byte[] jValid = new byte[7 + 8 + (12 + 3) + (12 + 5) + 4];
+        Arrays.fill(jValid, (byte) 0x55);
+        int jp = 7;
+        putU16(jValid, jp, 160); putU16(jValid, jp + 2, 120); putU16(jValid, jp + 6, 2); jp += 8;
+        putU16(jValid, jp, 1); putU16(jValid, jp + 2, 2); putU16(jValid, jp + 4, 16); putU16(jValid, jp + 6, 16);
+        putU32(jValid, jp + 8, 3); jp += 12 + 3;
+        putU16(jValid, jp, 20); putU16(jValid, jp + 2, 30); putU16(jValid, jp + 4, 24); putU16(jValid, jp + 6, 12);
+        putU32(jValid, jp + 8, 5);
+        CountingSink jValidSink = new CountingSink();
+        int jCount = new BdkClient(null).decodeJpegFrame(jValid, 7, 8 + 15 + 17, jValidSink);
+        assertTrue(jCount == 2 && jValidSink.resizes == 1 && jValidSink.jpegs == 2
+                && jValidSink.lastRx == 20 && jValidSink.lastRy == 30 && jValidSink.lastRw == 24 && jValidSink.lastRh == 12
+                && jValidSink.lastOff == 7 + 8 + 15 + 12 && jValidSink.lastLen == 5, "jpeg valid non-zero offset");
+
+        // 4. Tile header validation, dlen overflow, tw*th overflow, zero-sized tiles, and valid non-zero offset
+        byte[] tBadTileSz = new byte[8];
+        putU16(tBadTileSz, 0, 64); putU16(tBadTileSz, 2, 64); tBadTileSz[5] = 65; putU16(tBadTileSz, 6, 0);
+        CountingSink tBadSzSink = new CountingSink();
+        assertTrue(new BdkClient(null).decodeTileFrame(tBadTileSz, 0, tBadTileSz.length, tBadSzSink) == -1, "tileSz > 64 rejected");
+        assertTrue(tBadSzSink.total() == 0, "tileSz > 64 no callback");
+
+        // dlen overflow on enc=2 (previously AIOOBE in Inflater.setInput) and unknown enc with dirty=2 (previously wraps pos)
+        byte[] tDlenOvf = new byte[22];
+        putU16(tDlenOvf, 0, 64); putU16(tDlenOvf, 2, 64); tDlenOvf[5] = 64; putU16(tDlenOvf, 6, 1);
+        putU16(tDlenOvf, 8, 0); putU16(tDlenOvf, 10, 0); putU16(tDlenOvf, 12, 1); putU16(tDlenOvf, 14, 1);
+        tDlenOvf[16] = 2; putU32(tDlenOvf, 18, 0x7FFFFFF0);
+        CountingSink tDlenSink = new CountingSink();
+        new BdkClient(null).decodeTileFrame(tDlenOvf, 0, tDlenOvf.length, tDlenSink);
+        assertTrue(tDlenSink.tiles == 0, "tile enc=2 dlen overflow no callback");
+
+        putU16(tDlenOvf, 6, 2);
+        tDlenOvf[16] = 99;
+        CountingSink tUnkSink = new CountingSink();
+        new BdkClient(null).decodeTileFrame(tDlenOvf, 0, tDlenOvf.length, tUnkSink);
+        assertTrue(tUnkSink.tiles == 0, "tile unknown enc dlen overflow no callback");
+
+        putU32(tDlenOvf, 18, -1);
+        tDlenOvf[16] = 2;
+        CountingSink tNegDlenSink = new CountingSink();
+        new BdkClient(null).decodeTileFrame(tDlenOvf, 0, tDlenOvf.length, tNegDlenSink);
+        assertTrue(tNegDlenSink.tiles == 0, "tile negative dlen no callback");
+
+        // tw*th signed 32-bit overflow (previously IllegalArgumentException in Arrays.fill)
+        int[][] badDims = new int[][] {
+            { 65535, 65535, 65535, 65535 },
+            { 65535, 65535, 46341, 46341 },
+            { 64, 64, 0, 1 },
+            { 64, 64, 1, 0 },
+            { 64, 64, 0, 0 }
+        };
+        for (int[] d : badDims) {
+            byte[] t = new byte[26];
+            putU16(t, 0, d[0]); putU16(t, 2, d[1]); t[5] = 64; putU16(t, 6, 1);
+            putU16(t, 8, 0); putU16(t, 10, 0); putU16(t, 12, d[2]); putU16(t, 14, d[3]);
+            t[16] = 0; putU32(t, 18, 4);
+            t[22] = 1; t[23] = 2; t[24] = 3; t[25] = (byte) 255;
+            CountingSink s = new CountingSink();
+            new BdkClient(null).decodeTileFrame(t, 0, t.length, s);
+            assertTrue(s.tiles == 0, "tile bad dims rejected " + d[2] + "x" + d[3]);
+        }
+
+        // Valid solid + raw tiles at non-zero offset with sentinel padding
+        int rawPayloadLen = 2 * 2 * 4;
+        int tileFrameLen = 8 + (14 + 4) + (14 + rawPayloadLen);
+        byte[] tValid = new byte[9 + tileFrameLen + 5];
+        Arrays.fill(tValid, (byte) 0xCC);
+        int tp = 9;
+        putU16(tValid, tp, 128); putU16(tValid, tp + 2, 64); tValid[tp + 5] = 64; putU16(tValid, tp + 6, 2); tp += 8;
+        putU16(tValid, tp, 0); putU16(tValid, tp + 2, 0); putU16(tValid, tp + 4, 4); putU16(tValid, tp + 6, 4);
+        tValid[tp + 8] = 0; putU32(tValid, tp + 10, 4); tp += 14;
+        tValid[tp++] = 0x11; tValid[tp++] = 0x22; tValid[tp++] = 0x33; tValid[tp++] = (byte) 0xFF;
+        putU16(tValid, tp, 1); putU16(tValid, tp + 2, 0); putU16(tValid, tp + 4, 2); putU16(tValid, tp + 6, 2);
+        tValid[tp + 8] = 1; putU32(tValid, tp + 10, rawPayloadLen); tp += 14;
+        tValid[tp] = (byte) 0xAA; tValid[tp + 1] = 0x55; tValid[tp + 2] = 0x77; tValid[tp + 3] = (byte) 0xFF;
+        CountingSink tValidSink = new CountingSink();
+        int tDirty = new BdkClient(null).decodeTileFrame(tValid, 9, tileFrameLen, tValidSink);
+        assertTrue(tDirty == 2 && tValidSink.resizes == 1 && tValidSink.tiles == 2
+                && tValidSink.lastX0 == 64 && tValidSink.lastY0 == 0 && tValidSink.lastTw == 2 && tValidSink.lastTh == 2
+                && tValidSink.lastPx == 0xFFAA5577, "tile valid non-zero offset");
+
+        // 5. WebSocket runLoop regression: malformed plen (0x7FFFFFF0, -1) must be skipped without killing session
+        testWsMalformedPlenSkipped();
+    }
+
+    private static void writeUnmaskedWsBinary(OutputStream os, byte[] payload) throws Exception {
+        os.write(0x82);
+        os.write(payload.length);
+        os.write(payload);
+        os.flush();
+    }
+
+    private static void testWsMalformedPlenSkipped() throws Exception {
+        try (ServerSocket ss = new ServerSocket()) {
+            ss.bind(new InetSocketAddress("127.0.0.1", 0));
+            ss.setSoTimeout(5000);
+            int port = ss.getLocalPort();
+            CountDownLatch gotValid = new CountDownLatch(1);
+            AtomicInteger h264Count = new AtomicInteger(0);
+            AtomicInteger otherFrames = new AtomicInteger(0);
+            AtomicBoolean disconnected = new AtomicBoolean(false);
+            AtomicInteger validLen = new AtomicInteger(-1);
+            AtomicInteger validW = new AtomicInteger(-1);
+            AtomicInteger validH = new AtomicInteger(-1);
+
+            Thread srv = new Thread(() -> {
+                try (Socket s = ss.accept()) {
+                    s.setSoTimeout(5000);
+                    InputStream is = s.getInputStream();
+                    OutputStream os = s.getOutputStream();
+                    StringBuilder req = new StringBuilder();
+                    int matched = 0;
+                    int b;
+                    while ((b = is.read()) != -1 && req.length() < 8192) {
+                        req.append((char) b);
+                        if ((matched == 0 || matched == 2) && b == '\r') matched++;
+                        else if ((matched == 1 || matched == 3) && b == '\n') matched++;
+                        else matched = 0;
+                        if (matched == 4) break;
+                    }
+                    String key = null;
+                    for (String line : req.toString().split("\r\n")) {
+                        if (line.regionMatches(true, 0, "Sec-WebSocket-Key:", 0, 18)) {
+                            key = line.substring(18).trim();
+                            break;
+                        }
+                    }
+                    if (key == null) return;
+                    String accept = BdkClient.computeWsAccept(key);
+                    String resp = "HTTP/1.1 101 Switching Protocols\r\n"
+                            + "Upgrade: websocket\r\n"
+                            + "Connection: Upgrade\r\n"
+                            + "Sec-WebSocket-Accept: " + accept + "\r\n\r\n";
+                    os.write(resp.getBytes(StandardCharsets.US_ASCII));
+                    os.flush();
+
+                    int[] badKinds = new int[] { BdkClient.KIND_H264_FRAME, BdkClient.KIND_JPEG_FRAME, BdkClient.KIND_TILE_DELTA };
+                    for (int k : badKinds) {
+                        byte[] bad = new byte[16];
+                        bad[0] = 'B'; bad[1] = 'D'; bad[2] = 'K'; bad[3] = '1';
+                        bad[4] = (byte) k;
+                        putU32(bad, 12, 0x7FFFFFF0);
+                        writeUnmaskedWsBinary(os, bad);
+                    }
+                    byte[] negPlen = new byte[16];
+                    negPlen[0] = 'B'; negPlen[1] = 'D'; negPlen[2] = 'K'; negPlen[3] = '1';
+                    negPlen[4] = (byte) BdkClient.KIND_H264_FRAME;
+                    putU32(negPlen, 12, -1);
+                    writeUnmaskedWsBinary(os, negPlen);
+
+                    byte[] goodPayload = new byte[14];
+                    putU16(goodPayload, 0, 64); putU16(goodPayload, 2, 32); goodPayload[4] = 1; putU32(goodPayload, 6, 4);
+                    goodPayload[10] = 0; goodPayload[11] = 0; goodPayload[12] = 0; goodPayload[13] = 1;
+                    writeUnmaskedWsBinary(os, BdkClient.encodeBdkPacket(BdkClient.KIND_H264_FRAME, 1, goodPayload));
+
+                    gotValid.await(5, TimeUnit.SECONDS);
+                    Thread.sleep(50);
+                } catch (Exception ignored) {}
+            }, "selftest-ws-plen");
+            srv.setDaemon(true);
+            srv.start();
+
+            BdkClient cli = new BdkClient(new BdkClient.Listener() {
+                @Override public void onAuthOk() {}
+                @Override public void onAuthReject(String r) {}
+                @Override public void onResize(int w, int h) {}
+                @Override public void onTile(int x0, int y0, int tw, int th, int[] argb) { otherFrames.incrementAndGet(); }
+                @Override public void onJpegRect(int x, int y, int w, int h, byte[] d, int o, int l) { otherFrames.incrementAndGet(); }
+                @Override public void onH264Frame(int w, int h, boolean k, byte[] d, int o, int l) {
+                    validW.set(w); validH.set(h); validLen.set(l);
+                    h264Count.incrementAndGet();
+                    gotValid.countDown();
+                }
+                @Override public void onFrameComplete(int w, int h, int d, int us, int b) {}
+                @Override public void onStats(int fps, int kbps, int rtt, int d, int us) {}
+                @Override public void onClipboardReceived(String t) {}
+                @Override public void onDisconnected(String r) { disconnected.set(true); }
+            });
+            try {
+                cli.connect("127.0.0.1", port, "000000", false);
+                assertTrue(gotValid.await(5, TimeUnit.SECONDS), "WS skipped malformed plen and decoded valid H.264");
+                assertTrue(!disconnected.get() && otherFrames.get() == 0 && h264Count.get() == 1
+                        && validW.get() == 64 && validH.get() == 32 && validLen.get() == 4,
+                        "WS malformed plen state intact");
+            } finally {
+                cli.disconnect();
+                srv.join(2000);
+            }
+        }
     }
 
     private static byte[] hex(String s) {

@@ -1028,7 +1028,7 @@ public final class BdkClient {
                 int flags = data[5] & 0xFF;
                 int pktSeq = getU32LE(data, 8);
                 int plen = getU32LE(data, 12);
-                if (16 + plen > data.length) continue;
+                if (plen < 0 || plen > data.length - 16) continue;
 
                 // Transparently decrypt AES-256-GCM EncryptedFrame (15) when E2EE v2 is active!
                 if (kind == KIND_ENCRYPTED_FRAME) {
@@ -1062,7 +1062,7 @@ public final class BdkClient {
                     flags = data[5] & 0xFF;
                     pktSeq = getU32LE(data, 8);
                     plen = getU32LE(data, 12);
-                    if (16 + plen > data.length) continue;
+                    if (plen < 0 || plen > data.length - 16) continue;
                 }
 
                 if (kind == KIND_AUTH_CHALLENGE && plen >= 65) {
@@ -1398,7 +1398,7 @@ public final class BdkClient {
                             }
                             lastDeliveredId = s.frameId;
                             int plen = getU32LE(s.h264Bdk, 12);
-                            if (16 + plen <= s.h264Bdk.length) {
+                            if (plen >= 0 && plen <= s.h264Bdk.length - 16) {
                                 long t0 = System.nanoTime();
                                 boolean ok = decodeH264Frame(s.h264Bdk, 16, plen, listener);
                                 int decUs = (int) ((System.nanoTime() - t0) / 1000L);
@@ -1499,14 +1499,18 @@ public final class BdkClient {
         }
     }
 
+    private static boolean isValidRange(byte[] buf, int off, int len, int minLen) {
+        return buf != null && len >= minLen && off >= 0 && off <= buf.length - len;
+    }
+
     /** Dispatches a hardware Annex-B H.264 access unit (`PacketKind.H264Frame = 14`). */
     public boolean decodeH264Frame(byte[] buf, int off, int len, TileSink sink) {
-        if (len < 10) return false;
+        if (!isValidRange(buf, off, len, 10)) return false;
         int w = getU16LE(buf, off);
         int h = getU16LE(buf, off + 2);
         boolean isKey = (buf[off + 4] & 1) != 0;
         int nlen = getU32LE(buf, off + 6);
-        if (w <= 0 || h <= 0 || nlen <= 0 || 10 + nlen > len) return false;
+        if (w <= 0 || h <= 0 || nlen <= 0 || nlen > len - 10) return false;
         if (fbW != w || fbH != h) {
             fbW = w;
             fbH = h;
@@ -1518,7 +1522,7 @@ public final class BdkClient {
 
     /** Decodes a merged dirty-rect Baseline JPEG frame (`PacketKind.JpegFrame = 12`). */
     public int decodeJpegFrame(byte[] buf, int off, int len, TileSink sink) {
-        if (len < 8) return -1;
+        if (!isValidRange(buf, off, len, 8)) return -1;
         int w = getU16LE(buf, off);
         int h = getU16LE(buf, off + 2);
         int count = getU16LE(buf, off + 6);
@@ -1530,14 +1534,14 @@ public final class BdkClient {
         }
         int pos = off + 8;
         int end = off + len;
-        for (int i = 0; i < count && pos + 12 <= end; i++) {
+        for (int i = 0; i < count && end - pos >= 12; i++) {
             int rx = getU16LE(buf, pos);
             int ry = getU16LE(buf, pos + 2);
             int rw = getU16LE(buf, pos + 4);
             int rh = getU16LE(buf, pos + 6);
             int jlen = getU32LE(buf, pos + 8);
             pos += 12;
-            if (jlen <= 0 || pos + jlen > end) break;
+            if (jlen <= 0 || jlen > end - pos) break;
             if (sink != null) sink.onJpegRect(rx, ry, rw, rh, buf, pos, jlen);
             pos += jlen;
         }
@@ -1549,7 +1553,7 @@ public final class BdkClient {
      * Zero per-tile heap allocations: reuses `tileRawBuf`, `tileArgbBuf`, and native C `Inflater`.
      */
     public int decodeTileFrame(byte[] buf, int off, int len, TileSink sink) throws DataFormatException {
-        if (len < 8) return -1;
+        if (!isValidRange(buf, off, len, 8)) return -1;
         int w = getU16LE(buf, off);
         int h = getU16LE(buf, off + 2);
         int tileSz = buf[off + 5] & 0xFF;
@@ -1565,7 +1569,7 @@ public final class BdkClient {
         int pos = off + 8;
         int end = off + len;
 
-        for (int i = 0; i < dirty && pos + 14 <= end; i++) {
+        for (int i = 0; i < dirty && end - pos >= 14; i++) {
             int tx = getU16LE(buf, pos);
             int ty = getU16LE(buf, pos + 2);
             int tw = getU16LE(buf, pos + 4);
@@ -1573,15 +1577,15 @@ public final class BdkClient {
             int enc = buf[pos + 8] & 0xFF;
             int dlen = getU32LE(buf, pos + 10);
             pos += 14;
-            if (dlen < 0 || pos + dlen > end) break;
+            if (dlen < 0 || dlen > end - pos) break;
 
             int x0 = tx * tileSz;
             int y0 = ty * tileSz;
-            int count = tw * th;
-            if (x0 + tw > w || y0 + th > h || count > tileArgbBuf.length) {
+            if (tw <= 0 || th <= 0 || x0 + tw > w || y0 + th > h || tw > tileArgbBuf.length / th) {
                 pos += dlen;
                 continue;
             }
+            int count = tw * th;
 
             if (enc == 0 && dlen == 4) {
                 int argb = 0xFF000000
