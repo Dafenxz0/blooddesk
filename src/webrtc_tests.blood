@@ -147,3 +147,23 @@ test "ephemeral P-256 X.509 DER certificate generates valid SHA-256 fingerprint"
         }
     }
 }
+
+test "SRTCP 64-bit sliding replay window rejects duplicates and old indices" {
+    let (ok0, m0, k0) = srtcp_replay_check_and_update(false, 0, 0, 10)
+    assert ok0 && m0 == 10 && k0 == 1
+    // Duplicate rejected.
+    let (dup, m1, k1) = srtcp_replay_check_and_update(true, m0, k0, 10)
+    assert !dup && m1 == 10 && k1 == 1
+    // Out-of-order within window accepted once, rejected on replay.
+    let (oo1, m2, k2) = srtcp_replay_check_and_update(true, m1, k1, 5)
+    assert oo1 && m2 == 10
+    let (oo2, _, _) = srtcp_replay_check_and_update(true, m2, k2, 5)
+    assert !oo2
+    // Forward jump beyond 64 resets mask and rejects old packets.
+    let (fwd, m3, k3) = srtcp_replay_check_and_update(true, m2, k2, 80)
+    assert fwd && m3 == 80 && k3 == 1
+    let (old, _, _) = srtcp_replay_check_and_update(true, m3, k3, 16)
+    assert !old
+    let (edge, _, _) = srtcp_replay_check_and_update(true, m3, k3, 17)
+    assert edge
+}

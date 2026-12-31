@@ -155,6 +155,11 @@ extern service NativeHost {
     fn term_init() -> i32 = "bd_term_init"
     fn host_is_mac() -> i32 = "bd_host_is_mac"
     fn resolve_ipv4(@ptr host: [u8], host_len: u64, @ptr mut out_ip4: [u8]) -> i32 = "bd_resolve_ipv4"
+    fn ask_approval(@ptr label: [u8], label_len: u64) -> i32 = "bd_ask_approval"
+    fn shell_open(cols: u16, rows: u16) -> i32 = "bd_shell_open"
+    fn shell_read(@ptr mut dst: [u8], dst_cap: u64) -> i32 = "bd_shell_read"
+    fn shell_write(@ptr src: [u8], len: u64) -> i32 = "bd_shell_write"
+    fn shell_close() = "bd_shell_close"
 }
 
 /// Typed-effect platform capability for screen capture, input injection, and clipboard sync.
@@ -169,7 +174,7 @@ pub service DeskPlatform {
     fn key_event(vk: u16, down: bool)
     fn key_unicode(utf16: u16, down: bool)
     fn clipboard_get() -> str
-    fn clipboard_set(text: str)
+    fn clipboard_set(text: str) -> bool
     fn jpeg_encode_rect(
         rgba: [u8],
         img_w: u32,
@@ -235,6 +240,11 @@ pub service DeskPlatform {
     fn term_init() -> bool
     fn host_is_mac() -> bool
     fn resolve_ipv4(host: str) -> Option<[u8; 4]>
+    fn ask_approval(peer_label: str) -> bool
+    fn shell_open(cols: u16, rows: u16) -> bool
+    fn shell_read(mut dst: Vec<u8>) -> i32
+    fn shell_write(data: [u8]) -> i32
+    fn shell_close()
 }
 
 /// Production OS-backed platform layer (Windows GDI/DIB + SendInput + Clipboard).
@@ -297,9 +307,9 @@ pub layer DeskPlatform.Live: DeskPlatform needs { NativeHost } {
         std.text.from_utf8_slice(buf.view_of()[0..take]) ?? ""
     }
 
-    fn clipboard_set(text: str) {
+    fn clipboard_set(text: str) -> bool {
         let bytes = std.bytes.of_str(text)
-        let _ = NativeHost.clipboard_set(bytes.view_of(), bytes.len())
+        NativeHost.clipboard_set(bytes.view_of(), bytes.len()) == 0
     }
 
     fn jpeg_encode_rect(
@@ -588,6 +598,30 @@ pub layer DeskPlatform.Live: DeskPlatform needs { NativeHost } {
         } else {
             .None
         }
+    }
+
+    fn ask_approval(peer_label: str) -> bool {
+        let lb = std.bytes.of_str(peer_label)
+        NativeHost.ask_approval(lb.view_of(), lb.len()) == 1
+    }
+
+    fn shell_open(cols: u16, rows: u16) -> bool {
+        NativeHost.shell_open(cols, rows) == 0
+    }
+
+    fn shell_read(mut dst: Vec<u8>) -> i32 {
+        let cap: u64 = 8192
+        if dst.len() < cap { dst.resize_u8(cap, 0) }
+        NativeHost.shell_read(mut dst.items.slice_mut(0, cap), cap)
+    }
+
+    fn shell_write(data: [u8]) -> i32 {
+        if data.len == 0 { return 0 }
+        NativeHost.shell_write(data, data.len)
+    }
+
+    fn shell_close() {
+        NativeHost.shell_close()
     }
 
     fn file_list() -> str {

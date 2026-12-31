@@ -1,8 +1,8 @@
 namespace blooddesk.lan_tls
 
-test "ephemeral lan tls 1.3 server builds cleanly with ip san" {
+test "ephemeral lan tls 1.3 server builds cleanly with multiple ip sans" {
     provide { std.sys.Host } {
-        let srv_opt = create_lan_tls_server("127.0.0.1")
+        let srv_opt = create_lan_tls_server_multi(["192.168.1.42", "100.64.0.9"])
         let built = false
         match move srv_opt {
             .Some(srv) => {
@@ -12,5 +12,44 @@ test "ephemeral lan tls 1.3 server builds cleanly with ip san" {
             .None => {}
         }
         assert built
+    }
+}
+
+test "multi-ip leaf cert passes strict tls verification for lan tailscale and loopback" {
+    provide { std.sys.Host } {
+        let rnd = std.sys.Random.bytes(96)?
+        let ca_key: [u8; 32] = [0; 32]
+        let leaf_key: [u8; 32] = [0; 32]
+        let ca_ser: [u8; 16] = [0; 16]
+        let leaf_ser: [u8; 16] = [0; 16]
+        for i in 0..32 { ca_key[i] = rnd[i]; leaf_key[i] = rnd[32 + i] }
+        for i in 0..16 { ca_ser[i] = rnd[64 + i]; leaf_ser[i] = rnd[80 + i] }
+        ca_ser[0] = (ca_ser[0] & 0x7f) | 0x01
+        leaf_ser[0] = (leaf_ser[0] & 0x7f) | 0x02
+        let now = std.sys.Clock.wall()
+        let day_ns: i64 = 86_400_000_000_000
+        let validity = tls.CertValidity {
+            not_before: std.time.Timestamp { ns: now.ns - day_ns }
+            not_after: std.time.Timestamp { ns: now.ns + 365 * day_ns }
+        }
+        let ca_der = tls.cert_ca_p256(tls.CertAuthority {
+            common_name: "BloodDesk LAN CA"
+            key: ca_key
+            serial: ca_ser
+            validity
+        })?
+        let ips: Vec<[u8; 4]> = [[192, 168, 1, 42], [100, 64, 0, 9], [127, 0, 0, 1]]
+        let leaf_opt = build_multi_ip_leaf_p256(ips, validity, ca_der.view_of(), ca_key, leaf_key, leaf_ser)
+        let leaf = match move leaf_opt {
+            .Some(d) => move d
+            .None => { assert false; return }
+        }
+        let roots = tls.TrustStore.new()
+        roots.insert_der(ca_der.view_of())?
+        let spans: Vec<std.bytes.Span> = [std.bytes.Span { off: 0, len: leaf.len().to_u32() }]
+        for host in ["192.168.1.42", "100.64.0.9", "127.0.0.1"] {
+            let v = tls.verify_server_chain(roots, leaf.view_of(), spans, tls.ServerName.parse(host)?, now)?
+            assert v.chain_len == 1
+        }
     }
 }

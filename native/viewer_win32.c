@@ -14,6 +14,7 @@
 #include <windows.h>
 #include <windowsx.h>
 #include <winhttp.h>
+#include <shellapi.h>
 #include <bcrypt.h>
 #include <dwmapi.h>
 #include <mmsystem.h>
@@ -98,6 +99,7 @@ enum {
     BD_KIND_H264_FRAME     = 14,
     BD_KIND_ENCRYPTED      = 15,
     BD_KIND_MONITOR_INFO   = 16,
+    BD_KIND_AUDIO_FRAME    = 17,
     BD_KIND_UDP_INFO       = 18,
     BD_KIND_MOUSE_MOVE     = 20,
     BD_KIND_MOUSE_BUTTON   = 21,
@@ -106,6 +108,7 @@ enum {
     BD_KIND_CLIPBOARD      = 24,
     BD_KIND_SET_QUALITY    = 26,
     BD_KIND_SWITCH_MONITOR = 27,
+    BD_KIND_SET_AUDIO      = 28,
     BD_KIND_KEY_REQ        = 29,
     BD_KIND_PING           = 40,
     BD_KIND_PONG           = 41
@@ -115,7 +118,13 @@ enum {
 #define WM_BD_STATUS       (WM_USER + 41)
 #define WM_BD_QUIT         (WM_USER + 42)
 #define WM_BD_DISCONNECTED (WM_USER + 43)
+#define WM_BD_HIDE_OVERLAY (WM_USER + 44)
+#define WM_BD_LL_KEY       (WM_USER + 45)
+#define WM_BD_TOGGLE_GRAB  (WM_USER + 46)
 #define ID_TIMER_VIEW      4101
+#define AUD_RING_SLOTS     10
+#define AUD_MAX_SAMPLES    2048
+#define UPLOAD_QUEUE_CAP   32
 
 static inline uint16_t rd_u16le(const uint8_t *p) {
     return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
@@ -329,7 +338,7 @@ static void bd_x25519_pub(uint8_t pk[32], const uint8_t sk[32]) {
     bd_x25519(pk, sk, base);
 }
 
-// Hardware AES-NI AES-256-GCM via Windows CNG (bcrypt.lib) with 64-bit sliding anti-replay window
+// Hardware AES-NI AES-256-GCM via Windows CNG (bcrypt.lib) with 1024-bit sliding anti-replay window
 typedef struct {
     BCRYPT_ALG_HANDLE hAlg;
     BCRYPT_KEY_HANDLE hTx;
@@ -337,7 +346,7 @@ typedef struct {
     uint64_t tx_seq;
     uint64_t udp_tx_seq;
     uint64_t rx_max_seq;
-    uint64_t rx_bitmap;
+    uint64_t rx_bitmap[16];
     int active;
 } AesGcmCtx;
 
@@ -345,6 +354,8 @@ static void gcm_close(AesGcmCtx *ctx) {
     if (ctx->hTx) { BCryptDestroyKey(ctx->hTx); ctx->hTx = NULL; }
     if (ctx->hRx) { BCryptDestroyKey(ctx->hRx); ctx->hRx = NULL; }
     if (ctx->hAlg) { BCryptCloseAlgorithmProvider(ctx->hAlg, 0); ctx->hAlg = NULL; }
+    ctx->rx_max_seq = 0;
+    memset(ctx->rx_bitmap, 0, sizeof(ctx->rx_bitmap));
     ctx->active = 0;
 }
 
@@ -358,7 +369,7 @@ static int gcm_init(AesGcmCtx *ctx, const uint8_t c2h[32], const uint8_t h2c[32]
     ctx->tx_seq = 1;
     ctx->udp_tx_seq = 1;
     ctx->rx_max_seq = 0;
-    ctx->rx_bitmap = 0;
+    memset(ctx->rx_bitmap, 0, sizeof(ctx->rx_bitmap));
     ctx->active = 1;
     return 0;
 }
@@ -409,10 +420,10 @@ static int gcm_seal_udp(AesGcmCtx *ctx, const uint8_t *pt, size_t pt_len, uint8_
 
 static int gcm_open(AesGcmCtx *ctx, uint64_t sq, const uint8_t *ct, size_t ct_len, uint8_t *pt_out) {
     if (!ctx->active || ct_len < 16 || sq == 0) return -1;
-    // 64-bit sliding anti-replay check (supports out-of-order UDP delivery while blocking replays)
+    // 1024-bit sliding anti-replay check (supports out-of-order UDP delivery while blocking replays)
     if (sq <= ctx->rx_max_seq) {
         uint64_t diff = ctx->rx_max_seq - sq;
-        if (diff >= 64u || ((ctx->rx_bitmap >> diff) & 1ULL)) return -2;
+        if (diff >= 1024u || ((ctx->rx_bitmap[diff >> 6] >> (diff & 63u)) & 1ULL)) return -2;
     }
     uint8_t nonce[12] = {'B','D','2', 1}; // host->client dir = 1
     wr_u64le(nonce + 4, sq);
@@ -433,10 +444,28 @@ static int gcm_open(AesGcmCtx *ctx, uint64_t sq, const uint8_t *ct, size_t ct_le
 
     if (sq > ctx->rx_max_seq) {
         uint64_t shift = sq - ctx->rx_max_seq;
-        ctx->rx_bitmap = (shift >= 64u) ? 1ULL : ((ctx->rx_bitmap << shift) | 1ULL);
+        if (shift >= 1024u) {
+            memset(ctx->rx_bitmap, 0, sizeof(ctx->rx_bitmap));
+            ctx->rx_bitmap[0] = 1ULL;
+        } else {
+            int ws = (int)(shift >> 6);
+            unsigned int bs = (unsigned int)(shift & 63u);
+            for (int i = 15; i >= 0; i--) {
+                uint64_t val = 0;
+                if (i >= ws) {
+                    val = ctx->rx_bitmap[i - ws] << bs;
+                    if (bs > 0 && i - ws - 1 >= 0) {
+                        val |= ctx->rx_bitmap[i - ws - 1] >> (64u - bs);
+                    }
+                }
+                ctx->rx_bitmap[i] = val;
+            }
+            ctx->rx_bitmap[0] |= 1ULL;
+        }
         ctx->rx_max_seq = sq;
     } else {
-        ctx->rx_bitmap |= (1ULL << (ctx->rx_max_seq - sq));
+        uint64_t diff = ctx->rx_max_seq - sq;
+        ctx->rx_bitmap[diff >> 6] |= (1ULL << (diff & 63u));
     }
     return (int)out_len;
 }
@@ -584,40 +613,51 @@ static uint16_t vw_crc16_ccitt(const uint8_t *data, size_t len) {
     return crc;
 }
 
-static void vw_split_host_port(const char *in, char *host_out, size_t host_cap, uint16_t *port_io) {
+static int vw_parse_port_strict(const char *s, uint16_t *port_io) {
+    if (!s || !s[0]) return -1;
+    unsigned long pv = 0;
+    for (const char *q = s; *q; q++) {
+        if (*q < '0' || *q > '9') return -1;
+        pv = pv * 10ul + (unsigned long)(*q - '0');
+        if (pv > 65535ul) return -1;
+    }
+    if (pv == 0) return -1;
+    *port_io = (uint16_t)pv;
+    return 0;
+}
+
+static int vw_split_host_port(const char *in, char *host_out, size_t host_cap, uint16_t *port_io) {
     if (in[0] == '[') {
         const char *rb = strchr(in + 1, ']');
-        if (rb) {
-            size_t hl = (size_t)(rb - (in + 1));
-            if (hl >= host_cap) hl = host_cap - 1;
-            memcpy(host_out, in + 1, hl);
-            host_out[hl] = '\0';
-            if (rb[1] == ':' && rb[2]) {
-                int pv = atoi(rb + 2);
-                if (pv > 0 && pv <= 65535) *port_io = (uint16_t)pv;
-            }
-            return;
-        }
+        if (!rb || rb == in + 1) return -1;
+        size_t hl = (size_t)(rb - (in + 1));
+        if (hl >= host_cap) hl = host_cap - 1;
+        memcpy(host_out, in + 1, hl);
+        host_out[hl] = '\0';
+        if (rb[1] == '\0') return 0;
+        if (rb[1] == ':') return vw_parse_port_strict(rb + 2, port_io);
+        return -1;
     }
     const char *col = strrchr(in, ':');
-    if (col && col == strchr(in, ':') && col[1]) {
+    if (col && col == strchr(in, ':')) {
+        if (col == in) return -1;
+        if (vw_parse_port_strict(col + 1, port_io) != 0) return -1;
         size_t hl = (size_t)(col - in);
         if (hl >= host_cap) hl = host_cap - 1;
         memcpy(host_out, in, hl);
         host_out[hl] = '\0';
-        int pv = atoi(col + 1);
-        if (pv > 0 && pv <= 65535) *port_io = (uint16_t)pv;
-        return;
+        return 0;
     }
     snprintf(host_out, host_cap, "%s", in);
+    return host_out[0] ? 0 : -1;
 }
 
 // WAN codes and links leave out ".trycloudflare.com"; a name without a dot gets it back.
-static void vw_set_wan_host(const char *name, ParsedTarget *out) {
+static int vw_set_wan_host(const char *name, ParsedTarget *out) {
     char full[224];
     int short_name = !strchr(name, '.') && !strchr(name, ':');
     snprintf(full, sizeof(full), "%s%s", name, short_name ? ".trycloudflare.com" : "");
-    vw_split_host_port(full, out->host, sizeof(out->host), &out->port);
+    return vw_split_host_port(full, out->host, sizeof(out->host), &out->port);
 }
 
 // Decodes a WAN pairing code ("W..."): mode bit, 6-bit length, 20-bit PIN, host name, 10-bit CRC (see
@@ -657,7 +697,7 @@ static int vw_parse_wan_code(const char *clean, int cn, ParsedTarget *out) {
         slug[i] = mode ? (char)v : (v == 26 ? '-' : (char)('a' + v));
     }
     out->port = 443; out->tls = 1;
-    vw_set_wan_host(slug, out);
+    if (vw_set_wan_host(slug, out) != 0) return 0;
     if (!out->pin[0]) snprintf(out->pin, sizeof(out->pin), "%06u", (unsigned)pv);
     return 1;
 }
@@ -692,17 +732,26 @@ static int parse_viewer_target(const char *raw_target, const char *opt_pin, Pars
         char *q = strchr(rest, '?');
         if (q) {
             *q++ = '\0';
-            char *pp = strstr(q, "pin=");
-            if (pp && !out->pin[0]) {
-                pp += 4;
-                size_t k = 0;
-                while (pp[k] && pp[k] != '&' && k + 1 < sizeof(out->pin)) { out->pin[k] = pp[k]; k++; }
-                out->pin[k] = '\0';
+            if (!out->pin[0]) {
+                char *qp = q;
+                while (*qp) {
+                    char *amp = strchr(qp, '&');
+                    size_t ql = amp ? (size_t)(amp - qp) : strlen(qp);
+                    if (ql > 4 && _strnicmp(qp, "pin=", 4) == 0) {
+                        size_t k = ql - 4;
+                        if (k >= sizeof(out->pin)) k = sizeof(out->pin) - 1;
+                        memcpy(out->pin, qp + 4, k);
+                        out->pin[k] = '\0';
+                        break;
+                    }
+                    if (!amp) break;
+                    qp = amp + 1;
+                }
             }
         }
         char *sl = strchr(rest, '/');
         if (sl) *sl = '\0';
-        vw_split_host_port(rest, out->host, sizeof(out->host), &out->port);
+        if (vw_split_host_port(rest, out->host, sizeof(out->host), &out->port) != 0) return -1;
         return out->host[0] ? 0 : -1;
     }
 
@@ -716,7 +765,7 @@ static int parse_viewer_target(const char *raw_target, const char *opt_pin, Pars
         *sl++ = '\0';
         if (*sl && !out->pin[0]) snprintf(out->pin, sizeof(out->pin), "%s", sl);
         out->tls = 1; out->port = 443;
-        vw_set_wan_host(rest, out);
+        if (vw_set_wan_host(rest, out) != 0) return -1;
         return out->host[0] ? 0 : -1;
     }
 
@@ -732,10 +781,13 @@ static int parse_viewer_target(const char *raw_target, const char *opt_pin, Pars
     if (_strnicmp(p, "bdk@", 4) == 0) {
         char *rest = p + 4;
         char *hash = strchr(rest, '#');
-        if (hash) { *hash++ = '\0'; if (*hash && !out->pin[0]) snprintf(out->pin, sizeof(out->pin), "%s", hash); }
+        if (hash) {
+            *hash++ = '\0';
+            if (_strnicmp(hash, "pin=", 4) == 0) hash += 4;
+            if (*hash && !out->pin[0]) snprintf(out->pin, sizeof(out->pin), "%s", hash);
+        }
         out->tls = 1; out->port = 443;
-        if (strchr(rest, '.')) snprintf(out->host, sizeof(out->host), "%s", rest);
-        else snprintf(out->host, sizeof(out->host), "%s.trycloudflare.com", rest);
+        if (vw_set_wan_host(rest, out) != 0) return -1;
         return out->host[0] ? 0 : -1;
     }
 
@@ -796,7 +848,7 @@ static int parse_viewer_target(const char *raw_target, const char *opt_pin, Pars
     if (!strchr(p, '.') && !strchr(p, ':') && vw_parse_wan_code(clean, cn, out)) return 0;
 
     // 5. Bare host[:port]
-    vw_split_host_port(p, out->host, sizeof(out->host), &out->port);
+    if (vw_split_host_port(p, out->host, sizeof(out->host), &out->port) != 0) return -1;
     if (out->port == 443) out->tls = 1;
     return out->host[0] ? 0 : -1;
 }
@@ -835,9 +887,11 @@ typedef struct {
     IMFMediaBuffer                 *in_buf;
     size_t                          in_buf_cap;
 
-    // Media Foundation H.264 decoder
+    // Media Foundation H.264 / H.265 (HEVC) decoder
     IMFTransform *dec;
     uint32_t dec_w, dec_h;
+    int dec_is_hevc;
+    int hevc_unavail;
     uint32_t out_stride;
     uint32_t out_h;
     int mf_started;
@@ -856,7 +910,7 @@ typedef struct {
 static void vp_clear_zv_cache(VideoPipeline *v) {
     for (int i = 0; i < v->zv_count; i++) {
         if (v->zv_view[i]) { ID3D11VideoProcessorInputView_Release(v->zv_view[i]); v->zv_view[i] = NULL; }
-        v->zv_tex[i] = NULL;
+        if (v->zv_tex[i])  { ID3D11Texture2D_Release(v->zv_tex[i]); v->zv_tex[i] = NULL; }
         v->zv_sub[i] = 0;
     }
     v->zv_count = 0;
@@ -900,6 +954,7 @@ static void vp_destroy_dec(VideoPipeline *v) {
         v->dec = NULL;
     }
     v->dec_w = 0; v->dec_h = 0;
+    v->dec_is_hevc = 0;
 }
 
 static int vp_create_outview(VideoPipeline *v) {
@@ -1039,10 +1094,11 @@ static int vp_ensure_nv12_pipeline(VideoPipeline *v, uint32_t fw, uint32_t fh) {
     }
     if (vp_create_outview(v) != 0) { vp_release_views(v); return -5; }
 
-    // Configure studio-swing BT.601 input -> full-range RGB output + obsidian background
+    // Configure studio-swing BT.709 (HD) or BT.601 (SD) input -> full-range RGB output + obsidian background
     D3D11_VIDEO_PROCESSOR_COLOR_SPACE in_cs;
     memset(&in_cs, 0, sizeof(in_cs));
     in_cs.Nominal_Range = 1; // 16-235 studio swing
+    in_cs.YCbCr_Matrix = (fh >= 720u) ? 1 : 0; // 1 = BT.709, 0 = BT.601
     ID3D11VideoContext_VideoProcessorSetStreamColorSpace(v->vctx, v->vp, 0, &in_cs);
     D3D11_VIDEO_COLOR bg;
     memset(&bg, 0, sizeof(bg));
@@ -1050,7 +1106,7 @@ static int vp_ensure_nv12_pipeline(VideoPipeline *v, uint32_t fw, uint32_t fh) {
     ID3D11VideoContext_VideoProcessorSetOutputBackgroundColor(v->vctx, v->vp, FALSE, &bg);
 
     v->vp_w = fw; v->vp_h = fh;
-    return 0;
+    return v->out_view ? 0 : -6;
 }
 
 static RECT compute_fit_rect(int win_w, int win_h, int src_w, int src_h) {
@@ -1124,16 +1180,80 @@ static int mf_configure_nv12_out(VideoPipeline *v) {
     return -1;
 }
 
-static int vp_init_h264_decoder(VideoPipeline *v, uint32_t w, uint32_t h) {
-    if (v->dec && v->dec_w == w && v->dec_h == h) return 0;
+static int vp_detect_hevc_nal(const uint8_t *nal, size_t nlen) {
+    // Check first few Annex-B start codes for HEVC VPS(32)/SPS(33)/PPS(34) with nuh_layer_id=0, temporal_id>=1
+    int checked = 0;
+    for (size_t i = 0; i + 5 < nlen && checked < 6; ) {
+        if (nal[i] == 0 && nal[i + 1] == 0) {
+            size_t sc = 0;
+            if (nal[i + 2] == 1) sc = 3;
+            else if (i + 6 < nlen && nal[i + 2] == 0 && nal[i + 3] == 1) sc = 4;
+            if (sc) {
+                uint8_t b0 = nal[i + sc];
+                uint8_t b1 = nal[i + sc + 1];
+                uint8_t htype = (uint8_t)((b0 >> 1) & 0x3Fu);
+                if ((b0 & 0x80u) == 0 && b1 == 0x01u && (htype == 32u || htype == 33u || htype == 34u)) return 1;
+                if ((b0 & 0x80u) == 0 && ((b0 & 0x1Fu) == 7u || (b0 & 0x1Fu) == 8u || (b0 & 0x1Fu) == 5u)) return 0;
+                checked++;
+                i += sc + 2;
+                continue;
+            }
+        }
+        i++;
+    }
+    return 0;
+}
+
+static IMFTransform *vp_create_hevc_mft(void) {
+    MFT_REGISTER_TYPE_INFO in_info = { MFMediaType_Video, MFVideoFormat_HEVC };
+    MFT_REGISTER_TYPE_INFO out_info = { MFMediaType_Video, MFVideoFormat_NV12 };
+    UINT32 flags = MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_LOCALMFT | MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER;
+    IMFActivate **acts = NULL;
+    UINT32 count = 0;
+    IMFTransform *ret = NULL;
+    if (SUCCEEDED(MFTEnumEx(MFT_CATEGORY_VIDEO_DECODER, flags, &in_info, &out_info, &acts, &count)) && acts) {
+        for (UINT32 i = 0; i < count && !ret; i++) {
+            IMFTransform *cand = NULL;
+            if (SUCCEEDED(IMFActivate_ActivateObject(acts[i], &IID_IMFTransform, (void **)&cand)) && cand) {
+                UINT32 is_async = 0;
+                IMFAttributes *attr = NULL;
+                if (SUCCEEDED(IMFTransform_GetAttributes(cand, &attr)) && attr) {
+                    IMFAttributes_GetUINT32(attr, &MF_TRANSFORM_ASYNC, &is_async);
+                    IMFAttributes_Release(attr);
+                }
+                if (!is_async) ret = cand;
+                else IMFTransform_Release(cand);
+            }
+        }
+        for (UINT32 i = 0; i < count; i++) IMFActivate_Release(acts[i]);
+        CoTaskMemFree(acts);
+    }
+    return ret;
+}
+
+static int vp_init_h264_decoder(VideoPipeline *v, uint32_t w, uint32_t h, int is_hevc) {
+    if (is_hevc && v->hevc_unavail) is_hevc = 0;
+    if (v->dec && v->dec_w == w && v->dec_h == h && v->dec_is_hevc == is_hevc) return 0;
     vp_destroy_dec(v);
     if (!v->mf_started) {
         CoInitializeEx(NULL, COINIT_MULTITHREADED);
         if (FAILED(MFStartup(MF_VERSION, MFSTARTUP_LITE))) return -1;
         v->mf_started = 1;
     }
-    HRESULT hr = CoCreateInstance(&BD_CLSID_MSH264_DEC, NULL, CLSCTX_INPROC_SERVER, &IID_IMFTransform, (void **)&v->dec);
-    if (FAILED(hr) || !v->dec) return -2;
+
+    int try_hevc = is_hevc;
+retry_codec:
+    if (try_hevc) {
+        v->dec = vp_create_hevc_mft();
+        if (!v->dec) {
+            v->hevc_unavail = 1;
+            try_hevc = 0;
+            goto retry_codec;
+        }
+    } else {
+        HRESULT hr = CoCreateInstance(&BD_CLSID_MSH264_DEC, NULL, CLSCTX_INPROC_SERVER, &IID_IMFTransform, (void **)&v->dec);
+        if (FAILED(hr) || !v->dec) return -2;
+    }
 
     // Enable zero-reordering low-latency decode mode (<2 ms frame delay!)
     IMFAttributes *attr = NULL;
@@ -1151,7 +1271,7 @@ static int vp_init_h264_decoder(VideoPipeline *v, uint32_t w, uint32_t h) {
         ICodecAPI_Release(capi);
     }
 
-    // Attach D3D11 DXGI device manager so CLSID_CMSH264DecoderMFT decodes 100% on GPU hardware (NVDEC/QSV/VCN)!
+    // Attach D3D11 DXGI device manager so MFT decodes 100% on GPU hardware (NVDEC/QSV/VCN)!
     v->hw_dec_active = 0;
     if (v->dxgi_mgr) {
         if (SUCCEEDED(IMFTransform_ProcessMessage(v->dec, MFT_MESSAGE_SET_D3D_MANAGER, (ULONG_PTR)v->dxgi_mgr))) {
@@ -1162,16 +1282,25 @@ static int vp_init_h264_decoder(VideoPipeline *v, uint32_t w, uint32_t h) {
     IMFMediaType *in_t = NULL;
     if (FAILED(MFCreateMediaType(&in_t))) { vp_destroy_dec(v); return -3; }
     IMFMediaType_SetGUID(in_t, &MF_MT_MAJOR_TYPE, &MFMediaType_Video);
-    IMFMediaType_SetGUID(in_t, &MF_MT_SUBTYPE, &MFVideoFormat_H264);
+    IMFMediaType_SetGUID(in_t, &MF_MT_SUBTYPE, try_hevc ? &MFVideoFormat_HEVC : &MFVideoFormat_H264);
     IMFMediaType_SetUINT64(in_t, &MF_MT_FRAME_SIZE, ((UINT64)w << 32) | (UINT64)h);
     IMFMediaType_SetUINT32(in_t, &MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
-    hr = IMFTransform_SetInputType(v->dec, 0, in_t, 0);
+    HRESULT hr = IMFTransform_SetInputType(v->dec, 0, in_t, 0);
     IMFMediaType_Release(in_t);
-    if (FAILED(hr)) { vp_destroy_dec(v); return -4; }
+    if (FAILED(hr)) {
+        vp_destroy_dec(v);
+        if (try_hevc) { v->hevc_unavail = 1; try_hevc = 0; goto retry_codec; }
+        return -4;
+    }
 
     v->dec_w = w; v->dec_h = h;
+    v->dec_is_hevc = try_hevc;
     v->out_stride = w; v->out_h = h;
-    if (mf_configure_nv12_out(v) != 0) { vp_destroy_dec(v); return -5; }
+    if (mf_configure_nv12_out(v) != 0) {
+        vp_destroy_dec(v);
+        if (try_hevc) { v->hevc_unavail = 1; try_hevc = 0; goto retry_codec; }
+        return -5;
+    }
 
     IMFTransform_ProcessMessage(v->dec, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
     IMFTransform_ProcessMessage(v->dec, MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
@@ -1197,44 +1326,75 @@ typedef struct {
 } UdpSlot;
 
 typedef struct {
+    WAVEHDR  hdr;
+    int16_t  pcm[AUD_MAX_SAMPLES];
+    int      prepared;
+} AudSlot;
+
+typedef struct {
     ParsedTarget tgt;
     HWND hwnd;
     HWND hud_hwnd;
     HWND overlay_hwnd;
     HFONT f_ui;
     HFONT f_mono;
+    CRITICAL_SECTION rx_cs;
     CRITICAL_SECTION tx_cs;
     CRITICAL_SECTION vid_cs;
+    CRITICAL_SECTION aud_cs;
+    CRITICAL_SECTION status_cs;
+    CRITICAL_SECTION upload_cs;
 
     HINTERNET hSession, hConnect, hWs;
+    HINTERNET hUpSession, hUpConnect, hUpReq;
     volatile LONG running;
     volatile LONG authed;
     volatile LONG e2ee_on;
     volatile LONG udp_active;
+    volatile LONG udp_stop;
     volatile LONG grab_keys;
     volatile LONG fullscreen;
     volatile LONG quality; // 1=HD, 2=4G
     volatile LONG mon_count;
     volatile LONG mon_active;
+    volatile LONG audio_on;
+    volatile LONG connecting;
+    volatile LONG disconnected;
+    volatile LONG auth_rejected;
+    HANDLE reconnect_event;
+    int ov_hover; // 0=none, 1=reconnect, 2=close
+    int ov_tracking;
 
     // Saved windowed rect for F11 fullscreen restore
     RECT saved_rect;
     DWORD saved_style;
 
-    // Crypto
+    // Crypto + session HTTP token for drag-and-drop file upload
     AesGcmCtx gcm;
     AesGcmCtx pend_pin;
     AesGcmCtx pend_pass;
     int has_pend_pin;
     int has_pend_pass;
     uint32_t tx_pkt_seq;
+    char http_token[160];
 
     // UDP
     SOCKET udp_sock;
     uint32_t udp_token;
-    struct sockaddr_in udp_dst;
+    struct sockaddr_storage udp_dst;
+    int udp_dst_len;
     HANDLE hRxThread;
     HANDLE hUdpThread;
+
+    // Audio playback (24 kHz mono PCM via waveOut)
+    HWAVEOUT hwo;
+    AudSlot aud_ring[AUD_RING_SLOTS];
+    int aud_next;
+
+    // Drag-and-drop upload queue
+    wchar_t *upload_q[UPLOAD_QUEUE_CAP];
+    int upload_head, upload_tail, upload_count;
+    HANDLE hUploadThread;
 
     // Video & metrics
     VideoPipeline vid;
@@ -1247,12 +1407,19 @@ typedef struct {
     volatile LONG max_dec_us;
     volatile LONG hud_visible;
     uint64_t hud_hide_us;
-    char status_text[160];
-    DWORD last_clip_seq;
+    char status_text[192];
+    char upload_text[128];
+    volatile LONG last_clip_seq;
     uint64_t last_ping_us;
     int smoke_ms;
     char smoke_shot[260];
     int shot_saved;
+
+    // Mouse coalescing state
+    uint16_t last_mx, last_my;
+    uint16_t pend_mx, pend_my;
+    int mmove_dirty;
+    uint64_t last_mmove_us;
 
     // Global keyboard hook state
     HHOOK kbd_hook;
@@ -1263,7 +1430,31 @@ typedef struct {
 
 static ViewerApp g_vw;
 
-static int vw_send_bdk(uint8_t kind, uint8_t flags, const uint8_t *pl, size_t plen) {
+static void vw_set_status(const char *msg) {
+    EnterCriticalSection(&g_vw.status_cs);
+    snprintf(g_vw.status_text, sizeof(g_vw.status_text), "%s", msg ? msg : "");
+    LeaveCriticalSection(&g_vw.status_cs);
+}
+
+static void vw_get_status(char *out, size_t cap) {
+    EnterCriticalSection(&g_vw.status_cs);
+    snprintf(out, cap, "%s", g_vw.status_text);
+    LeaveCriticalSection(&g_vw.status_cs);
+}
+
+static void vw_set_upload_text(const char *msg) {
+    EnterCriticalSection(&g_vw.status_cs);
+    snprintf(g_vw.upload_text, sizeof(g_vw.upload_text), "%s", msg ? msg : "");
+    LeaveCriticalSection(&g_vw.status_cs);
+}
+
+static void vw_get_upload_text(char *out, size_t cap) {
+    EnterCriticalSection(&g_vw.status_cs);
+    snprintf(out, cap, "%s", g_vw.upload_text);
+    LeaveCriticalSection(&g_vw.status_cs);
+}
+
+static int vw_send_bdk_ex(uint8_t kind, uint8_t flags, const uint8_t *pl, size_t plen, int force_ws) {
     uint8_t stack_inner[512];
     uint8_t stack_outer[560];
     size_t in_len = 16 + plen;
@@ -1279,9 +1470,10 @@ static int vw_send_bdk(uint8_t kind, uint8_t flags, const uint8_t *pl, size_t pl
     if (plen > 0 && pl) memcpy(inner + 16, pl, plen);
 
     int rc = -1;
-    int is_udp_input = (kind == BD_KIND_MOUSE_MOVE || kind == BD_KIND_MOUSE_BUTTON ||
+    int is_udp_input = !force_ws && (kind == BD_KIND_MOUSE_MOVE || kind == BD_KIND_MOUSE_BUTTON ||
                         kind == BD_KIND_MOUSE_WHEEL || kind == BD_KIND_KEY_EVENT);
-    if (is_udp_input && g_vw.udp_active && g_vw.udp_sock != INVALID_SOCKET && g_vw.gcm.active && in_len <= 128) {
+    if (is_udp_input && g_vw.udp_active && g_vw.udp_sock != INVALID_SOCKET && g_vw.udp_dst_len > 0 &&
+        g_vw.gcm.active && in_len <= 128) {
         uint8_t upkt[192];
         uint64_t useq = 0;
         int slen = gcm_seal_udp(&g_vw.gcm, inner, in_len, upkt + 16, &useq);
@@ -1296,7 +1488,7 @@ static int vw_send_bdk(uint8_t kind, uint8_t flags, const uint8_t *pl, size_t pl
             int sent = 0;
             for (int c = 0; c < copies; c++) {
                 if (sendto(g_vw.udp_sock, (const char *)upkt, 16 + slen, 0,
-                        (struct sockaddr *)&g_vw.udp_dst, sizeof(g_vw.udp_dst)) > 0) {
+                        (struct sockaddr *)&g_vw.udp_dst, g_vw.udp_dst_len) > 0) {
                     sent = 1;
                 }
             }
@@ -1335,11 +1527,15 @@ static int vw_send_bdk(uint8_t kind, uint8_t flags, const uint8_t *pl, size_t pl
     return rc;
 }
 
-static void vw_send_key(uint16_t vk, int down) {
+static int vw_send_bdk(uint8_t kind, uint8_t flags, const uint8_t *pl, size_t plen) {
+    return vw_send_bdk_ex(kind, flags, pl, plen, 0);
+}
+
+static void vw_send_key_ex(uint16_t vk, int down, int force_ws) {
     uint8_t b[6];
     wr_u16le(b, vk); wr_u16le(b + 2, 0);
     b[4] = down ? 1 : 0; b[5] = 0;
-    vw_send_bdk(BD_KIND_KEY_EVENT, 0, b, 6);
+    vw_send_bdk_ex(BD_KIND_KEY_EVENT, 0, b, 6, force_ws);
     if (down) {
         for (int i = 0; i < g_vw.held_count; i++) if (g_vw.held_vks[i] == vk) return;
         if (g_vw.held_count < 32) g_vw.held_vks[g_vw.held_count++] = vk;
@@ -1350,6 +1546,19 @@ static void vw_send_key(uint16_t vk, int down) {
                 break;
             }
         }
+    }
+}
+
+static void vw_send_key(uint16_t vk, int down) {
+    vw_send_key_ex(vk, down, 0);
+}
+
+static void vw_release_mod_keys(void) {
+    static const uint16_t mods[] = { VK_LCONTROL, VK_RCONTROL, VK_CONTROL, VK_LMENU, VK_RMENU, VK_MENU };
+    for (size_t i = 0; i < sizeof(mods) / sizeof(mods[0]); i++) {
+        uint8_t b[6];
+        wr_u16le(b, mods[i]); wr_u16le(b + 2, 0); b[4] = 0; b[5] = 0;
+        vw_send_bdk_ex(BD_KIND_KEY_EVENT, 0, b, 6, 1);
     }
 }
 
@@ -1383,11 +1592,11 @@ static void vw_release_held_buttons(int drop_capture) {
 static void vw_place_disconnect_card(void) {
     if (!g_vw.overlay_hwnd || !g_vw.hwnd) return;
     RECT cr; GetClientRect(g_vw.hwnd, &cr);
-    int w = 372, h = 96;
+    int w = 420, h = 116;
     if (w > cr.right - 24) w = cr.right - 24;
     if (h > cr.bottom - 24) h = cr.bottom - 24;
-    if (w < 160) w = 160;
-    if (h < 64) h = 64;
+    if (w < 220) w = 220;
+    if (h < 88) h = 88;
     MoveWindow(g_vw.overlay_hwnd, (cr.right - w) / 2, (cr.bottom - h) / 2, w, h, TRUE);
 }
 
@@ -1398,6 +1607,139 @@ static void vw_show_disconnect_overlay(void) {
     InvalidateRect(g_vw.overlay_hwnd, NULL, FALSE);
     g_vw.hud_visible = 0;
     if (g_vw.hud_hwnd) ShowWindow(g_vw.hud_hwnd, SW_HIDE);
+}
+
+// ============================================================================
+// 5b. LIVE AUDIO PLAYBACK (24 kHz mono IMA-ADPCM -> waveOut ring)
+// ============================================================================
+
+static const int VW_IMA_STEP[89] = {
+    7,8,9,10,11,12,13,14,16,17,19,21,23,25,28,31,34,37,41,45,50,55,60,66,73,80,88,97,107,118,
+    130,143,157,173,190,209,230,253,279,307,337,371,408,449,494,544,598,658,724,796,876,963,
+    1060,1166,1282,1411,1552,1707,1878,2066,2272,2499,2749,3024,3327,3660,4026,4428,4871,5358,
+    5894,6484,7132,7845,8630,9493,10442,11487,12635,13899,15289,16818,18500,20350,22385,24623,
+    27086,29794,32767
+};
+static const int VW_IMA_IDX_TBL[16] = { -1,-1,-1,-1,2,4,6,8,-1,-1,-1,-1,2,4,6,8 };
+
+static void vw_audio_close(void) {
+    EnterCriticalSection(&g_vw.aud_cs);
+    if (g_vw.hwo) {
+        waveOutReset(g_vw.hwo);
+        for (int i = 0; i < AUD_RING_SLOTS; i++) {
+            if (g_vw.aud_ring[i].prepared) {
+                waveOutUnprepareHeader(g_vw.hwo, &g_vw.aud_ring[i].hdr, sizeof(WAVEHDR));
+                g_vw.aud_ring[i].prepared = 0;
+            }
+        }
+        waveOutClose(g_vw.hwo);
+        g_vw.hwo = NULL;
+    }
+    g_vw.aud_next = 0;
+    LeaveCriticalSection(&g_vw.aud_cs);
+}
+
+static void vw_audio_submit_pcm(const int16_t *samples, size_t count) {
+    if (!samples || count == 0 || !g_vw.audio_on) return;
+    EnterCriticalSection(&g_vw.aud_cs);
+    if (!g_vw.audio_on) { LeaveCriticalSection(&g_vw.aud_cs); return; }
+    if (!g_vw.hwo) {
+        WAVEFORMATEX wfx;
+        memset(&wfx, 0, sizeof(wfx));
+        wfx.wFormatTag = WAVE_FORMAT_PCM;
+        wfx.nChannels = 1;
+        wfx.nSamplesPerSec = 24000;
+        wfx.wBitsPerSample = 16;
+        wfx.nBlockAlign = 2;
+        wfx.nAvgBytesPerSec = 48000;
+        if (waveOutOpen(&g_vw.hwo, WAVE_MAPPER, &wfx, 0, 0, CALLBACK_NULL) != MMSYSERR_NOERROR) {
+            g_vw.hwo = NULL;
+            LeaveCriticalSection(&g_vw.aud_cs);
+            return;
+        }
+    }
+    size_t off = 0;
+    while (off < count) {
+        size_t chunk = count - off;
+        if (chunk > AUD_MAX_SAMPLES) chunk = AUD_MAX_SAMPLES;
+        AudSlot *sl = &g_vw.aud_ring[g_vw.aud_next];
+        if (sl->prepared) {
+            if (!(sl->hdr.dwFlags & WHDR_DONE)) {
+                break; // Ring full; drop chunk rather than stalling video decode
+            }
+            waveOutUnprepareHeader(g_vw.hwo, &sl->hdr, sizeof(WAVEHDR));
+            sl->prepared = 0;
+        }
+        memcpy(sl->pcm, samples + off, chunk * sizeof(int16_t));
+        memset(&sl->hdr, 0, sizeof(WAVEHDR));
+        sl->hdr.lpData = (LPSTR)sl->pcm;
+        sl->hdr.dwBufferLength = (DWORD)(chunk * sizeof(int16_t));
+        if (waveOutPrepareHeader(g_vw.hwo, &sl->hdr, sizeof(WAVEHDR)) == MMSYSERR_NOERROR) {
+            if (waveOutWrite(g_vw.hwo, &sl->hdr, sizeof(WAVEHDR)) == MMSYSERR_NOERROR) {
+                sl->prepared = 1;
+                g_vw.aud_next = (g_vw.aud_next + 1) % AUD_RING_SLOTS;
+            } else {
+                waveOutUnprepareHeader(g_vw.hwo, &sl->hdr, sizeof(WAVEHDR));
+                break;
+            }
+        } else {
+            break;
+        }
+        off += chunk;
+    }
+    LeaveCriticalSection(&g_vw.aud_cs);
+}
+
+static inline int16_t vw_ima_step(uint8_t code, int *pred, int *idx) {
+    int step = VW_IMA_STEP[*idx];
+    int diff = step >> 3;
+    if (code & 4u) diff += step;
+    if (code & 2u) diff += step >> 1;
+    if (code & 1u) diff += step >> 2;
+    *pred += (code & 8u) ? -diff : diff;
+    if (*pred > 32767) *pred = 32767;
+    if (*pred < -32768) *pred = -32768;
+    *idx += VW_IMA_IDX_TBL[code & 0x0Fu];
+    if (*idx < 0) *idx = 0;
+    if (*idx > 88) *idx = 88;
+    return (int16_t)*pred;
+}
+
+static void vw_audio_handle_frame(const uint8_t *pl, size_t plen) {
+    if (plen == 0) {
+        // Host reports audio unavailable/disabled
+        InterlockedExchange(&g_vw.audio_on, 0);
+        vw_audio_close();
+        if (IsWindow(g_vw.hwnd)) PostMessageW(g_vw.hwnd, WM_BD_HUD_UPDATE, 0, 0);
+        return;
+    }
+    if (plen <= 4 || pl[0] != 24u || !g_vw.audio_on) return;
+    int pred = (int)(int16_t)rd_u16le(pl + 1);
+    int idx = (int)pl[3];
+    if (idx < 0) idx = 0;
+    if (idx > 88) idx = 88;
+    size_t nbytes = plen - 4u;
+    size_t nsamples = nbytes * 2u;
+    int16_t stack_pcm[2048];
+    int16_t *pcm = nsamples <= 2048u ? stack_pcm : (int16_t *)malloc(nsamples * sizeof(int16_t));
+    if (!pcm) return;
+    for (size_t i = 0; i < nbytes; i++) {
+        uint8_t b = pl[4u + i];
+        pcm[i * 2u]      = vw_ima_step(b & 0x0Fu, &pred, &idx);
+        pcm[i * 2u + 1u] = vw_ima_step((uint8_t)((b >> 4) & 0x0Fu), &pred, &idx);
+    }
+    vw_audio_submit_pcm(pcm, nsamples);
+    if (pcm != stack_pcm) free(pcm);
+}
+
+static void vw_toggle_audio(void) {
+    if (!g_vw.authed) return;
+    LONG next = !InterlockedCompareExchange(&g_vw.audio_on, 0, 0);
+    InterlockedExchange(&g_vw.audio_on, next);
+    uint8_t b = (uint8_t)(next ? 1 : 0);
+    if (!next) vw_audio_close();
+    vw_send_bdk_ex(BD_KIND_SET_AUDIO, 0, &b, 1, 1);
+    if (IsWindow(g_vw.hwnd)) PostMessageW(g_vw.hwnd, WM_BD_HUD_UPDATE, 0, 0);
 }
 
 static void vw_send_ping(void) {
@@ -1439,46 +1781,8 @@ static int      g_fps_cnt    = 0;
 static uint64_t g_dec_sum_us = 0;
 static uint64_t g_dec_cnt    = 0;
 
-static void vw_decode_and_present_h264(uint32_t w, uint32_t h, int is_key, const uint8_t *nal, size_t nlen) {
-    uint64_t t0 = qpc_now_us();
-    EnterCriticalSection(&g_vw.vid_cs);
-    VideoPipeline *v = &g_vw.vid;
-    g_vw.fb_w = w; g_vw.fb_h = h;
-
-    if (vp_init_h264_decoder(v, w, h) != 0) {
-        LeaveCriticalSection(&g_vw.vid_cs);
-        return;
-    }
-
-    // Reuse pooled MF input sample & buffer (zero COM heap churn per frame!).
-    if (!v->in_samp || !v->in_buf || v->in_buf_cap < nlen) {
-        if (v->in_buf)  { IMFMediaBuffer_Release(v->in_buf); v->in_buf = NULL; }
-        if (v->in_samp) { IMFSample_Release(v->in_samp); v->in_samp = NULL; }
-        size_t alloc_cap = nlen < 262144u ? 262144u : (nlen + 65536u);
-        if (SUCCEEDED(MFCreateSample(&v->in_samp)) && SUCCEEDED(MFCreateMemoryBuffer((DWORD)alloc_cap, &v->in_buf))) {
-            IMFSample_AddBuffer(v->in_samp, v->in_buf);
-            v->in_buf_cap = alloc_cap;
-        } else {
-            if (v->in_buf)  { IMFMediaBuffer_Release(v->in_buf); v->in_buf = NULL; }
-            if (v->in_samp) { IMFSample_Release(v->in_samp); v->in_samp = NULL; }
-            v->in_buf_cap = 0;
-        }
-    }
-    if (v->in_samp && v->in_buf) {
-        BYTE *ptr = NULL;
-        if (SUCCEEDED(IMFMediaBuffer_Lock(v->in_buf, &ptr, NULL, NULL))) {
-            memcpy(ptr, nal, nlen);
-            IMFMediaBuffer_Unlock(v->in_buf);
-            IMFMediaBuffer_SetCurrentLength(v->in_buf, (DWORD)nlen);
-            IMFSample_SetSampleTime(v->in_samp, v->pts);
-            IMFSample_SetSampleDuration(v->in_samp, 166667);
-            IMFSample_SetUINT32(v->in_samp, &BD_MFSampleExtension_CleanPoint, is_key ? 1u : 0u);
-            v->pts += 166667;
-            IMFTransform_ProcessInput(v->dec, 0, v->in_samp, 0);
-        }
-    }
-
-    int presented = 0;
+static int vp_drain_outputs(VideoPipeline *v, uint32_t w, uint32_t h, int *presented_io) {
+    int drained = 0;
     for (int iter = 0; iter < 4; iter++) {
         MFT_OUTPUT_STREAM_INFO osi;
         memset(&osi, 0, sizeof(osi));
@@ -1505,6 +1809,7 @@ static void vw_decode_and_present_h264(uint32_t w, uint32_t h, int is_key, const
             if (out_b) IMFMediaBuffer_Release(out_b);
             if (out_s) IMFSample_Release(out_s);
             if (odb.pEvents) IMFCollection_Release(odb.pEvents);
+            vp_clear_zv_cache(v);
             mf_configure_nv12_out(v);
             continue;
         }
@@ -1514,9 +1819,11 @@ static void vw_decode_and_present_h264(uint32_t w, uint32_t h, int is_key, const
             if (odb.pEvents) IMFCollection_Release(odb.pEvents);
             break;
         }
+        drained++;
 
         IMFSample *got_s = odb.pSample;
         IMFMediaBuffer *got_b = NULL;
+        int did_present = 0;
         if (got_s && SUCCEEDED(IMFSample_GetBufferByIndex(got_s, 0, &got_b)) && got_b) {
             RECT cr;
             GetClientRect(g_vw.hwnd, &cr);
@@ -1533,7 +1840,7 @@ static void vw_decode_and_present_h264(uint32_t w, uint32_t h, int is_key, const
                     ID3D11Texture2D_GetDesc(dec_tex, &td);
                     v->video_rc = compute_fit_rect(cw, ch, (int)w, (int)h);
                     vp_resize_swapchain(v, (uint32_t)cw, (uint32_t)ch);
-                    if (vp_ensure_nv12_pipeline(v, td.Width, td.Height) == 0) {
+                    if (vp_ensure_nv12_pipeline(v, td.Width, td.Height) == 0 && v->out_view) {
                         ID3D11VideoProcessorInputView *zv = NULL;
                         int cached = 0;
                         for (int ci = 0; ci < v->zv_count; ci++) {
@@ -1551,6 +1858,7 @@ static void vw_decode_and_present_h264(uint32_t w, uint32_t h, int is_key, const
                             if (SUCCEEDED(ID3D11VideoDevice_CreateVideoProcessorInputView(
                                     v->vdev, (ID3D11Resource *)dec_tex, v->vpenum, &ivd, &zv)) && zv) {
                                 if (v->zv_count < 16) {
+                                    ID3D11Texture2D_AddRef(dec_tex);
                                     v->zv_tex[v->zv_count] = dec_tex;
                                     v->zv_sub[v->zv_count] = sub_idx;
                                     v->zv_view[v->zv_count] = zv;
@@ -1569,8 +1877,8 @@ static void vw_decode_and_present_h264(uint32_t w, uint32_t h, int is_key, const
                             memset(&strm, 0, sizeof(strm));
                             strm.Enable = TRUE;
                             strm.pInputSurface = zv;
-                            ID3D11VideoContext_VideoProcessorBlt(v->vctx, v->vp, v->out_view, 0, 1, &strm);
-                            if (g_vw.smoke_shot[0] && !g_vw.shot_saved && g_vw.frames_total >= 15) {
+                            HRESULT bhr = ID3D11VideoContext_VideoProcessorBlt(v->vctx, v->vp, v->out_view, 0, 1, &strm);
+                            if (SUCCEEDED(bhr) && g_vw.smoke_shot[0] && !g_vw.shot_saved && g_vw.frames_total >= 15) {
                                 ID3D11Texture2D *bb = NULL;
                                 if (SUCCEEDED(IDXGISwapChain_GetBuffer(v->sc, 0, &IID_ID3D11Texture2D, (void **)&bb)) && bb) {
                                     D3D11_TEXTURE2D_DESC bd;
@@ -1602,16 +1910,32 @@ static void vw_decode_and_present_h264(uint32_t w, uint32_t h, int is_key, const
                                     ID3D11Texture2D_Release(bb);
                                 }
                             }
-                            IDXGISwapChain_Present(v->sc, 0, v->allow_tearing ? DXGI_PRESENT_ALLOW_TEARING : 0u);
+                            HRESULT phr = SUCCEEDED(bhr)
+                                ? IDXGISwapChain_Present(v->sc, 0, v->allow_tearing ? DXGI_PRESENT_ALLOW_TEARING : 0u)
+                                : bhr;
                             if (!cached) ID3D11VideoProcessorInputView_Release(zv);
-                            presented = 1;
+                            if (phr == DXGI_ERROR_DEVICE_REMOVED || phr == DXGI_ERROR_DEVICE_RESET) {
+                                ID3D11Texture2D_Release(dec_tex);
+                                IMFDXGIBuffer_Release(dxgi_b);
+                                IMFMediaBuffer_Release(got_b);
+                                if (got_s) IMFSample_Release(got_s);
+                                if (out_b) IMFMediaBuffer_Release(out_b);
+                                if (odb.pEvents) IMFCollection_Release(odb.pEvents);
+                                vp_destroy_dec(v);
+                                vp_init_d3d(v, g_vw.hwnd, (uint32_t)cw, (uint32_t)ch);
+                                return drained;
+                            }
+                            if (SUCCEEDED(phr)) {
+                                did_present = 1;
+                                *presented_io = 1;
+                            }
                         }
                     }
                     ID3D11Texture2D_Release(dec_tex);
                 }
                 IMFDXGIBuffer_Release(dxgi_b);
             }
-            if (!presented) {
+            if (!did_present) {
                 IMFMediaBuffer_Release(got_b);
                 got_b = NULL;
                 if (SUCCEEDED(IMFSample_ConvertToContiguousBuffer(got_s, &got_b)) && got_b) {
@@ -1620,47 +1944,77 @@ static void vw_decode_and_present_h264(uint32_t w, uint32_t h, int is_key, const
                     if (SUCCEEDED(IMFMediaBuffer_Lock(got_b, &nv12, NULL, &cur_len)) && nv12) {
                         uint32_t stride = v->out_stride >= w ? v->out_stride : w;
                         uint32_t ah = v->out_h >= h ? v->out_h : h;
-                        if ((size_t)stride * ah * 3u / 2u > cur_len && (size_t)w * h * 3u / 2u <= cur_len) {
-                            stride = w; ah = h;
+                        size_t need_y = (size_t)stride * (size_t)ah;
+                        size_t uv_rows = (size_t)((h + 1u) / 2u);
+                        int ok_nv12 = (ah > 0 && uv_rows > 0 &&
+                            need_y <= (size_t)cur_len &&
+                            (size_t)stride * (uv_rows - 1u) + w <= (size_t)cur_len - need_y);
+                        if (!ok_nv12) {
+                            size_t tight_y = (size_t)w * (size_t)h;
+                            if (tight_y <= (size_t)cur_len && (size_t)w * uv_rows <= (size_t)cur_len - tight_y) {
+                                stride = w; ah = h;
+                                ok_nv12 = 1;
+                            }
                         }
-                        if (cw > 16 && ch > 16) {
+                        if (ok_nv12 && cw > 16 && ch > 16) {
                             v->video_rc = compute_fit_rect(cw, ch, (int)w, (int)h);
                             if (v->gpu_ready) {
                                 vp_resize_swapchain(v, (uint32_t)cw, (uint32_t)ch);
-                                if (vp_ensure_nv12_pipeline(v, w, h) == 0) {
+                                if (vp_ensure_nv12_pipeline(v, w, h) == 0 && v->out_view) {
+                                    int uploaded = 0;
                                     if (stride == w && ah == h) {
                                         ID3D11DeviceContext_UpdateSubresource(v->ctx, (ID3D11Resource *)v->nv12_tex, 0, NULL, nv12, stride, 0);
+                                        uploaded = 1;
                                     } else {
-                                        size_t pack_sz = (size_t)w * h * 3u / 2u;
+                                        size_t pack_sz = (size_t)w * (size_t)(h + h / 2u);
                                         if (v->bgra_cap < pack_sz) {
                                             uint8_t *nb = (uint8_t *)realloc(v->bgra, pack_sz);
                                             if (nb) { v->bgra = nb; v->bgra_cap = pack_sz; }
                                         }
                                         if (v->bgra) {
+                                            v->has_bgra = 0;
                                             for (uint32_t y = 0; y < h; y++) memcpy(v->bgra + (size_t)y * w, nv12 + (size_t)y * stride, w);
                                             const uint8_t *uvs = nv12 + (size_t)stride * ah;
                                             uint8_t *uvd = v->bgra + (size_t)w * h;
-                                            for (uint32_t y = 0; y < h / 2; y++) memcpy(uvd + (size_t)y * w, uvs + (size_t)y * stride, w);
+                                            for (uint32_t y = 0; y < h / 2u; y++) memcpy(uvd + (size_t)y * w, uvs + (size_t)y * stride, w);
                                             ID3D11DeviceContext_UpdateSubresource(v->ctx, (ID3D11Resource *)v->nv12_tex, 0, NULL, v->bgra, w, 0);
+                                            uploaded = 1;
                                         }
                                     }
-                                    RECT src_r = {0, 0, (LONG)w, (LONG)h};
-                                    RECT out_r = {0, 0, cw, ch};
-                                    ID3D11VideoContext_VideoProcessorSetStreamSourceRect(v->vctx, v->vp, 0, TRUE, &src_r);
-                                    ID3D11VideoContext_VideoProcessorSetStreamDestRect(v->vctx, v->vp, 0, TRUE, &v->video_rc);
-                                    ID3D11VideoContext_VideoProcessorSetOutputTargetRect(v->vctx, v->vp, TRUE, &out_r);
+                                    if (uploaded) {
+                                        RECT src_r = {0, 0, (LONG)w, (LONG)h};
+                                        RECT out_r = {0, 0, cw, ch};
+                                        ID3D11VideoContext_VideoProcessorSetStreamSourceRect(v->vctx, v->vp, 0, TRUE, &src_r);
+                                        ID3D11VideoContext_VideoProcessorSetStreamDestRect(v->vctx, v->vp, 0, TRUE, &v->video_rc);
+                                        ID3D11VideoContext_VideoProcessorSetOutputTargetRect(v->vctx, v->vp, TRUE, &out_r);
 
-                                    D3D11_VIDEO_PROCESSOR_STREAM strm;
-                                    memset(&strm, 0, sizeof(strm));
-                                    strm.Enable = TRUE;
-                                    strm.pInputSurface = v->in_view;
-                                    ID3D11VideoContext_VideoProcessorBlt(v->vctx, v->vp, v->out_view, 0, 1, &strm);
-                                    IDXGISwapChain_Present(v->sc, 0, v->allow_tearing ? DXGI_PRESENT_ALLOW_TEARING : 0u);
-                                    presented = 1;
+                                        D3D11_VIDEO_PROCESSOR_STREAM strm;
+                                        memset(&strm, 0, sizeof(strm));
+                                        strm.Enable = TRUE;
+                                        strm.pInputSurface = v->in_view;
+                                        HRESULT bhr = ID3D11VideoContext_VideoProcessorBlt(v->vctx, v->vp, v->out_view, 0, 1, &strm);
+                                        HRESULT phr = SUCCEEDED(bhr)
+                                            ? IDXGISwapChain_Present(v->sc, 0, v->allow_tearing ? DXGI_PRESENT_ALLOW_TEARING : 0u)
+                                            : bhr;
+                                        if (phr == DXGI_ERROR_DEVICE_REMOVED || phr == DXGI_ERROR_DEVICE_RESET) {
+                                            IMFMediaBuffer_Unlock(got_b);
+                                            IMFMediaBuffer_Release(got_b);
+                                            if (got_s) IMFSample_Release(got_s);
+                                            if (out_b) IMFMediaBuffer_Release(out_b);
+                                            if (odb.pEvents) IMFCollection_Release(odb.pEvents);
+                                            vp_destroy_dec(v);
+                                            vp_init_d3d(v, g_vw.hwnd, (uint32_t)cw, (uint32_t)ch);
+                                            return drained;
+                                        }
+                                        if (SUCCEEDED(phr)) {
+                                            did_present = 1;
+                                            *presented_io = 1;
+                                        }
+                                    }
                                 }
                             }
-                            if (!presented || (g_vw.smoke_shot[0] && !g_vw.shot_saved && g_vw.frames_total >= 10)) {
-                                size_t need_bgra = (size_t)w * h * 4u;
+                            if (!did_present || (g_vw.smoke_shot[0] && !g_vw.shot_saved && g_vw.frames_total >= 10)) {
+                                size_t need_bgra = (size_t)w * (size_t)h * 4u;
                                 if (v->bgra_cap < need_bgra) {
                                     uint8_t *nb = (uint8_t *)realloc(v->bgra, need_bgra);
                                     if (nb) { v->bgra = nb; v->bgra_cap = need_bgra; }
@@ -1672,9 +2026,9 @@ static void vw_decode_and_present_h264(uint32_t w, uint32_t h, int is_key, const
                                         vw_save_bmp(g_vw.smoke_shot, v->bgra, w, h);
                                         g_vw.shot_saved = 1;
                                     }
-                                    if (!presented) {
+                                    if (!did_present) {
                                         InvalidateRect(g_vw.hwnd, NULL, FALSE);
-                                        presented = 1;
+                                        *presented_io = 1;
                                     }
                                 }
                             }
@@ -1689,9 +2043,62 @@ static void vw_decode_and_present_h264(uint32_t w, uint32_t h, int is_key, const
         if (out_b) IMFMediaBuffer_Release(out_b);
         if (odb.pEvents) IMFCollection_Release(odb.pEvents);
     }
+    return drained;
+}
 
-    LeaveCriticalSection(&g_vw.vid_cs);
+static void vw_decode_and_present_h264(uint32_t w, uint32_t h, int is_key, uint8_t codec_byte, const uint8_t *nal, size_t nlen) {
+    if (w < 16u || w > 7680u || h < 16u || h > 4320u || !nal || nlen == 0) return;
+    uint64_t t0 = qpc_now_us();
+    EnterCriticalSection(&g_vw.vid_cs);
+    VideoPipeline *v = &g_vw.vid;
+    g_vw.fb_w = w; g_vw.fb_h = h;
 
+    int is_hevc = v->dec ? v->dec_is_hevc : 0;
+    if (codec_byte == 1u) is_hevc = 1;
+    else if (codec_byte == 0u && (is_key || !v->dec)) {
+        is_hevc = vp_detect_hevc_nal(nal, nlen);
+    }
+    if (vp_init_h264_decoder(v, w, h, is_hevc) != 0) {
+        LeaveCriticalSection(&g_vw.vid_cs);
+        return;
+    }
+
+    // Reuse pooled MF input sample & buffer (zero COM heap churn per frame!).
+    if (!v->in_samp || !v->in_buf || v->in_buf_cap < nlen) {
+        if (v->in_buf)  { IMFMediaBuffer_Release(v->in_buf); v->in_buf = NULL; }
+        if (v->in_samp) { IMFSample_Release(v->in_samp); v->in_samp = NULL; }
+        size_t alloc_cap = nlen < 262144u ? 262144u : (nlen + 65536u);
+        if (SUCCEEDED(MFCreateSample(&v->in_samp)) && SUCCEEDED(MFCreateMemoryBuffer((DWORD)alloc_cap, &v->in_buf))) {
+            IMFSample_AddBuffer(v->in_samp, v->in_buf);
+            v->in_buf_cap = alloc_cap;
+        } else {
+            if (v->in_buf)  { IMFMediaBuffer_Release(v->in_buf); v->in_buf = NULL; }
+            if (v->in_samp) { IMFSample_Release(v->in_samp); v->in_samp = NULL; }
+            v->in_buf_cap = 0;
+        }
+    }
+
+    int presented = 0;
+    if (v->in_samp && v->in_buf) {
+        BYTE *ptr = NULL;
+        if (SUCCEEDED(IMFMediaBuffer_Lock(v->in_buf, &ptr, NULL, NULL))) {
+            memcpy(ptr, nal, nlen);
+            IMFMediaBuffer_Unlock(v->in_buf);
+            IMFMediaBuffer_SetCurrentLength(v->in_buf, (DWORD)nlen);
+            IMFSample_SetSampleTime(v->in_samp, v->pts);
+            IMFSample_SetSampleDuration(v->in_samp, 166667);
+            IMFSample_SetUINT32(v->in_samp, &BD_MFSampleExtension_CleanPoint, is_key ? 1u : 0u);
+            v->pts += 166667;
+            HRESULT ihr = IMFTransform_ProcessInput(v->dec, 0, v->in_samp, 0);
+            if (ihr == MF_E_NOTACCEPTING && v->dec) {
+                vp_drain_outputs(v, w, h, &presented);
+                if (v->dec) IMFTransform_ProcessInput(v->dec, 0, v->in_samp, 0);
+            }
+        }
+    }
+    if (v->dec) vp_drain_outputs(v, w, h, &presented);
+
+    int post_hud = 0;
     if (presented) {
         uint64_t now = qpc_now_us();
         uint64_t dec_us = now - t0;
@@ -1706,24 +2113,356 @@ static void vw_decode_and_present_h264(uint32_t w, uint32_t h, int is_key, const
             g_vw.fps = (LONG)((g_fps_cnt * 1000000ULL) / (now - g_fps_win_us));
             g_fps_cnt = 0;
             g_fps_win_us = now;
-            if (IsWindow(g_vw.hwnd)) PostMessageW(g_vw.hwnd, WM_BD_HUD_UPDATE, 0, 0);
+            post_hud = 1;
         }
     }
+    LeaveCriticalSection(&g_vw.vid_cs);
+    if (post_hud && IsWindow(g_vw.hwnd)) PostMessageW(g_vw.hwnd, WM_BD_HUD_UPDATE, 0, 0);
 }
 
 static void vw_dispatch_bdk_frame(const uint8_t *pkt, size_t len);
+
+static int is_private_or_loopback_host(const char *host) {
+    if (!host || !host[0]) return 0;
+    char clean[196];
+    const char *s = host;
+    size_t len = strlen(s);
+    if (s[0] == '[' && len >= 2 && s[len - 1] == ']') {
+        s++;
+        len -= 2;
+    }
+    if (len == 0 || len >= sizeof(clean)) return 0;
+    memcpy(clean, s, len);
+    clean[len] = '\0';
+    // Strip IPv6 %zone suffix
+    char *pct = strchr(clean, '%');
+    if (pct) *pct = '\0';
+
+    unsigned a = 0, b = 0, c = 0, d = 0;
+    char tail = 0;
+    if (sscanf(clean, "%u.%u.%u.%u%c", &a, &b, &c, &d, &tail) == 4 &&
+        a <= 255 && b <= 255 && c <= 255 && d <= 255) {
+        return (a == 127)
+            || (a == 10)
+            || (a == 192 && b == 168)
+            || (a == 172 && b >= 16 && b <= 31)
+            || (a == 100 && b >= 64 && b <= 127) // Tailscale CGNAT
+            || (a == 169 && b == 254);           // Link-local IPv4
+    }
+
+    struct in6_addr a6;
+    if (inet_pton(AF_INET6, clean, &a6) == 1) {
+        const uint8_t *x = (const uint8_t *)&a6;
+        static const uint8_t lo[16] = {0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1};
+        if (memcmp(x, lo, 16) == 0) return 1;                      // ::1
+        if ((x[0] & 0xFEu) == 0xFCu) return 1;                     // fc00::/7 (incl. Tailscale fd7a::)
+        if (x[0] == 0xFEu && (x[1] & 0xC0u) == 0x80u) return 1;    // fe80::/10 link-local
+        // IPv4-mapped IPv6 ::ffff:a.b.c.d
+        static const uint8_t v4map[12] = {0,0,0,0,0,0,0,0,0,0,0xFF,0xFF};
+        if (memcmp(x, v4map, 12) == 0) {
+            unsigned m0 = x[12], m1 = x[13];
+            return (m0 == 127) || (m0 == 10) || (m0 == 192 && m1 == 168)
+                || (m0 == 172 && m1 >= 16 && m1 <= 31)
+                || (m0 == 100 && m1 >= 64 && m1 <= 127)
+                || (m0 == 169 && m1 == 254);
+        }
+    }
+    return 0;
+}
+
+static void vw_format_winhttp_host(const char *host, wchar_t out[196]) {
+    char chost[196];
+    snprintf(chost, sizeof(chost), (host[0] != '[' && strchr(host, ':')) ? "[%s]" : "%s", host);
+    MultiByteToWideChar(CP_UTF8, 0, chost, -1, out, 196);
+}
+
+static void vw_url_encode(const char *src, char *dst, size_t cap) {
+    static const char HEX[] = "0123456789ABCDEF";
+    size_t o = 0;
+    for (size_t i = 0; src[i] && o + 4 < cap; i++) {
+        unsigned char c = (unsigned char)src[i];
+        if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+            c == '-' || c == '_' || c == '.' || c == '~') {
+            dst[o++] = (char)c;
+        } else {
+            dst[o++] = '%';
+            dst[o++] = HEX[(c >> 4) & 0x0Fu];
+            dst[o++] = HEX[c & 0x0Fu];
+        }
+    }
+    dst[o] = '\0';
+}
+
+static void vw_close_http_handles(void) {
+    EnterCriticalSection(&g_vw.tx_cs);
+    if (g_vw.hWs)      { WinHttpCloseHandle(g_vw.hWs); g_vw.hWs = NULL; }
+    if (g_vw.hConnect) { WinHttpCloseHandle(g_vw.hConnect); g_vw.hConnect = NULL; }
+    if (g_vw.hSession) { WinHttpCloseHandle(g_vw.hSession); g_vw.hSession = NULL; }
+    LeaveCriticalSection(&g_vw.tx_cs);
+}
+
+static void vw_stop_udp(void) {
+    InterlockedExchange(&g_vw.udp_stop, 1);
+    EnterCriticalSection(&g_vw.tx_cs);
+    HANDLE hUdp = g_vw.hUdpThread;
+    g_vw.hUdpThread = NULL;
+    if (g_vw.udp_sock != INVALID_SOCKET) {
+        closesocket(g_vw.udp_sock);
+        g_vw.udp_sock = INVALID_SOCKET;
+    }
+    g_vw.udp_active = 0;
+    g_vw.udp_token = 0;
+    g_vw.udp_dst_len = 0;
+    LeaveCriticalSection(&g_vw.tx_cs);
+    if (hUdp) {
+        WaitForSingleObject(hUdp, INFINITE);
+        CloseHandle(hUdp);
+    }
+    InterlockedExchange(&g_vw.udp_stop, 0);
+}
+
+static void vw_reset_session_state(void) {
+    vw_stop_udp();
+    vw_close_http_handles();
+    vw_audio_close();
+
+    EnterCriticalSection(&g_vw.rx_cs);
+    EnterCriticalSection(&g_vw.tx_cs);
+    gcm_close(&g_vw.gcm);
+    gcm_close(&g_vw.pend_pin);
+    gcm_close(&g_vw.pend_pass);
+    g_vw.has_pend_pin = 0;
+    g_vw.has_pend_pass = 0;
+    g_vw.tx_pkt_seq = 1;
+    g_vw.http_token[0] = '\0';
+    InterlockedExchange(&g_vw.e2ee_on, 0);
+    InterlockedExchange(&g_vw.authed, 0);
+    InterlockedExchange(&g_vw.audio_on, 0);
+    LeaveCriticalSection(&g_vw.tx_cs);
+    LeaveCriticalSection(&g_vw.rx_cs);
+
+    EnterCriticalSection(&g_vw.vid_cs);
+    vp_destroy_dec(&g_vw.vid);
+    LeaveCriticalSection(&g_vw.vid_cs);
+}
+
+// Background drag-and-drop file upload thread (POST /api/upload?name=...&token=...)
+static DWORD WINAPI vw_upload_thread(LPVOID param) {
+    (void)param;
+    for (;;) {
+        wchar_t *path = NULL;
+        EnterCriticalSection(&g_vw.upload_cs);
+        if (!g_vw.running || g_vw.upload_count == 0) {
+            if (g_vw.hUploadThread) {
+                CloseHandle(g_vw.hUploadThread);
+                g_vw.hUploadThread = NULL;
+            }
+            while (g_vw.upload_count > 0) {
+                free(g_vw.upload_q[g_vw.upload_head]);
+                g_vw.upload_q[g_vw.upload_head] = NULL;
+                g_vw.upload_head = (g_vw.upload_head + 1) % UPLOAD_QUEUE_CAP;
+                g_vw.upload_count--;
+            }
+            LeaveCriticalSection(&g_vw.upload_cs);
+            return 0;
+        }
+        path = g_vw.upload_q[g_vw.upload_head];
+        g_vw.upload_q[g_vw.upload_head] = NULL;
+        g_vw.upload_head = (g_vw.upload_head + 1) % UPLOAD_QUEUE_CAP;
+        g_vw.upload_count--;
+        LeaveCriticalSection(&g_vw.upload_cs);
+
+        if (!path) continue;
+        char host[192] = {0}, tok[160] = {0};
+        uint16_t port = 0;
+        int tls = 0;
+        EnterCriticalSection(&g_vw.tx_cs);
+        snprintf(host, sizeof(host), "%s", g_vw.tgt.host);
+        port = g_vw.tgt.port;
+        tls = g_vw.tgt.tls;
+        snprintf(tok, sizeof(tok), "%s", g_vw.http_token);
+        LeaveCriticalSection(&g_vw.tx_cs);
+
+        const wchar_t *base_w = wcsrchr(path, L'\\');
+        const wchar_t *base_s = wcsrchr(path, L'/');
+        if (base_s && (!base_w || base_s > base_w)) base_w = base_s;
+        base_w = base_w ? (base_w + 1) : path;
+        char name_utf8[260] = {0};
+        WideCharToMultiByte(CP_UTF8, 0, base_w, -1, name_utf8, sizeof(name_utf8), NULL, NULL);
+
+        if (!tok[0]) {
+            vw_set_upload_text("Upload failed: no session token");
+            if (IsWindow(g_vw.hwnd)) PostMessageW(g_vw.hwnd, WM_BD_HUD_UPDATE, 0, 0);
+            free(path);
+            continue;
+        }
+
+        HANDLE hf = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, NULL);
+        if (hf == INVALID_HANDLE_VALUE) {
+            char msg[128];
+            snprintf(msg, sizeof(msg), "Upload failed: cannot read %.64s", name_utf8);
+            vw_set_upload_text(msg);
+            if (IsWindow(g_vw.hwnd)) PostMessageW(g_vw.hwnd, WM_BD_HUD_UPDATE, 0, 0);
+            free(path);
+            continue;
+        }
+        LARGE_INTEGER fsz = {0};
+        if (!GetFileSizeEx(hf, &fsz) || fsz.QuadPart < 0 || (uint64_t)fsz.QuadPart > 0xFFFFFFFFULL) {
+            CloseHandle(hf);
+            vw_set_upload_text("Upload failed: invalid or >4GB file");
+            if (IsWindow(g_vw.hwnd)) PostMessageW(g_vw.hwnd, WM_BD_HUD_UPDATE, 0, 0);
+            free(path);
+            continue;
+        }
+        uint64_t total = (uint64_t)fsz.QuadPart;
+
+        char name_enc[780], tok_enc[500], req_path_a[1400];
+        wchar_t whost[196] = {0}, wpath[1400] = {0};
+        vw_url_encode(name_utf8, name_enc, sizeof(name_enc));
+        vw_url_encode(tok, tok_enc, sizeof(tok_enc));
+        snprintf(req_path_a, sizeof(req_path_a), "/api/upload?name=%s&token=%s", name_enc, tok_enc);
+        MultiByteToWideChar(CP_UTF8, 0, req_path_a, -1, wpath, 1400);
+        vw_format_winhttp_host(host, whost);
+
+        int is_direct = is_private_or_loopback_host(host);
+        int is_lan_tls = tls && is_direct;
+        DWORD proxy_mode = is_direct ? WINHTTP_ACCESS_TYPE_NO_PROXY : WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY;
+
+        HINTERNET hSes = WinHttpOpen(L"BloodDesk-Native/3.5", proxy_mode, NULL, NULL, 0);
+        HINTERNET hCon = hSes ? WinHttpConnect(hSes, whost, port, 0) : NULL;
+        HINTERNET hReq = hCon ? WinHttpOpenRequest(hCon, L"POST", wpath, NULL,
+            WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, tls ? WINHTTP_FLAG_SECURE : 0) : NULL;
+        EnterCriticalSection(&g_vw.upload_cs);
+        if (!g_vw.running) {
+            LeaveCriticalSection(&g_vw.upload_cs);
+            if (hReq) WinHttpCloseHandle(hReq);
+            if (hCon) WinHttpCloseHandle(hCon);
+            if (hSes) WinHttpCloseHandle(hSes);
+            CloseHandle(hf);
+            free(path);
+            continue;
+        }
+        g_vw.hUpSession = hSes; g_vw.hUpConnect = hCon; g_vw.hUpReq = hReq;
+        LeaveCriticalSection(&g_vw.upload_cs);
+
+        DWORD http_sc = 0;
+        int ok = 0;
+        if (hSes && hCon && hReq && g_vw.running) {
+            WinHttpSetTimeouts(hSes, 5000, 6000, 15000, 15000);
+            if (is_lan_tls) {
+                DWORD sec_flags = SECURITY_FLAG_IGNORE_UNKNOWN_CA
+                    | SECURITY_FLAG_IGNORE_CERT_CN_INVALID
+                    | SECURITY_FLAG_IGNORE_CERT_DATE_INVALID;
+                WinHttpSetOption(hReq, WINHTTP_OPTION_SECURITY_FLAGS, &sec_flags, sizeof(sec_flags));
+            }
+            if (WinHttpSendRequest(hReq, L"Content-Type: application/octet-stream\r\n", (DWORD)-1L,
+                    WINHTTP_NO_REQUEST_DATA, 0, (DWORD)total, 0)) {
+                uint8_t chunk[65536];
+                uint64_t sent = 0;
+                int last_pct = -1;
+                ok = 1;
+                while (sent < total && g_vw.running) {
+                    DWORD got = 0, wr = 0;
+                    if (!ReadFile(hf, chunk, sizeof(chunk), &got, NULL) || got == 0) { ok = 0; break; }
+                    if (!WinHttpWriteData(hReq, chunk, got, &wr) || wr != got) { ok = 0; break; }
+                    sent += got;
+                    int pct = total > 0 ? (int)((sent * 100ULL) / total) : 100;
+                    if (pct != last_pct) {
+                        last_pct = pct;
+                        char msg[128];
+                        snprintf(msg, sizeof(msg), "Uploading %.48s (%d%%)...", name_utf8, pct);
+                        vw_set_upload_text(msg);
+                        if (IsWindow(g_vw.hwnd)) PostMessageW(g_vw.hwnd, WM_BD_HUD_UPDATE, 0, 0);
+                    }
+                }
+                if (ok && g_vw.running && WinHttpReceiveResponse(hReq, NULL)) {
+                    DWORD sz = sizeof(http_sc);
+                    WinHttpQueryHeaders(hReq, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                        WINHTTP_HEADER_NAME_BY_INDEX, &http_sc, &sz, WINHTTP_NO_HEADER_INDEX);
+                    ok = (http_sc >= 200 && http_sc < 300);
+                } else {
+                    ok = 0;
+                }
+            }
+        }
+        EnterCriticalSection(&g_vw.upload_cs);
+        if (g_vw.hUpReq)     { WinHttpCloseHandle(g_vw.hUpReq); g_vw.hUpReq = NULL; }
+        if (g_vw.hUpConnect) { WinHttpCloseHandle(g_vw.hUpConnect); g_vw.hUpConnect = NULL; }
+        if (g_vw.hUpSession) { WinHttpCloseHandle(g_vw.hUpSession); g_vw.hUpSession = NULL; }
+        LeaveCriticalSection(&g_vw.upload_cs);
+        CloseHandle(hf);
+        free(path);
+
+        char res_msg[128];
+        if (ok) snprintf(res_msg, sizeof(res_msg), "Uploaded %.64s", name_utf8);
+        else if (http_sc > 0) snprintf(res_msg, sizeof(res_msg), "Upload failed (HTTP %lu)", (unsigned long)http_sc);
+        else snprintf(res_msg, sizeof(res_msg), "Upload failed: %.64s", name_utf8);
+        vw_set_upload_text(res_msg);
+        if (IsWindow(g_vw.hwnd)) PostMessageW(g_vw.hwnd, WM_BD_HUD_UPDATE, 0, 0);
+    }
+}
+
+static void vw_enqueue_drop(HDROP hdrop) {
+    UINT count = DragQueryFileW(hdrop, 0xFFFFFFFFu, NULL, 0);
+    int added = 0;
+    EnterCriticalSection(&g_vw.upload_cs);
+    for (UINT i = 0; i < count; i++) {
+        wchar_t path[MAX_PATH];
+        UINT plen = DragQueryFileW(hdrop, i, path, MAX_PATH);
+        if (plen == 0 || plen >= MAX_PATH) continue;
+        DWORD attr = GetFileAttributesW(path);
+        if (attr == INVALID_FILE_ATTRIBUTES || (attr & FILE_ATTRIBUTE_DIRECTORY)) continue;
+        if (g_vw.upload_count >= UPLOAD_QUEUE_CAP) break;
+        wchar_t *copy = (wchar_t *)malloc((size_t)(plen + 1u) * sizeof(wchar_t));
+        if (!copy) break;
+        memcpy(copy, path, (size_t)(plen + 1u) * sizeof(wchar_t));
+        g_vw.upload_q[g_vw.upload_tail] = copy;
+        g_vw.upload_tail = (g_vw.upload_tail + 1) % UPLOAD_QUEUE_CAP;
+        g_vw.upload_count++;
+        added++;
+    }
+    if (added > 0 && !g_vw.hUploadThread && g_vw.running) {
+        g_vw.hUploadThread = CreateThread(NULL, 0, vw_upload_thread, NULL, 0, NULL);
+    }
+    LeaveCriticalSection(&g_vw.upload_cs);
+    DragFinish(hdrop);
+    if (added > 0) {
+        vw_set_upload_text("Starting upload...");
+        if (IsWindow(g_vw.hwnd)) PostMessageW(g_vw.hwnd, WM_BD_HUD_UPDATE, 0, 0);
+    }
+}
+
+static void vw_upload_abort_and_wait(void) {
+    EnterCriticalSection(&g_vw.upload_cs);
+    HANDLE hUp = g_vw.hUploadThread;
+    g_vw.hUploadThread = NULL;
+    if (g_vw.hUpReq)     { WinHttpCloseHandle(g_vw.hUpReq); g_vw.hUpReq = NULL; }
+    if (g_vw.hUpConnect) { WinHttpCloseHandle(g_vw.hUpConnect); g_vw.hUpConnect = NULL; }
+    if (g_vw.hUpSession) { WinHttpCloseHandle(g_vw.hUpSession); g_vw.hUpSession = NULL; }
+    while (g_vw.upload_count > 0) {
+        free(g_vw.upload_q[g_vw.upload_head]);
+        g_vw.upload_q[g_vw.upload_head] = NULL;
+        g_vw.upload_head = (g_vw.upload_head + 1) % UPLOAD_QUEUE_CAP;
+        g_vw.upload_count--;
+    }
+    LeaveCriticalSection(&g_vw.upload_cs);
+    if (hUp) {
+        WaitForSingleObject(hUp, INFINITE);
+        CloseHandle(hUp);
+    }
+}
 
 // Dedicated UDP BDU1 + Cauchy RS-FEC receiver thread (0 ms RTT loss recovery, zero HoL blocking!)
 static DWORD WINAPI vw_udp_thread(LPVOID param) {
     (void)param;
     gf_init();
     SOCKET s = g_vw.udp_sock;
-    if (s == INVALID_SOCKET) return 0;
+    if (s == INVALID_SOCKET || g_vw.udp_dst_len <= 0) return 0;
 
     uint8_t hello[12] = {'B','D','U','1'};
     wr_u32le(hello + 4, g_vw.udp_token);
     hello[8] = 0; // UDP_KIND_HELLO
-    sendto(s, (const char *)hello, 12, 0, (struct sockaddr *)&g_vw.udp_dst, sizeof(g_vw.udp_dst));
+    sendto(s, (const char *)hello, 12, 0, (struct sockaddr *)&g_vw.udp_dst, g_vw.udp_dst_len);
     uint64_t last_hello = qpc_now_us();
 
     uint8_t ack[16] = {'B','D','U','1'};
@@ -1742,17 +2481,17 @@ static DWORD WINAPI vw_udp_thread(LPVOID param) {
     uint16_t loss_pm = 0;
     uint64_t last_kreq = 0;
 
-    while (g_vw.running && shard_slab && ct_buf && pt_buf) {
+    while (g_vw.running && !g_vw.udp_stop && shard_slab && ct_buf && pt_buf) {
         uint64_t now = qpc_now_us();
         if (!g_vw.udp_active && now - last_hello >= 200000ULL) {
-            sendto(s, (const char *)hello, 12, 0, (struct sockaddr *)&g_vw.udp_dst, sizeof(g_vw.udp_dst));
+            sendto(s, (const char *)hello, 12, 0, (struct sockaddr *)&g_vw.udp_dst, g_vw.udp_dst_len);
             last_hello = now;
         }
         int n = recvfrom(s, (char *)rx, sizeof(rx), 0, NULL, NULL);
         if (n >= 28 && rx[0]=='B' && rx[1]=='D' && rx[2]=='U' && rx[3]=='1') {
             uint32_t tok = rd_u32le(rx + 4);
             if (tok == g_vw.udp_token && rx[8] == 1) {
-                g_vw.udp_active = 1;
+                InterlockedExchange(&g_vw.udp_active, 1);
                 uint8_t flags = rx[9], k = rx[10], m = rx[11];
                 uint32_t fid = rd_u32le(rx + 12);
                 uint32_t aseq = rd_u32le(rx + 16);
@@ -1761,14 +2500,21 @@ static DWORD WINAPI vw_udp_thread(LPVOID param) {
                 uint16_t slen = rd_u16le(rx + 26);
 
                 if (fid > last_delivered && k > 0 && k <= 96 && m <= 32 &&
-                    sidx < (uint16_t)(k + m) && slen > 0 && slen <= 1200u && 28 + slen <= n && tlen <= 262000) {
+                    sidx < (uint16_t)(k + m) && slen > 0 && slen <= 1200u &&
+                    (size_t)slen <= (size_t)(n - 28) && tlen > 0 && tlen <= 262000u &&
+                    (uint64_t)k * (uint64_t)slen >= (uint64_t)tlen) {
                     uint32_t sslot = fid & 15u;
                     UdpSlot *sl = &slots[sslot];
                     if (sl->frame_id != fid) {
+                        // Never evict an undecoded newer frame with a late packet from an older frame
+                        if (sl->frame_id > fid && !sl->decoded) continue;
                         memset(sl, 0, sizeof(*sl));
                         sl->frame_id = fid; sl->aead_seq = aseq; sl->total_len = tlen;
                         sl->shard_len = slen; sl->k = k; sl->m = m; sl->flags = flags;
                         sl->first_us = qpc_now_us();
+                    } else if (sl->decoded || sl->k != k || sl->m != m || sl->shard_len != slen ||
+                               sl->total_len != tlen || sl->aead_seq != aseq) {
+                        continue;
                     }
                     if (!sl->shards[sidx]) {
                         uint8_t *dst = shard_slab + ((size_t)sslot * 128u + (size_t)sidx) * 1200u;
@@ -1779,33 +2525,45 @@ static DWORD WINAPI vw_udp_thread(LPVOID param) {
                     }
                     if (!sl->decoded && sl->received >= sl->k) {
                         int got_ct = rs_reconstruct(sl->shards, sl->k, sl->m, sl->shard_len, (int)sl->total_len, ct_buf);
+                        int ok_pkt = 0;
+                        int got_pt = -1;
                         if (got_ct == (int)sl->total_len) {
-                            int got_pt = gcm_open(&g_vw.gcm, sl->aead_seq, ct_buf, (size_t)got_ct, pt_buf);
+                            EnterCriticalSection(&g_vw.rx_cs);
+                            got_pt = gcm_open(&g_vw.gcm, sl->aead_seq, ct_buf, (size_t)got_ct, pt_buf);
+                            LeaveCriticalSection(&g_vw.rx_cs);
                             if (got_pt >= 16 && pt_buf[0]=='B' && pt_buf[1]=='D' && pt_buf[2]=='K' && pt_buf[3]=='1') {
-                                sl->decoded = 1;
-                                wr_u16le(ack + 10, loss_pm);
-                                wr_u32le(ack + 12, fid);
-                                sendto(s, (const char *)ack, 16, 0, (struct sockaddr *)&g_vw.udp_dst, sizeof(g_vw.udp_dst));
+                                ok_pkt = 1;
+                            }
+                        }
+                        if (ok_pkt) {
+                            sl->decoded = 1;
+                            wr_u16le(ack + 10, loss_pm);
+                            wr_u32le(ack + 12, fid);
+                            sendto(s, (const char *)ack, 16, 0, (struct sockaddr *)&g_vw.udp_dst, g_vw.udp_dst_len);
 
-                                win_exp += (uint64_t)(sl->k + sl->m);
-                                win_rec += (uint64_t)(sl->received < (sl->k + sl->m) ? sl->received : (sl->k + sl->m));
-                                if (win_exp >= 200) {
-                                    uint64_t lost = win_exp > win_rec ? win_exp - win_rec : 0;
-                                    loss_pm = (uint16_t)((lost * 1000ULL) / win_exp);
-                                    win_exp = 0; win_rec = 0;
-                                }
-                                last_delivered = fid;
-                                uint32_t plen = rd_u32le(pt_buf + 12);
-                                if (16u + plen <= (uint32_t)got_pt && pt_buf[4] == BD_KIND_H264_FRAME && plen >= 10) {
-                                    uint16_t fw = rd_u16le(pt_buf + 16);
-                                    uint16_t fh = rd_u16le(pt_buf + 18);
-                                    int is_k = (pt_buf[20] & 1) != 0;
-                                    uint32_t nl = rd_u32le(pt_buf + 22);
-                                    if (10u + nl <= plen) {
-                                        vw_decode_and_present_h264(fw, fh, is_k, pt_buf + 26, nl);
-                                    }
+                            win_exp += (uint64_t)(sl->k + sl->m);
+                            win_rec += (uint64_t)(sl->received < (sl->k + sl->m) ? sl->received : (sl->k + sl->m));
+                            if (win_exp >= 200) {
+                                uint64_t lost = win_exp > win_rec ? win_exp - win_rec : 0;
+                                loss_pm = (uint16_t)((lost * 1000ULL) / win_exp);
+                                win_exp = 0; win_rec = 0;
+                            }
+                            last_delivered = fid;
+                            uint32_t plen = rd_u32le(pt_buf + 12);
+                            if ((size_t)plen <= (size_t)(got_pt - 16) && pt_buf[4] == BD_KIND_H264_FRAME && plen >= 10u) {
+                                uint16_t fw = rd_u16le(pt_buf + 16);
+                                uint16_t fh = rd_u16le(pt_buf + 18);
+                                int is_k = (pt_buf[20] & 1) != 0;
+                                uint8_t codec = pt_buf[21];
+                                uint32_t nl = rd_u32le(pt_buf + 22);
+                                if (nl <= plen - 10u && fw >= 16u && fw <= 7680u && fh >= 16u && fh <= 4320u) {
+                                    vw_decode_and_present_h264(fw, fh, is_k, codec, pt_buf + 26, nl);
                                 }
                             }
+                        } else {
+                            sl->decoded = 1;
+                            sl->received = 0;
+                            sl->frame_id = 0;
                         }
                         memset(sl->shards, 0, sizeof(sl->shards));
                     }
@@ -1825,7 +2583,7 @@ static DWORD WINAPI vw_udp_thread(LPVOID param) {
                         uint8_t kreq[12] = {'B','D','U','1'};
                         wr_u32le(kreq + 4, g_vw.udp_token);
                         kreq[8] = 3;
-                        sendto(s, (const char *)kreq, 12, 0, (struct sockaddr *)&g_vw.udp_dst, sizeof(g_vw.udp_dst));
+                        sendto(s, (const char *)kreq, 12, 0, (struct sockaddr *)&g_vw.udp_dst, g_vw.udp_dst_len);
                     }
                 }
             }
@@ -1838,26 +2596,54 @@ static DWORD WINAPI vw_udp_thread(LPVOID param) {
 }
 
 static void vw_start_udp(uint16_t uport, uint32_t utoken) {
-    if (g_vw.tgt.tls || g_vw.hUdpThread || uport == 0 || utoken == 0) return;
+    if ((g_vw.tgt.tls && !is_private_or_loopback_host(g_vw.tgt.host)) ||
+        g_vw.hUdpThread || !g_vw.running || g_vw.udp_stop || uport == 0 || utoken == 0) return;
     struct addrinfo hints, *res = NULL;
     memset(&hints, 0, sizeof(hints));
-    hints.ai_family = AF_INET;
+    hints.ai_family = AF_UNSPEC;
     hints.ai_socktype = SOCK_DGRAM;
     char port_s[16];
     snprintf(port_s, sizeof(port_s), "%u", (unsigned)uport);
     if (getaddrinfo(g_vw.tgt.host, port_s, &hints, &res) != 0 || !res) return;
 
-    SOCKET s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    SOCKET s = socket(res->ai_family, SOCK_DGRAM, IPPROTO_UDP);
     if (s == INVALID_SOCKET) { freeaddrinfo(res); return; }
     int rcv = 2 * 1024 * 1024;
     setsockopt(s, SOL_SOCKET, SO_RCVBUF, (const char *)&rcv, sizeof(rcv));
     DWORD to_ms = 12;
     setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, (const char *)&to_ms, sizeof(to_ms));
-    memcpy(&g_vw.udp_dst, res->ai_addr, sizeof(g_vw.udp_dst));
-    freeaddrinfo(res);
+    EnterCriticalSection(&g_vw.tx_cs);
+    if (!g_vw.running || g_vw.udp_stop || g_vw.hUdpThread || res->ai_addrlen > sizeof(g_vw.udp_dst)) {
+        LeaveCriticalSection(&g_vw.tx_cs);
+        closesocket(s);
+        freeaddrinfo(res);
+        return;
+    }
+    memcpy(&g_vw.udp_dst, res->ai_addr, res->ai_addrlen);
+    g_vw.udp_dst_len = (int)res->ai_addrlen;
     g_vw.udp_sock = s;
     g_vw.udp_token = utoken;
     g_vw.hUdpThread = CreateThread(NULL, 0, vw_udp_thread, NULL, 0, NULL);
+    LeaveCriticalSection(&g_vw.tx_cs);
+    freeaddrinfo(res);
+}
+
+static int vw_open_clipboard_retry(void) {
+    for (int i = 0; i < 10; i++) {
+        if (OpenClipboard(NULL)) return 1;
+        Sleep(5);
+    }
+    return 0;
+}
+
+static int vw_clipboard_is_private(void) {
+    static UINT fmt_ignore = 0, fmt_excl = 0;
+    if (!fmt_ignore) {
+        fmt_ignore = RegisterClipboardFormatW(L"Clipboard Viewer Ignore");
+        fmt_excl = RegisterClipboardFormatW(L"ExcludeClipboardContentFromMonitorProcessing");
+    }
+    return (fmt_ignore && IsClipboardFormatAvailable(fmt_ignore)) ||
+           (fmt_excl && IsClipboardFormatAvailable(fmt_excl));
 }
 
 static void vw_set_local_clipboard(const char *utf8, size_t len) {
@@ -1871,11 +2657,15 @@ static void vw_set_local_clipboard(const char *utf8, size_t len) {
         MultiByteToWideChar(CP_UTF8, 0, utf8, (int)len, wp, wlen);
         wp[wlen] = 0;
         GlobalUnlock(hg);
-        if (OpenClipboard(NULL)) {
+        if (vw_open_clipboard_retry()) {
             EmptyClipboard();
-            SetClipboardData(CF_UNICODETEXT, hg);
+            if (!SetClipboardData(CF_UNICODETEXT, hg)) {
+                CloseClipboard();
+                GlobalFree(hg);
+                return;
+            }
             CloseClipboard();
-            g_vw.last_clip_seq = GetClipboardSequenceNumber();
+            InterlockedExchange(&g_vw.last_clip_seq, (LONG)GetClipboardSequenceNumber());
             return;
         }
     }
@@ -1884,27 +2674,40 @@ static void vw_set_local_clipboard(const char *utf8, size_t len) {
 
 static void vw_push_local_clipboard(void) {
     if (!g_vw.authed) return;
+    if (vw_clipboard_is_private()) return;
     DWORD seq = GetClipboardSequenceNumber();
-    if (seq == g_vw.last_clip_seq) return;
-    g_vw.last_clip_seq = seq;
-    if (!OpenClipboard(NULL)) return;
+    if ((LONG)seq == InterlockedCompareExchange(&g_vw.last_clip_seq, 0, 0)) return;
+    if (!vw_open_clipboard_retry()) return;
     HANDLE h = GetClipboardData(CF_UNICODETEXT);
+    int read_ok = 0;
     if (h) {
         const wchar_t *ws = (const wchar_t *)GlobalLock(h);
         if (ws) {
             int n = WideCharToMultiByte(CP_UTF8, 0, ws, -1, NULL, 0, NULL, NULL);
-            if (n > 1 && n <= 65536) {
+            if (n > 1) {
                 char *buf = (char *)malloc((size_t)n);
                 if (buf) {
-                    WideCharToMultiByte(CP_UTF8, 0, ws, -1, buf, n, NULL, NULL);
-                    vw_send_bdk(BD_KIND_CLIPBOARD, 0, (const uint8_t *)buf, (size_t)(n - 1));
+                    int wr = WideCharToMultiByte(CP_UTF8, 0, ws, -1, buf, n, NULL, NULL);
+                    if (wr > 1) {
+                        size_t send_len = (size_t)(wr - 1);
+                        if (send_len > 1048576u) {
+                            send_len = 1048576u;
+                            // Trim back to UTF-8 character boundary
+                            while (send_len > 0 && (((unsigned char)buf[send_len]) & 0xC0u) == 0x80u) send_len--;
+                        }
+                        if (send_len > 0) vw_send_bdk_ex(BD_KIND_CLIPBOARD, 0, (const uint8_t *)buf, send_len, 1);
+                        read_ok = 1;
+                    }
                     free(buf);
                 }
             }
             GlobalUnlock(h);
         }
+    } else {
+        read_ok = 1;
     }
     CloseClipboard();
+    if (read_ok) InterlockedExchange(&g_vw.last_clip_seq, (LONG)seq);
 }
 
 static void compute_auth_proof(const uint8_t nonce[32], const uint8_t *secret, size_t slen, uint8_t out[32]) {
@@ -1934,15 +2737,16 @@ static void vw_dispatch_bdk_frame(const uint8_t *pkt, size_t len) {
     uint8_t flags = pkt[5];
     uint32_t seq = rd_u32le(pkt + 8);
     uint32_t plen = rd_u32le(pkt + 12);
-    if (16u + plen > len) return;
+    if ((size_t)plen > len - 16u) return;
     const uint8_t *pl = pkt + 16;
 
     // Transparently open AES-256-GCM EncryptedFrame (15)
     uint8_t *dec_buf = NULL;
     if (kind == BD_KIND_ENCRYPTED) {
-        dec_buf = (uint8_t *)malloc(plen + 16);
+        dec_buf = (uint8_t *)malloc((size_t)plen + 16u);
         if (!dec_buf) return;
         int dlen = -1;
+        EnterCriticalSection(&g_vw.rx_cs);
         if (g_vw.gcm.active) {
             dlen = gcm_open(&g_vw.gcm, (uint64_t)seq, pl, plen, dec_buf);
         } else if (g_vw.has_pend_pin) {
@@ -1953,13 +2757,19 @@ static void vw_dispatch_bdk_frame(const uint8_t *pkt, size_t len) {
                 memset(&g_vw.pend_pin, 0, sizeof(g_vw.pend_pin));
                 if (g_vw.has_pend_pass) { gcm_close(&g_vw.pend_pass); g_vw.has_pend_pass = 0; }
                 g_vw.has_pend_pin = 0;
-                g_vw.e2ee_on = 1;
-                g_vw.authed = 1;
+                InterlockedExchange(&g_vw.e2ee_on, 1);
+                InterlockedExchange(&g_vw.authed, 1);
+                InterlockedExchange(&g_vw.disconnected, 0);
                 LeaveCriticalSection(&g_vw.tx_cs);
+                LeaveCriticalSection(&g_vw.rx_cs);
                 // Native PC viewer starts at crisp full-res HD GPU H.264!
                 vw_set_quality(1);
-                g_vw.last_ping_us = qpc_now_us() - 700000ULL; // Trigger first steady-state RTT ping 300 ms after cold NVENC init!
-                if (IsWindow(g_vw.hwnd)) PostMessageW(g_vw.hwnd, WM_BD_HUD_UPDATE, 0, 0);
+                g_vw.last_ping_us = qpc_now_us() - 700000ULL;
+                if (IsWindow(g_vw.hwnd)) {
+                    PostMessageW(g_vw.hwnd, WM_BD_HIDE_OVERLAY, 0, 0);
+                    PostMessageW(g_vw.hwnd, WM_BD_HUD_UPDATE, 0, 0);
+                }
+                goto opened_enc;
             } else if (g_vw.has_pend_pass) {
                 dlen = gcm_open(&g_vw.pend_pass, (uint64_t)seq, pl, plen, dec_buf);
                 if (dlen > 0) {
@@ -1969,15 +2779,23 @@ static void vw_dispatch_bdk_frame(const uint8_t *pkt, size_t len) {
                     gcm_close(&g_vw.pend_pin);
                     g_vw.has_pend_pin = 0;
                     g_vw.has_pend_pass = 0;
-                    g_vw.e2ee_on = 1;
-                    g_vw.authed = 1;
+                    InterlockedExchange(&g_vw.e2ee_on, 1);
+                    InterlockedExchange(&g_vw.authed, 1);
+                    InterlockedExchange(&g_vw.disconnected, 0);
                     LeaveCriticalSection(&g_vw.tx_cs);
+                    LeaveCriticalSection(&g_vw.rx_cs);
                     vw_set_quality(1);
                     vw_send_ping();
-                    if (IsWindow(g_vw.hwnd)) PostMessageW(g_vw.hwnd, WM_BD_HUD_UPDATE, 0, 0);
+                    if (IsWindow(g_vw.hwnd)) {
+                        PostMessageW(g_vw.hwnd, WM_BD_HIDE_OVERLAY, 0, 0);
+                        PostMessageW(g_vw.hwnd, WM_BD_HUD_UPDATE, 0, 0);
+                    }
+                    goto opened_enc;
                 }
             }
         }
+        LeaveCriticalSection(&g_vw.rx_cs);
+opened_enc:
         if (dlen < 16 || dec_buf[0]!='B' || dec_buf[1]!='D' || dec_buf[2]!='K' || dec_buf[3]!='1') {
             free(dec_buf);
             return;
@@ -1986,7 +2804,7 @@ static void vw_dispatch_bdk_frame(const uint8_t *pkt, size_t len) {
         flags = dec_buf[5];
         seq = rd_u32le(dec_buf + 8);
         plen = rd_u32le(dec_buf + 12);
-        if (16u + plen > (size_t)dlen) { free(dec_buf); return; }
+        if ((size_t)plen > (size_t)(dlen - 16)) { free(dec_buf); return; }
         pl = dec_buf + 16;
     }
 
@@ -1997,7 +2815,7 @@ static void vw_dispatch_bdk_frame(const uint8_t *pkt, size_t len) {
                 const uint8_t *host_pk = pl + 32;
                 uint8_t slen = pl[64];
                 char salt[128] = {0};
-                if (slen > 0 && 65u + slen <= plen && slen < sizeof(salt)) {
+                if (slen > 0 && slen <= plen - 65u && slen < sizeof(salt)) {
                     memcpy(salt, pl + 65, slen);
                     salt[slen] = '\0';
                 }
@@ -2012,6 +2830,8 @@ static void vw_dispatch_bdk_frame(const uint8_t *pkt, size_t len) {
                 if (salt[0]) {
                     char pmsg[280];
                     int pn = snprintf(pmsg, sizeof(pmsg), "BDK-PASS-V1:%s:%s", salt, g_vw.tgt.pin);
+                    if (pn < 0) pn = 0;
+                    if ((size_t)pn >= sizeof(pmsg)) pn = (int)sizeof(pmsg) - 1;
                     uint8_t pd[32];
                     bd_sha256((const uint8_t *)pmsg, (size_t)pn, pd);
                     char phex[65];
@@ -2020,6 +2840,7 @@ static void vw_dispatch_bdk_frame(const uint8_t *pkt, size_t len) {
                 }
 
                 uint8_t c2h[32], h2c[32];
+                EnterCriticalSection(&g_vw.rx_cs);
                 derive_v2_keys(shared, host_nonce, pin_proof, c2h, h2c);
                 gcm_close(&g_vw.pend_pin);
                 g_vw.has_pend_pin = (gcm_init(&g_vw.pend_pin, c2h, h2c) == 0);
@@ -2028,6 +2849,7 @@ static void vw_dispatch_bdk_frame(const uint8_t *pkt, size_t len) {
                     gcm_close(&g_vw.pend_pass);
                     g_vw.has_pend_pass = (gcm_init(&g_vw.pend_pass, c2h, h2c) == 0);
                 }
+                LeaveCriticalSection(&g_vw.rx_cs);
 
                 uint8_t proof_pl[96];
                 memcpy(proof_pl, cli_pk, 32);
@@ -2037,20 +2859,35 @@ static void vw_dispatch_bdk_frame(const uint8_t *pkt, size_t len) {
             }
             break;
         case BD_KIND_AUTH_OK:
+            // Host sends http_token in AuthOk payload BEFORE activating E2EE (flags=1) or when plain (flags=0).
+            if (plen > 0 && plen < sizeof(g_vw.http_token)) {
+                EnterCriticalSection(&g_vw.tx_cs);
+                memcpy(g_vw.http_token, pl, plen);
+                g_vw.http_token[plen] = '\0';
+                LeaveCriticalSection(&g_vw.tx_cs);
+            }
             if ((flags & 1) == 0) {
-                g_vw.authed = 1;
+                InterlockedExchange(&g_vw.authed, 1);
+                InterlockedExchange(&g_vw.disconnected, 0);
                 vw_set_quality(1);
                 vw_send_ping();
-                if (IsWindow(g_vw.hwnd)) PostMessageW(g_vw.hwnd, WM_BD_HUD_UPDATE, 0, 0);
+                if (IsWindow(g_vw.hwnd)) {
+                    PostMessageW(g_vw.hwnd, WM_BD_HIDE_OVERLAY, 0, 0);
+                    PostMessageW(g_vw.hwnd, WM_BD_HUD_UPDATE, 0, 0);
+                }
             }
             break;
         case BD_KIND_AUTH_REJECT:
-            snprintf(g_vw.status_text, sizeof(g_vw.status_text), "Auth rejected (invalid PIN or locked)");
+            vw_set_status("Auth rejected (invalid PIN or locked)");
+            InterlockedExchange(&g_vw.auth_rejected, 1);
             if (IsWindow(g_vw.hwnd)) PostMessageW(g_vw.hwnd, WM_BD_STATUS, 0, 0);
-            g_vw.running = 0;
+            vw_close_http_handles();
             break;
         case BD_KIND_MONITOR_INFO:
             if (plen >= 2) { g_vw.mon_count = pl[0]; g_vw.mon_active = pl[1]; }
+            break;
+        case BD_KIND_AUDIO_FRAME:
+            vw_audio_handle_frame(pl, plen);
             break;
         case BD_KIND_UDP_INFO:
             if (plen >= 6) {
@@ -2075,21 +2912,23 @@ static void vw_dispatch_bdk_frame(const uint8_t *pkt, size_t len) {
             break;
         case BD_KIND_JPEG_FRAME:
             if (InterlockedExchange(&g_vw.jpeg_warned, 1) == 0) {
-                snprintf(g_vw.status_text, sizeof(g_vw.status_text),
-                    "This host sends JPEG instead of H.264 (install ffmpeg on Linux or use the web viewer)");
+                vw_set_status("This host sends JPEG instead of H.264 (install ffmpeg on Linux or use the web viewer)");
                 if (IsWindow(g_vw.hwnd)) PostMessageW(g_vw.hwnd, WM_BD_STATUS, 0, 0);
             }
             break;
         case BD_KIND_H264_FRAME:
-            if (plen >= 10) {
+            if (plen >= 10u) {
                 uint8_t ab[4];
                 wr_u32le(ab, seq);
                 vw_send_bdk(BD_KIND_FRAME_ACK, 0, ab, 4);
                 uint16_t fw = rd_u16le(pl);
                 uint16_t fh = rd_u16le(pl + 2);
                 int is_k = (pl[4] & 1) != 0;
+                uint8_t codec = pl[5];
                 uint32_t nl = rd_u32le(pl + 6);
-                if (10u + nl <= plen) vw_decode_and_present_h264(fw, fh, is_k, pl + 10, nl);
+                if (nl <= plen - 10u && fw >= 16u && fw <= 7680u && fh >= 16u && fh <= 4320u) {
+                    vw_decode_and_present_h264(fw, fh, is_k, codec, pl + 10, nl);
+                }
             }
             break;
         default:
@@ -2098,128 +2937,197 @@ static void vw_dispatch_bdk_frame(const uint8_t *pkt, size_t len) {
     if (dec_buf) free(dec_buf);
 }
 
-static int is_private_or_loopback_ipv4(const char *host) {
-    unsigned a = 0, b = 0, c = 0, d = 0;
-    char tail = 0;
-    if (!host || sscanf(host, "%u.%u.%u.%u%c", &a, &b, &c, &d, &tail) != 4) return 0;
-    if (a > 255 || b > 255 || c > 255 || d > 255) return 0;
-    return (a == 127)
-        || (a == 10)
-        || (a == 192 && b == 168)
-        || (a == 172 && b >= 16 && b <= 31)
-        || (a == 100 && b >= 64 && b <= 127); // Tailscale CGNAT
-}
-
 static DWORD WINAPI vw_ws_thread(LPVOID param) {
     (void)param;
     wchar_t whost[196] = {0};
-    char chost[196];
-    // WinHTTP takes an IPv6 address only in brackets.
-    snprintf(chost, sizeof(chost), strchr(g_vw.tgt.host, ':') ? "[%s]" : "%s", g_vw.tgt.host);
-    MultiByteToWideChar(CP_UTF8, 0, chost, -1, whost, 196);
+    vw_format_winhttp_host(g_vw.tgt.host, whost);
 
-    DWORD last_err = 0;
-    DWORD last_http = 0;
-    int is_lan_tls = g_vw.tgt.tls && is_private_or_loopback_ipv4(g_vw.tgt.host);
+    int is_direct = is_private_or_loopback_host(g_vw.tgt.host);
+    int is_lan_tls = g_vw.tgt.tls && is_direct;
+    DWORD proxy_mode = is_direct ? WINHTTP_ACCESS_TYPE_NO_PROXY : WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY;
 
-    g_vw.hSession = WinHttpOpen(L"BloodDesk-Native/3.2", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, NULL, NULL, 0);
-    if (!g_vw.hSession) { last_err = GetLastError(); goto fail; }
-    WinHttpSetTimeouts(g_vw.hSession, 6000, 8000, 10000, 10000);
-    g_vw.hConnect = WinHttpConnect(g_vw.hSession, whost, g_vw.tgt.port, 0);
-    if (!g_vw.hConnect) { last_err = GetLastError(); goto fail; }
+    int retry = 0;
+    const int max_auto_retries = 5;
 
-    // On WAN TLS tunnels, transparently retry transient DNS/502/530 edge-warmup errors (up to 3 attempts).
-    HINTERNET hWs = NULL;
-    int max_tries = (g_vw.tgt.tls && !is_lan_tls) ? 3 : 1;
-    for (int att = 1; att <= max_tries && g_vw.running; att++) {
-        HINTERNET hReq = WinHttpOpenRequest(g_vw.hConnect, L"GET", L"/ws", NULL,
-            WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, g_vw.tgt.tls ? WINHTTP_FLAG_SECURE : 0);
-        if (!hReq) { last_err = GetLastError(); break; }
-        // Accept BloodDesk's self-signed ephemeral LAN TLS 1.3 cert on private/Tailscale/loopback IPs only.
-        // Public domains (*.trycloudflare.com etc.) remain strictly CA-verified.
-        if (is_lan_tls) {
-            DWORD sec_flags = SECURITY_FLAG_IGNORE_UNKNOWN_CA
-                | SECURITY_FLAG_IGNORE_CERT_CN_INVALID
-                | SECURITY_FLAG_IGNORE_CERT_DATE_INVALID;
-            WinHttpSetOption(hReq, WINHTTP_OPTION_SECURITY_FLAGS, &sec_flags, sizeof(sec_flags));
+    while (g_vw.running) {
+        DWORD last_err = 0;
+        DWORD last_http = 0;
+        int was_authed = 0;
+        InterlockedExchange(&g_vw.connecting, 1);
+        InterlockedExchange(&g_vw.disconnected, 0);
+
+        HINTERNET hSes = WinHttpOpen(L"BloodDesk-Native/3.5", proxy_mode, NULL, NULL, 0);
+        HINTERNET hCon = NULL;
+        HINTERNET hWs = NULL;
+        int own_ses = 1, own_con = 1, own_ws = 1;
+        if (!hSes) { last_err = GetLastError(); goto attempt_done; }
+        WinHttpSetTimeouts(hSes, 6000, 8000, 10000, 10000);
+        hCon = WinHttpConnect(hSes, whost, g_vw.tgt.port, 0);
+        if (!hCon) { last_err = GetLastError(); goto attempt_done; }
+
+        EnterCriticalSection(&g_vw.tx_cs);
+        if (!g_vw.running) {
+            LeaveCriticalSection(&g_vw.tx_cs);
+            WinHttpCloseHandle(hCon);
+            WinHttpCloseHandle(hSes);
+            break;
         }
-        WinHttpSetOption(hReq, WINHTTP_OPTION_UPGRADE_TO_WEB_SOCKET, NULL, 0);
-        last_http = 0;
-        if (WinHttpSendRequest(hReq, WINHTTP_NO_ADDITIONAL_HEADERS, 0, NULL, 0, 0, 0) &&
-            WinHttpReceiveResponse(hReq, NULL)) {
-            DWORD sc = 0, sc_sz = sizeof(sc);
-            if (WinHttpQueryHeaders(hReq, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-                                    WINHTTP_HEADER_NAME_BY_INDEX, &sc, &sc_sz, WINHTTP_NO_HEADER_INDEX)) {
-                last_http = sc;
+        g_vw.hSession = hSes; own_ses = 0;
+        g_vw.hConnect = hCon; own_con = 0;
+        LeaveCriticalSection(&g_vw.tx_cs);
+
+        // On WAN TLS tunnels, retry transient DNS/502/530 edge-warmup errors inside the connect attempt.
+        int max_tries = (g_vw.tgt.tls && !is_lan_tls) ? 3 : 1;
+        for (int att = 1; att <= max_tries && g_vw.running; att++) {
+            HINTERNET hReq = WinHttpOpenRequest(hCon, L"GET", L"/ws", NULL,
+                WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, g_vw.tgt.tls ? WINHTTP_FLAG_SECURE : 0);
+            if (!hReq) { last_err = GetLastError(); break; }
+            if (is_lan_tls) {
+                DWORD sec_flags = SECURITY_FLAG_IGNORE_UNKNOWN_CA
+                    | SECURITY_FLAG_IGNORE_CERT_CN_INVALID
+                    | SECURITY_FLAG_IGNORE_CERT_DATE_INVALID;
+                WinHttpSetOption(hReq, WINHTTP_OPTION_SECURITY_FLAGS, &sec_flags, sizeof(sec_flags));
             }
-            if (sc == 101 || sc == 0) {
-                hWs = WinHttpWebSocketCompleteUpgrade(hReq, 0);
-                if (!hWs) last_err = GetLastError();
+            WinHttpSetOption(hReq, WINHTTP_OPTION_UPGRADE_TO_WEB_SOCKET, NULL, 0);
+            last_http = 0;
+            if (WinHttpSendRequest(hReq, WINHTTP_NO_ADDITIONAL_HEADERS, 0, NULL, 0, 0, 0) &&
+                WinHttpReceiveResponse(hReq, NULL)) {
+                DWORD sc = 0, sc_sz = sizeof(sc);
+                if (WinHttpQueryHeaders(hReq, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                                        WINHTTP_HEADER_NAME_BY_INDEX, &sc, &sc_sz, WINHTTP_NO_HEADER_INDEX)) {
+                    last_http = sc;
+                }
+                if (sc == 101) {
+                    hWs = WinHttpWebSocketCompleteUpgrade(hReq, 0);
+                    if (!hWs) last_err = GetLastError();
+                }
+            } else {
+                last_err = GetLastError();
             }
-        } else {
-            last_err = GetLastError();
+            WinHttpCloseHandle(hReq);
+            if (hWs) break;
+            if (last_http == 403 || last_http == 409) break;
+            if (att < max_tries && g_vw.running) Sleep((DWORD)(1200 * att));
         }
-        WinHttpCloseHandle(hReq);
-        if (hWs) break;
-        if (last_http == 403 || last_http == 409) break;
-        if (att < max_tries && g_vw.running) Sleep((DWORD)(1200 * att));
-    }
-    if (!hWs) goto fail;
+        if (!hWs) goto attempt_done;
 
-    EnterCriticalSection(&g_vw.tx_cs);
-    g_vw.hWs = hWs;
-    LeaveCriticalSection(&g_vw.tx_cs);
-
-    snprintf(g_vw.status_text, sizeof(g_vw.status_text), "Authenticating (X25519 + AES-256-GCM)...");
-    if (IsWindow(g_vw.hwnd)) PostMessageW(g_vw.hwnd, WM_BD_STATUS, 0, 0);
-
-    size_t cap = 524288;
-    uint8_t *msg = (uint8_t *)malloc(cap);
-    size_t mlen = 0;
-
-    while (g_vw.running && msg) {
-        if (mlen + 65536 > cap) {
-            if (cap >= 16 * 1024 * 1024) break;
-            cap *= 2;
-            uint8_t *nb = (uint8_t *)realloc(msg, cap);
-            if (!nb) break;
-            msg = nb;
+        EnterCriticalSection(&g_vw.tx_cs);
+        if (!g_vw.running) {
+            LeaveCriticalSection(&g_vw.tx_cs);
+            WinHttpCloseHandle(hWs);
+            goto attempt_done;
         }
-        DWORD got = 0;
-        WINHTTP_WEB_SOCKET_BUFFER_TYPE btype = WINHTTP_WEB_SOCKET_BINARY_MESSAGE_BUFFER_TYPE;
-        DWORD err = WinHttpWebSocketReceive(hWs, msg + mlen, (DWORD)(cap - mlen), &got, &btype);
-        if (err != ERROR_SUCCESS) break;
-        if (btype == WINHTTP_WEB_SOCKET_CLOSE_BUFFER_TYPE) break;
-        mlen += got;
-        if (btype == WINHTTP_WEB_SOCKET_BINARY_MESSAGE_BUFFER_TYPE) {
-            vw_dispatch_bdk_frame(msg, mlen);
-            mlen = 0;
-        } else if (btype == WINHTTP_WEB_SOCKET_UTF8_MESSAGE_BUFFER_TYPE) {
-            mlen = 0;
+        g_vw.hWs = hWs; own_ws = 0;
+        LeaveCriticalSection(&g_vw.tx_cs);
+
+        vw_set_status("Authenticating (X25519 + AES-256-GCM)...");
+        if (IsWindow(g_vw.hwnd)) PostMessageW(g_vw.hwnd, WM_BD_STATUS, 0, 0);
+
+        size_t cap = 524288;
+        uint8_t *msg = (uint8_t *)malloc(cap);
+        size_t mlen = 0;
+
+        while (g_vw.running && msg) {
+            if (mlen + 65536 > cap) {
+                if (cap >= 16 * 1024 * 1024) break;
+                cap *= 2;
+                uint8_t *nb = (uint8_t *)realloc(msg, cap);
+                if (!nb) break;
+                msg = nb;
+            }
+            DWORD got = 0;
+            WINHTTP_WEB_SOCKET_BUFFER_TYPE btype = WINHTTP_WEB_SOCKET_BINARY_MESSAGE_BUFFER_TYPE;
+            DWORD err = WinHttpWebSocketReceive(hWs, msg + mlen, (DWORD)(cap - mlen), &got, &btype);
+            if (err != ERROR_SUCCESS) break;
+            if (btype == WINHTTP_WEB_SOCKET_CLOSE_BUFFER_TYPE) break;
+            mlen += got;
+            if (btype == WINHTTP_WEB_SOCKET_BINARY_MESSAGE_BUFFER_TYPE) {
+                vw_dispatch_bdk_frame(msg, mlen);
+                if (g_vw.authed) was_authed = 1;
+                mlen = 0;
+            } else if (btype == WINHTTP_WEB_SOCKET_UTF8_MESSAGE_BUFFER_TYPE) {
+                mlen = 0;
+            }
         }
-    }
-    free(msg);
-    if (g_vw.running) {
-        snprintf(g_vw.status_text, sizeof(g_vw.status_text), "Disconnected from %s", g_vw.tgt.host);
-        InterlockedExchange(&g_vw.authed, 0);
+        free(msg);
+
+attempt_done:
+        if (own_ws && hWs) WinHttpCloseHandle(hWs);
+        if (own_con && hCon) WinHttpCloseHandle(hCon);
+        if (own_ses && hSes) WinHttpCloseHandle(hSes);
+        InterlockedExchange(&g_vw.connecting, 0);
+        vw_reset_session_state();
+        if (!g_vw.running) break;
+
+        if (was_authed) retry = 0;
+        if (!g_vw.auth_rejected) {
+            char msgbuf[192];
+            if (was_authed) {
+                snprintf(msgbuf, sizeof(msgbuf), "Disconnected from %s", g_vw.tgt.host);
+            } else if (last_http == 409) {
+                snprintf(msgbuf, sizeof(msgbuf), "Another viewer is connected (%s:%u)", g_vw.tgt.host, (unsigned)g_vw.tgt.port);
+            } else if (last_http == 403) {
+                snprintf(msgbuf, sizeof(msgbuf), "Connection rejected (HTTP 403) by %s:%u", g_vw.tgt.host, (unsigned)g_vw.tgt.port);
+            } else if (last_http > 0) {
+                snprintf(msgbuf, sizeof(msgbuf), "Could not connect to %s:%u (HTTP %lu)", g_vw.tgt.host, (unsigned)g_vw.tgt.port, (unsigned long)last_http);
+            } else if (last_err > 0) {
+                snprintf(msgbuf, sizeof(msgbuf), "Could not connect to %s:%u (err %lu)", g_vw.tgt.host, (unsigned)g_vw.tgt.port, (unsigned long)last_err);
+            } else {
+                snprintf(msgbuf, sizeof(msgbuf), "Could not connect to %s:%u", g_vw.tgt.host, (unsigned)g_vw.tgt.port);
+            }
+            vw_set_status(msgbuf);
+        }
+
+        if (g_vw.auth_rejected || retry >= max_auto_retries || last_http == 403 || last_http == 409) {
+            InterlockedExchange(&g_vw.disconnected, 1);
+            InterlockedExchange(&g_vw.running, 0);
+            if (IsWindow(g_vw.hwnd)) PostMessageW(g_vw.hwnd, WM_BD_DISCONNECTED, 0, 0);
+            break;
+        }
+
+        DWORD delay_ms = (retry < 3) ? (DWORD)(1000u << retry) : (retry == 3 ? 8000u : 10000u);
+        retry++;
+        char rbuf[192];
+        snprintf(rbuf, sizeof(rbuf), "Disconnected — retrying in %lus (%d/%d)...",
+            (unsigned long)(delay_ms / 1000u), retry, max_auto_retries);
+        vw_set_status(rbuf);
+        InterlockedExchange(&g_vw.disconnected, 1);
         if (IsWindow(g_vw.hwnd)) PostMessageW(g_vw.hwnd, WM_BD_DISCONNECTED, 0, 0);
-    }
-    return 0;
 
-fail:
-    if (last_http == 409) {
-        snprintf(g_vw.status_text, sizeof(g_vw.status_text), "Another viewer is connected (%s:%u)", g_vw.tgt.host, (unsigned)g_vw.tgt.port);
-    } else if (last_http == 403) {
-        snprintf(g_vw.status_text, sizeof(g_vw.status_text), "Connection rejected (HTTP 403) by %s:%u", g_vw.tgt.host, (unsigned)g_vw.tgt.port);
-    } else if (last_http > 0) {
-        snprintf(g_vw.status_text, sizeof(g_vw.status_text), "Could not connect to %s:%u (HTTP %lu)", g_vw.tgt.host, (unsigned)g_vw.tgt.port, (unsigned long)last_http);
-    } else if (last_err > 0) {
-        snprintf(g_vw.status_text, sizeof(g_vw.status_text), "Could not connect to %s:%u (err %lu)", g_vw.tgt.host, (unsigned)g_vw.tgt.port, (unsigned long)last_err);
-    } else {
-        snprintf(g_vw.status_text, sizeof(g_vw.status_text), "Could not connect to %s:%u", g_vw.tgt.host, (unsigned)g_vw.tgt.port);
+        DWORD wr = WaitForSingleObject(g_vw.reconnect_event, delay_ms);
+        if (!g_vw.running) break;
+        if (wr == WAIT_OBJECT_0) {
+            retry = 0;
+            InterlockedExchange(&g_vw.disconnected, 0);
+            if (IsWindow(g_vw.hwnd)) PostMessageW(g_vw.hwnd, WM_BD_HIDE_OVERLAY, 0, 0);
+        }
     }
-    if (IsWindow(g_vw.hwnd)) PostMessageW(g_vw.hwnd, WM_BD_STATUS, 0, 0);
     return 0;
+}
+
+static void vw_trigger_reconnect(void) {
+    if (g_vw.authed || g_vw.connecting) return;
+    if (g_vw.hRxThread) {
+        if (WaitForSingleObject(g_vw.hRxThread, 0) == WAIT_OBJECT_0) {
+            CloseHandle(g_vw.hRxThread);
+            g_vw.hRxThread = NULL;
+        } else {
+            // Worker is sleeping in backoff wait; wake it immediately
+            InterlockedExchange(&g_vw.auth_rejected, 0);
+            SetEvent(g_vw.reconnect_event);
+            return;
+        }
+    }
+    vw_reset_session_state();
+    InterlockedExchange(&g_vw.disconnected, 0);
+    InterlockedExchange(&g_vw.auth_rejected, 0);
+    InterlockedExchange(&g_vw.running, 1);
+    if (g_vw.overlay_hwnd) ShowWindow(g_vw.overlay_hwnd, SW_HIDE);
+    char msg[192];
+    snprintf(msg, sizeof(msg), "Reconnecting to %s:%u...", g_vw.tgt.host, (unsigned)g_vw.tgt.port);
+    vw_set_status(msg);
+    InvalidateRect(g_vw.hwnd, NULL, FALSE);
+    g_vw.hRxThread = CreateThread(NULL, 0, vw_ws_thread, NULL, 0, NULL);
 }
 
 // ============================================================================
@@ -2263,26 +3171,24 @@ static LRESULT CALLBACK vw_ll_kbd_proc(int code, WPARAM wp, LPARAM lp) {
         int ctrl = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
         int alt  = (GetAsyncKeyState(VK_MENU) & 0x8000) != 0 || ((ks->flags & LLKHF_ALTDOWN) != 0);
 
-        // Local viewer control chords (never swallowed!)
+        // Local viewer control chords (never block inside WH_KEYBOARD_LL!)
         if (down && (vk == VK_F11 || (ctrl && alt && vk == VK_RETURN))) {
             PostMessageW(g_vw.hwnd, WM_COMMAND, 9001, 0);
             return 1;
         }
         if (down && ctrl && alt && vk == VK_HOME) {
-            g_vw.grab_keys = !g_vw.grab_keys;
-            if (!g_vw.grab_keys) vw_release_held_keys();
-            PostMessageW(g_vw.hwnd, WM_BD_HUD_UPDATE, 0, 0);
+            PostMessageW(g_vw.hwnd, WM_BD_TOGGLE_GRAB, 0, 0);
             return 1;
         }
 
-        // Intercept system-reserved shortcuts when global grab is active and route to remote PC
+        // Intercept system-reserved shortcuts when global grab is active and route to UI/TX thread
         if (g_vw.grab_keys) {
             int is_sys = (vk == VK_LWIN || vk == VK_RWIN) ||
                          (alt && (vk == VK_TAB || vk == VK_F4 || vk == VK_ESCAPE || vk == VK_SPACE)) ||
                          (ctrl && vk == VK_ESCAPE) ||
                          (vk == VK_SNAPSHOT);
             if (is_sys) {
-                vw_send_key(vk, down);
+                PostMessageW(g_vw.hwnd, WM_BD_LL_KEY, (WPARAM)vk, (LPARAM)down);
                 return 1;
             }
         }
@@ -2291,28 +3197,40 @@ static LRESULT CALLBACK vw_ll_kbd_proc(int code, WPARAM wp, LPARAM lp) {
 }
 
 static void vw_update_title(void) {
-    wchar_t title[256];
+    wchar_t title[320];
     const wchar_t *tr = g_vw.udp_active ? L"UDP+FEC" : (g_vw.tgt.tls ? L"TLS 1.3" : L"WS");
     const wchar_t *gr = g_vw.grab_keys ? L"Keys: Remote" : L"Keys: Local";
     const wchar_t *gpu = g_vw.vid.gpu_ready ? L"D3D11" : L"SW";
     wchar_t wh[128] = {0};
     MultiByteToWideChar(CP_UTF8, 0, g_vw.tgt.host, -1, wh, 128);
+    char st_buf[192], up_buf[128];
+    vw_get_status(st_buf, sizeof(st_buf));
+    vw_get_upload_text(up_buf, sizeof(up_buf));
+    wchar_t wup[128] = {0};
+    if (up_buf[0]) MultiByteToWideChar(CP_UTF8, 0, up_buf, -1, wup, 128);
+
     if (g_vw.jpeg_warned && g_vw.frames_total == 0) {
         wchar_t wmsg[192] = {0};
-        MultiByteToWideChar(CP_UTF8, 0, g_vw.status_text, -1, wmsg, 192);
-        _snwprintf(title, 256, L"BloodDesk — %ls", wmsg);
+        MultiByteToWideChar(CP_UTF8, 0, st_buf, -1, wmsg, 192);
+        _snwprintf(title, 320, L"BloodDesk — %ls", wmsg);
     } else if (g_vw.authed) {
-        _snwprintf(title, 256, L"BloodDesk — %ls · %ld FPS · %ld ms · %ls · %ls · %ls (F11 Full · Ctrl+Alt+Home Grab)",
-            wh, g_vw.fps, g_vw.rtt_ms, tr, gpu, gr);
-    } else if (g_vw.frames_total > 0 && g_vw.status_text[0]) {
-        wchar_t st[160] = {0};
-        MultiByteToWideChar(CP_UTF8, 0, g_vw.status_text, -1, st, 160);
-        _snwprintf(title, 256, L"BloodDesk — %ls", st);
+        if (wup[0]) {
+            _snwprintf(title, 320, L"BloodDesk — %ls · %ld FPS · %ld ms · %ls · %ls · %ls · %ls",
+                wh, g_vw.fps, g_vw.rtt_ms, tr, gpu, gr, wup);
+        } else {
+            _snwprintf(title, 320, L"BloodDesk — %ls · %ld FPS · %ld ms · %ls · %ls · %ls (F11 Full · Ctrl+Alt+Home Grab)",
+                wh, g_vw.fps, g_vw.rtt_ms, tr, gpu, gr);
+        }
+    } else if (st_buf[0]) {
+        wchar_t st[192] = {0};
+        MultiByteToWideChar(CP_UTF8, 0, st_buf, -1, st, 192);
+        _snwprintf(title, 320, L"BloodDesk — %ls", st);
     } else {
-        _snwprintf(title, 256, L"BloodDesk Viewer — %ls", wh);
+        _snwprintf(title, 320, L"BloodDesk Viewer — %ls", wh);
     }
     SetWindowTextW(g_vw.hwnd, title);
     if (g_vw.hud_hwnd && IsWindowVisible(g_vw.hud_hwnd)) InvalidateRect(g_vw.hud_hwnd, NULL, FALSE);
+    if (g_vw.overlay_hwnd && IsWindowVisible(g_vw.overlay_hwnd)) InvalidateRect(g_vw.overlay_hwnd, NULL, FALSE);
 }
 
 static void vw_map_mouse(int x, int y, uint16_t *rx, uint16_t *ry) {
@@ -2326,6 +3244,24 @@ static void vw_map_mouse(int x, int y, uint16_t *rx, uint16_t *ry) {
     *rx = (uint16_t)(((uint64_t)cx * g_vw.fb_w) / (uint64_t)rw);
     *ry = (uint16_t)(((uint64_t)cy * g_vw.fb_h) / (uint64_t)rh);
 }
+
+static void vw_send_mouse_pos(uint16_t rx, uint16_t ry) {
+    if (!g_vw.authed || g_vw.fb_w == 0 || g_vw.fb_h == 0) return;
+    uint8_t b[8];
+    wr_u16le(b, rx); wr_u16le(b + 2, ry);
+    wr_u16le(b + 4, (uint16_t)g_vw.fb_w); wr_u16le(b + 6, (uint16_t)g_vw.fb_h);
+    vw_send_bdk(BD_KIND_MOUSE_MOVE, 0, b, 8);
+    g_vw.last_mx = rx;
+    g_vw.last_my = ry;
+    g_vw.mmove_dirty = 0;
+    g_vw.last_mmove_us = qpc_now_us();
+}
+
+static void vw_flush_mouse_move(void) {
+    if (g_vw.mmove_dirty) vw_send_mouse_pos(g_vw.pend_mx, g_vw.pend_my);
+}
+
+static const int HUD_BTN_W[7] = { 48, 38, 38, 44, 46, 48, 32 };
 
 // Slim auto-hiding 32px Obsidian Darkroom HUD overlay at top edge
 static LRESULT CALLBACK hud_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -2355,28 +3291,46 @@ static LRESULT CALLBACK hud_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         SelectObject(hdc, ob);
         DeleteObject(dot);
 
-        wchar_t info[192];
-        _snwprintf(info, 192, L"%ld FPS · %ld ms · %.1f ms dec · %ls · %ls · E2EE",
-            g_vw.fps, g_vw.rtt_ms, (double)g_vw.avg_dec_us / 1000.0,
-            g_vw.udp_active ? L"UDP+FEC" : (g_vw.tgt.tls ? L"TLS 1.3" : L"WS"),
-            g_vw.vid.gpu_ready ? L"D3D11" : L"SW");
+        const wchar_t *sec_lbl = g_vw.e2ee_on ? L"E2EE" : (g_vw.tgt.tls ? L"TLS" : L"Plain");
+        char up_buf[128];
+        vw_get_upload_text(up_buf, sizeof(up_buf));
+        wchar_t wup[128] = {0};
+        if (up_buf[0]) MultiByteToWideChar(CP_UTF8, 0, up_buf, -1, wup, 128);
+        wchar_t info[256];
+        if (wup[0]) {
+            _snwprintf(info, 256, L"%ld FPS · %ld ms · %.1f ms dec · %ls · %ls · %ls · %ls",
+                g_vw.fps, g_vw.rtt_ms, (double)g_vw.avg_dec_us / 1000.0,
+                g_vw.udp_active ? L"UDP+FEC" : (g_vw.tgt.tls ? L"TLS 1.3" : L"WS"),
+                g_vw.vid.gpu_ready ? L"D3D11" : L"SW", sec_lbl, wup);
+        } else {
+            _snwprintf(info, 256, L"%ld FPS · %ld ms · %.1f ms dec · %ls · %ls · %ls",
+                g_vw.fps, g_vw.rtt_ms, (double)g_vw.avg_dec_us / 1000.0,
+                g_vw.udp_active ? L"UDP+FEC" : (g_vw.tgt.tls ? L"TLS 1.3" : L"WS"),
+                g_vw.vid.gpu_ready ? L"D3D11" : L"SW", sec_lbl);
+        }
         SetTextColor(hdc, RGB(238, 240, 245));
-        RECT tr = {28, 0, rc.right - 290, rc.bottom};
+        RECT tr = {28, 0, rc.right - 350, rc.bottom};
         DrawTextW(hdc, info, -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 
-        // Right-aligned compact tactile pills: [HD] [4G] [Mon] [Full] [Grab] [X]
-        const wchar_t *labels[6] = { L"HD", L"4G", L"Mon", g_vw.fullscreen ? L"Win" : L"Full",
-                                     g_vw.grab_keys ? L"Grab" : L"Free", L"×" };
-        int bw[6] = { 38, 38, 44, 46, 48, 32 };
+        // Right-aligned compact tactile pills: [Audio] [HD] [4G] [Mon] [Full] [Grab] [×]
+        const wchar_t *labels[7] = {
+            L"Audio", L"HD", L"4G", L"Mon",
+            g_vw.fullscreen ? L"Win" : L"Full",
+            g_vw.grab_keys ? L"Grab" : L"Free",
+            L"×"
+        };
         int x = rc.right - 10;
         SelectObject(hdc, g_vw.f_ui);
-        for (int i = 5; i >= 0; i--) {
-            x -= bw[i];
-            int active = (i == 0 && g_vw.quality == 1) || (i == 1 && g_vw.quality == 2) ||
-                         (i == 3 && g_vw.fullscreen) || (i == 4 && g_vw.grab_keys);
-            COLORREF fill = (i == 5) ? RGB(175, 22, 52) : (active ? RGB(217, 20, 58) : RGB(26, 28, 38));
+        for (int i = 6; i >= 0; i--) {
+            x -= HUD_BTN_W[i];
+            int active = (i == 0 && g_vw.audio_on) ||
+                         (i == 1 && g_vw.quality == 1) ||
+                         (i == 2 && g_vw.quality == 2) ||
+                         (i == 4 && g_vw.fullscreen) ||
+                         (i == 5 && g_vw.grab_keys);
+            COLORREF fill = (i == 6) ? RGB(175, 22, 52) : (active ? RGB(217, 20, 58) : RGB(26, 28, 38));
             HBRUSH br = CreateSolidBrush(fill);
-            RECT br_rc = { x, 5, x + bw[i], rc.bottom - 5 };
+            RECT br_rc = { x, 5, x + HUD_BTN_W[i], rc.bottom - 5 };
             FillRect(hdc, &br_rc, br);
             DeleteObject(br);
             SetTextColor(hdc, RGB(245, 246, 250));
@@ -2390,17 +3344,21 @@ static LRESULT CALLBACK hud_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     if (msg == WM_LBUTTONUP) {
         RECT rc; GetClientRect(hwnd, &rc);
         int mx = GET_X_LPARAM(lp);
-        int bw[6] = { 38, 38, 44, 46, 48, 32 };
         int x = rc.right - 10;
-        for (int i = 5; i >= 0; i--) {
-            x -= bw[i];
-            if (mx >= x && mx <= x + bw[i]) {
-                if (i == 0) vw_set_quality(1);
-                else if (i == 1) vw_set_quality(2);
-                else if (i == 2) { uint8_t m = 255; vw_send_bdk(BD_KIND_SWITCH_MONITOR, 0, &m, 1); }
-                else if (i == 3) vw_toggle_fullscreen();
-                else if (i == 4) { g_vw.grab_keys = !g_vw.grab_keys; if (!g_vw.grab_keys) vw_release_held_keys(); vw_update_title(); }
-                else if (i == 5) PostMessageW(g_vw.hwnd, WM_CLOSE, 0, 0);
+        for (int i = 6; i >= 0; i--) {
+            x -= HUD_BTN_W[i];
+            if (mx >= x && mx <= x + HUD_BTN_W[i]) {
+                if (i == 0) vw_toggle_audio();
+                else if (i == 1) vw_set_quality(1);
+                else if (i == 2) vw_set_quality(2);
+                else if (i == 3) { uint8_t m = 255; vw_send_bdk(BD_KIND_SWITCH_MONITOR, 0, &m, 1); }
+                else if (i == 4) vw_toggle_fullscreen();
+                else if (i == 5) {
+                    g_vw.grab_keys = !g_vw.grab_keys;
+                    if (!g_vw.grab_keys) { vw_release_held_keys(); vw_release_mod_keys(); }
+                    vw_update_title();
+                }
+                else if (i == 6) PostMessageW(g_vw.hwnd, WM_CLOSE, 0, 0);
                 InvalidateRect(hwnd, NULL, FALSE);
                 break;
             }
@@ -2411,8 +3369,57 @@ static LRESULT CALLBACK hud_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     return DefWindowProcW(hwnd, msg, wp, lp);
 }
 
+static void ov_get_buttons(const RECT *rc, RECT *rc_reconn, RECT *rc_close) {
+    rc_close->right = rc->right - 16;
+    rc_close->left = rc_close->right - 76;
+    rc_close->bottom = rc->bottom - 14;
+    rc_close->top = rc_close->bottom - 28;
+    rc_reconn->right = rc_close->left - 10;
+    rc_reconn->left = rc_reconn->right - 104;
+    rc_reconn->top = rc_close->top;
+    rc_reconn->bottom = rc_close->bottom;
+}
+
+static int ov_hit(const RECT *rc, int x, int y) {
+    RECT r1, r2;
+    POINT pt = { x, y };
+    ov_get_buttons(rc, &r1, &r2);
+    if (PtInRect(&r1, pt)) return 1;
+    if (PtInRect(&r2, pt)) return 2;
+    return 0;
+}
+
 static LRESULT CALLBACK overlay_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     if (msg == WM_ERASEBKGND) return 1;
+    if (msg == WM_MOUSEMOVE) {
+        if (!g_vw.ov_tracking) {
+            TRACKMOUSEEVENT tme = { sizeof(tme), TME_LEAVE, hwnd, 0 };
+            if (TrackMouseEvent(&tme)) g_vw.ov_tracking = 1;
+        }
+        RECT rc; GetClientRect(hwnd, &rc);
+        int h = ov_hit(&rc, GET_X_LPARAM(lp), GET_Y_LPARAM(lp));
+        if (h != g_vw.ov_hover) { g_vw.ov_hover = h; InvalidateRect(hwnd, NULL, FALSE); }
+        return 0;
+    }
+    if (msg == WM_MOUSELEAVE) {
+        g_vw.ov_tracking = 0;
+        if (g_vw.ov_hover != 0) { g_vw.ov_hover = 0; InvalidateRect(hwnd, NULL, FALSE); }
+        return 0;
+    }
+    if (msg == WM_SETCURSOR) {
+        if (LOWORD(lp) == HTCLIENT && g_vw.ov_hover != 0) {
+            SetCursor(LoadCursorA(NULL, IDC_HAND));
+            return TRUE;
+        }
+        return DefWindowProcW(hwnd, msg, wp, lp);
+    }
+    if (msg == WM_LBUTTONUP) {
+        RECT rc; GetClientRect(hwnd, &rc);
+        int h = ov_hit(&rc, GET_X_LPARAM(lp), GET_Y_LPARAM(lp));
+        if (h == 1) vw_trigger_reconnect();
+        else if (h == 2) PostMessageW(g_vw.hwnd, WM_CLOSE, 0, 0);
+        return 0;
+    }
     if (msg == WM_PAINT) {
         PAINTSTRUCT ps;
         HDC hdc = BeginPaint(hwnd, &ps);
@@ -2438,15 +3445,31 @@ static LRESULT CALLBACK overlay_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
         SetBkMode(hdc, TRANSPARENT);
         HGDIOBJ of = SelectObject(hdc, g_vw.f_ui);
         SetTextColor(hdc, RGB(238, 240, 245));
-        RECT title = { 20, 16, rc.right - 16, 40 };
+        RECT title = { 20, 12, rc.right - 16, 36 };
         DrawTextW(hdc, L"Disconnected", -1, &title, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
         SelectObject(hdc, g_vw.f_mono);
         SetTextColor(hdc, RGB(155, 159, 171));
-        wchar_t host[128] = {0};
-        MultiByteToWideChar(CP_UTF8, 0, g_vw.tgt.host, -1, host, 128);
-        RECT sub = { 20, 44, rc.right - 16, 76 };
-        DrawTextW(hdc, host, -1, &sub, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        char st_buf[192];
+        vw_get_status(st_buf, sizeof(st_buf));
+        wchar_t wsub[192] = {0};
+        if (st_buf[0]) MultiByteToWideChar(CP_UTF8, 0, st_buf, -1, wsub, 192);
+        else MultiByteToWideChar(CP_UTF8, 0, g_vw.tgt.host, -1, wsub, 192);
+        RECT sub = { 20, 38, rc.right - 16, 66 };
+        DrawTextW(hdc, wsub, -1, &sub, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+
+        RECT r_rec, r_cls;
+        ov_get_buttons(&rc, &r_rec, &r_cls);
+        SelectObject(hdc, g_vw.f_ui);
+        HBRUSH br1 = CreateSolidBrush(g_vw.ov_hover == 1 ? RGB(236, 34, 73) : RGB(217, 20, 58));
+        FillRect(hdc, &r_rec, br1); DeleteObject(br1);
+        SetTextColor(hdc, RGB(255, 255, 255));
+        DrawTextW(hdc, L"Reconnect", -1, &r_rec, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+
+        HBRUSH br2 = CreateSolidBrush(g_vw.ov_hover == 2 ? RGB(42, 45, 58) : RGB(26, 28, 38));
+        FillRect(hdc, &r_cls, br2); DeleteObject(br2);
+        SetTextColor(hdc, RGB(230, 232, 240));
+        DrawTextW(hdc, L"Close", -1, &r_cls, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 
         SelectObject(hdc, of);
         EndPaint(hwnd, &ps);
@@ -2488,8 +3511,10 @@ static LRESULT CALLBACK viewer_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
                 SetBkMode(hdc, TRANSPARENT);
                 SetTextColor(hdc, RGB(200, 204, 214));
                 HGDIOBJ of = SelectObject(hdc, g_vw.f_ui);
+                char st_buf[192];
+                vw_get_status(st_buf, sizeof(st_buf));
                 wchar_t wmsg[192] = {0};
-                MultiByteToWideChar(CP_UTF8, 0, g_vw.status_text, -1, wmsg, 192);
+                MultiByteToWideChar(CP_UTF8, 0, st_buf, -1, wmsg, 192);
                 DrawTextW(hdc, wmsg, -1, &cr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
                 SelectObject(hdc, of);
             }
@@ -2497,6 +3522,9 @@ static LRESULT CALLBACK viewer_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
             EndPaint(hwnd, &ps);
             return 0;
         }
+        case WM_DROPFILES:
+            vw_enqueue_drop((HDROP)wp);
+            return 0;
         case WM_SIZE: {
             int cw = LOWORD(lp), ch = HIWORD(lp);
             if (g_vw.hud_hwnd && cw > 0) MoveWindow(g_vw.hud_hwnd, 0, 0, cw, 32, TRUE);
@@ -2513,6 +3541,21 @@ static LRESULT CALLBACK viewer_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
         case WM_COMMAND:
             if (LOWORD(wp) == 9001) { vw_toggle_fullscreen(); return 0; }
             break;
+        case WM_BD_LL_KEY:
+            if (g_vw.authed) vw_send_key((uint16_t)wp, (int)lp);
+            return 0;
+        case WM_BD_TOGGLE_GRAB:
+            g_vw.grab_keys = !g_vw.grab_keys;
+            if (!g_vw.grab_keys) {
+                vw_release_held_keys();
+                vw_release_mod_keys();
+            }
+            vw_update_title();
+            return 0;
+        case WM_BD_HIDE_OVERLAY:
+            if (g_vw.overlay_hwnd) ShowWindow(g_vw.overlay_hwnd, SW_HIDE);
+            InvalidateRect(hwnd, NULL, FALSE);
+            return 0;
         case WM_ACTIVATE:
             if (LOWORD(wp) == WA_INACTIVE) {
                 vw_release_held_keys();
@@ -2520,8 +3563,6 @@ static LRESULT CALLBACK viewer_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
             } else vw_push_local_clipboard();
             return 0;
         case WM_CAPTURECHANGED:
-            // Capture was taken away (Alt+Tab, another window, ReleaseCapture).
-            // The matching button-up will not arrive, so release any held buttons.
             if ((HWND)lp != hwnd) vw_release_held_buttons(0);
             return 0;
         case WM_MOUSEMOVE: {
@@ -2534,10 +3575,16 @@ static LRESULT CALLBACK viewer_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
             if (g_vw.authed && g_vw.fb_w > 0 && g_vw.fb_h > 0) {
                 uint16_t rx, ry;
                 vw_map_mouse(x, y, &rx, &ry);
-                uint8_t b[8];
-                wr_u16le(b, rx); wr_u16le(b + 2, ry);
-                wr_u16le(b + 4, (uint16_t)g_vw.fb_w); wr_u16le(b + 6, (uint16_t)g_vw.fb_h);
-                vw_send_bdk(BD_KIND_MOUSE_MOVE, 0, b, 8);
+                if (rx != g_vw.last_mx || ry != g_vw.last_my || g_vw.mmove_dirty) {
+                    uint64_t now = qpc_now_us();
+                    if (now - g_vw.last_mmove_us >= 2500ULL) {
+                        vw_send_mouse_pos(rx, ry);
+                    } else {
+                        g_vw.pend_mx = rx;
+                        g_vw.pend_my = ry;
+                        g_vw.mmove_dirty = 1;
+                    }
+                }
             }
             return 0;
         }
@@ -2545,6 +3592,9 @@ static LRESULT CALLBACK viewer_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
         case WM_RBUTTONDOWN: case WM_RBUTTONUP:
         case WM_MBUTTONDOWN: case WM_MBUTTONUP: {
             if (!g_vw.authed) return 0;
+            uint16_t rx, ry;
+            vw_map_mouse(GET_X_LPARAM(lp), GET_Y_LPARAM(lp), &rx, &ry);
+            vw_send_mouse_pos(rx, ry);
             uint8_t btn = (msg == WM_RBUTTONDOWN || msg == WM_RBUTTONUP) ? 1 :
                           (msg == WM_MBUTTONDOWN || msg == WM_MBUTTONUP) ? 2 : 0;
             uint8_t dn  = (msg == WM_LBUTTONDOWN || msg == WM_RBUTTONDOWN || msg == WM_MBUTTONDOWN) ? 1 : 0;
@@ -2568,12 +3618,38 @@ static LRESULT CALLBACK viewer_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
                 vw_send_bdk(BD_KIND_MOUSE_WHEEL, 0, b, 4);
             }
             return 0;
+        case WM_SYSCHAR:
+            if (g_vw.authed) return 0;
+            break;
         case WM_KEYDOWN: case WM_SYSKEYDOWN:
         case WM_KEYUP:   case WM_SYSKEYUP: {
-            if (!g_vw.authed) return 0;
             int down = (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN);
             uint16_t vk = (uint16_t)wp;
-            if (down && vk == 'V' && (GetKeyState(VK_CONTROL) & 0x8000)) vw_push_local_clipboard();
+            int ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+            int alt  = (GetKeyState(VK_MENU) & 0x8000) != 0;
+            if (down && !g_vw.authed && g_vw.disconnected && (vk == VK_RETURN || vk == 'R')) {
+                vw_trigger_reconnect();
+                return 0;
+            }
+            if (down && (vk == VK_F11 || (ctrl && alt && vk == VK_RETURN))) {
+                vw_toggle_fullscreen();
+                return 0;
+            }
+            if (down && ctrl && alt && vk == VK_HOME) {
+                g_vw.grab_keys = !g_vw.grab_keys;
+                if (!g_vw.grab_keys) {
+                    vw_release_held_keys();
+                    vw_release_mod_keys();
+                }
+                vw_update_title();
+                return 0;
+            }
+            if (!g_vw.authed) return 0;
+            if (down && vk == 'V' && ctrl) {
+                vw_push_local_clipboard();
+                vw_send_key_ex(vk, down, 1);
+                return 0;
+            }
             vw_send_key(vk, down);
             return 0;
         }
@@ -2587,13 +3663,14 @@ static LRESULT CALLBACK viewer_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
         case WM_BD_DISCONNECTED:
             vw_release_held_keys();
             vw_release_held_buttons(1);
+            vw_audio_close();
             vw_update_title();
-            if (g_vw.frames_total > 0) vw_show_disconnect_overlay();
-            else InvalidateRect(hwnd, NULL, FALSE);
+            vw_show_disconnect_overlay();
             return 0;
         case WM_TIMER:
             if (wp == ID_TIMER_VIEW) {
                 uint64_t now = qpc_now_us();
+                if (g_vw.authed) vw_flush_mouse_move();
                 if (g_vw.authed && now - g_vw.last_ping_us >= 1000000ULL) vw_send_ping();
                 if (g_vw.hud_visible && g_vw.hud_hwnd && g_vw.frames_total > 0 && now > g_vw.hud_hide_us) {
                     g_vw.hud_visible = 0;
@@ -2604,7 +3681,8 @@ static LRESULT CALLBACK viewer_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
         case WM_DESTROY:
             vw_release_held_buttons(1);
             KillTimer(hwnd, ID_TIMER_VIEW);
-            g_vw.running = 0;
+            InterlockedExchange(&g_vw.running, 0);
+            if (g_vw.reconnect_event) SetEvent(g_vw.reconnect_event);
             PostQuitMessage(0);
             return 0;
     }
@@ -2651,14 +3729,23 @@ int32_t bd_viewer_run(const uint8_t *target, size_t target_len, const uint8_t *p
     timeBeginPeriod(1);
     SetProcessDPIAware();
 
+    InitializeCriticalSection(&g_vw.rx_cs);
     InitializeCriticalSection(&g_vw.tx_cs);
     InitializeCriticalSection(&g_vw.vid_cs);
+    InitializeCriticalSection(&g_vw.aud_cs);
+    InitializeCriticalSection(&g_vw.status_cs);
+    InitializeCriticalSection(&g_vw.upload_cs);
+    g_vw.reconnect_event = CreateEventW(NULL, FALSE, FALSE, NULL);
     g_vw.running = 1;
     g_vw.grab_keys = 1;
     g_vw.quality = 1;
     g_vw.tx_pkt_seq = 1;
     g_vw.mon_count = 1;
-    snprintf(g_vw.status_text, sizeof(g_vw.status_text), "Connecting to %s:%u...", g_vw.tgt.host, (unsigned)g_vw.tgt.port);
+    {
+        char init_st[192];
+        snprintf(init_st, sizeof(init_st), "Connecting to %s:%u...", g_vw.tgt.host, (unsigned)g_vw.tgt.port);
+        vw_set_status(init_st);
+    }
 
     g_vw.f_ui = CreateFontW(-14, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
         DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI");
@@ -2701,7 +3788,22 @@ int32_t bd_viewer_run(const uint8_t *target, size_t target_len, const uint8_t *p
         (sw - ww) / 2 > 0 ? (sw - ww) / 2 : 40,
         (sh - wh) / 2 > 0 ? (sh - wh) / 2 : 40,
         ww, wh, NULL, NULL, hInst, NULL);
-    if (!g_vw.hwnd) return -2;
+    if (!g_vw.hwnd) {
+        if (g_vw.reconnect_event) CloseHandle(g_vw.reconnect_event);
+        if (g_vw.f_ui) DeleteObject(g_vw.f_ui);
+        if (g_vw.f_mono) DeleteObject(g_vw.f_mono);
+        DeleteCriticalSection(&g_vw.upload_cs);
+        DeleteCriticalSection(&g_vw.status_cs);
+        DeleteCriticalSection(&g_vw.aud_cs);
+        DeleteCriticalSection(&g_vw.vid_cs);
+        DeleteCriticalSection(&g_vw.tx_cs);
+        DeleteCriticalSection(&g_vw.rx_cs);
+        timeEndPeriod(1);
+        WSACleanup();
+        return -2;
+    }
+
+    DragAcceptFiles(g_vw.hwnd, TRUE);
 
     BOOL dark = TRUE;
     COLORREF cap = RGB(11, 12, 14), bdr = RGB(33, 35, 44), txt = RGB(155, 159, 171);
@@ -2713,7 +3815,7 @@ int32_t bd_viewer_run(const uint8_t *target, size_t target_len, const uint8_t *p
     g_vw.hud_hwnd = CreateWindowExW(0, hwc.lpszClassName, L"",
         WS_CHILD, 0, 0, ww, 32, g_vw.hwnd, NULL, hInst, NULL);
     g_vw.overlay_hwnd = CreateWindowExW(0, owc.lpszClassName, L"",
-        WS_CHILD, 0, 0, 372, 96, g_vw.hwnd, NULL, hInst, NULL);
+        WS_CHILD, 0, 0, 420, 116, g_vw.hwnd, NULL, hInst, NULL);
 
     RECT cr; GetClientRect(g_vw.hwnd, &cr);
     vp_init_d3d(&g_vw.vid, g_vw.hwnd, (uint32_t)cr.right, (uint32_t)cr.bottom);
@@ -2737,18 +3839,22 @@ int32_t bd_viewer_run(const uint8_t *target, size_t target_len, const uint8_t *p
         DispatchMessageW(&m);
     }
 
-    g_vw.running = 0;
+    InterlockedExchange(&g_vw.running, 0);
+    if (g_vw.reconnect_event) SetEvent(g_vw.reconnect_event);
     if (g_vw.kbd_hook) { UnhookWindowsHookEx(g_vw.kbd_hook); g_vw.kbd_hook = NULL; }
-    EnterCriticalSection(&g_vw.tx_cs);
-    if (g_vw.hWs) { WinHttpCloseHandle(g_vw.hWs); g_vw.hWs = NULL; }
-    LeaveCriticalSection(&g_vw.tx_cs);
-    if (g_vw.hConnect) { WinHttpCloseHandle(g_vw.hConnect); g_vw.hConnect = NULL; }
-    if (g_vw.hSession) { WinHttpCloseHandle(g_vw.hSession); g_vw.hSession = NULL; }
-    if (g_vw.udp_sock != INVALID_SOCKET) { closesocket(g_vw.udp_sock); g_vw.udp_sock = INVALID_SOCKET; }
 
-    if (g_vw.hRxThread) { WaitForSingleObject(g_vw.hRxThread, 2000); CloseHandle(g_vw.hRxThread); }
-    if (g_vw.hUdpThread) { WaitForSingleObject(g_vw.hUdpThread, 2000); CloseHandle(g_vw.hUdpThread); }
-    if (hSmoke) { WaitForSingleObject(hSmoke, 1000); CloseHandle(hSmoke); }
+    vw_close_http_handles();
+    EnterCriticalSection(&g_vw.tx_cs);
+    if (g_vw.udp_sock != INVALID_SOCKET) { closesocket(g_vw.udp_sock); g_vw.udp_sock = INVALID_SOCKET; }
+    LeaveCriticalSection(&g_vw.tx_cs);
+    InterlockedExchange(&g_vw.udp_stop, 1);
+
+    if (g_vw.hRxThread) { WaitForSingleObject(g_vw.hRxThread, INFINITE); CloseHandle(g_vw.hRxThread); g_vw.hRxThread = NULL; }
+    if (g_vw.hUdpThread) { WaitForSingleObject(g_vw.hUdpThread, INFINITE); CloseHandle(g_vw.hUdpThread); g_vw.hUdpThread = NULL; }
+    vw_upload_abort_and_wait();
+    if (hSmoke) { WaitForSingleObject(hSmoke, INFINITE); CloseHandle(hSmoke); }
+
+    vw_audio_close();
 
     if (g_vw.smoke_ms > 0) {
         printf("NATIVE_VIEWER_OK|frames=%ld|fps=%ld|rtt_ms=%ld|avg_dec_us=%ld|max_dec_us=%ld|gpu=%d|hwdec=%d|udp=%d|e2ee=%d|res=%ux%u\n",
@@ -2767,10 +3873,15 @@ int32_t bd_viewer_run(const uint8_t *target, size_t target_len, const uint8_t *p
     gcm_close(&g_vw.gcm);
     gcm_close(&g_vw.pend_pin);
     gcm_close(&g_vw.pend_pass);
+    if (g_vw.reconnect_event) { CloseHandle(g_vw.reconnect_event); g_vw.reconnect_event = NULL; }
     DeleteObject(g_vw.f_ui);
     DeleteObject(g_vw.f_mono);
-    DeleteCriticalSection(&g_vw.tx_cs);
+    DeleteCriticalSection(&g_vw.upload_cs);
+    DeleteCriticalSection(&g_vw.status_cs);
+    DeleteCriticalSection(&g_vw.aud_cs);
     DeleteCriticalSection(&g_vw.vid_cs);
+    DeleteCriticalSection(&g_vw.tx_cs);
+    DeleteCriticalSection(&g_vw.rx_cs);
     timeEndPeriod(1);
     WSACleanup();
     return (g_vw.smoke_ms > 0 && g_vw.frames_total == 0) ? -3 : 0;

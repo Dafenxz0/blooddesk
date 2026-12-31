@@ -304,8 +304,8 @@ static void active_mon_rect(RECT *out) {
 }
 
 // ---- DXGI Desktop Duplication GPU state ----
-static int                     g_dxgi_tried   = 0;
-static int                     g_dxgi_active  = 0;
+static ULONGLONG              g_dxgi_next_try_ms = 0;
+static int                    g_dxgi_active  = 0;
 static int                     g_dxgi_has_img = 0;
 static int                     g_dxgi_gpu_has_img = 0;
 static const uint8_t          *g_dxgi_rgba_dst = NULL;
@@ -335,6 +335,14 @@ static int     g_cur_y     = 0;
 static int     g_cur_sw    = 0;
 static int     g_cur_sh    = 0;
 static uint8_t g_cur_bg[BD_CUR_W * BD_CUR_H * 4];
+static int     g_glast_cx = -9999, g_glast_cy = -9999, g_glast_cv = -1;
+static int     g_blast_cx = -9999, g_blast_cy = -9999, g_blast_cv = -1;
+
+static void reset_cursor_caches(void) {
+    g_cur_saved = 0;
+    g_glast_cx = -9999; g_glast_cy = -9999; g_glast_cv = -1;
+    g_blast_cx = -9999; g_blast_cy = -9999; g_blast_cv = -1;
+}
 
 // 12x18 crisp standard white/black pointer sprite: 0=transparent, 1=black outline, 2=white fill
 static const uint8_t BD_CUR_MASK[BD_CUR_H][BD_CUR_W] = {
@@ -444,8 +452,9 @@ static void dxgi_shutdown(void) {
 
 static int dxgi_try_init(void) {
     if (g_dxgi_active) return 1;
-    if (g_dxgi_tried) return 0;
-    g_dxgi_tried = 1;
+    ULONGLONG now_ms = GetTickCount64();
+    if (now_ms < g_dxgi_next_try_ms) return 0;
+    g_dxgi_next_try_ms = now_ms + 2000u;
 
     D3D_FEATURE_LEVEL levels[] = { D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_1 };
     D3D_FEATURE_LEVEL got_level;
@@ -644,8 +653,7 @@ int32_t bd_win_dxgi_read_gpu(
     active_mon_rect(&mr);
     int cur_x = cur_vis ? (int)(ci.ptScreenPos.x - mr.left) : -1;
     int cur_y = cur_vis ? (int)(ci.ptScreenPos.y - mr.top) : -1;
-    static int s_glast_cx = -9999, s_glast_cy = -9999, s_glast_cv = -1;
-    int cur_moved = (cur_vis != s_glast_cv) || (cur_vis && (cur_x != s_glast_cx || cur_y != s_glast_cy));
+    int cur_moved = (cur_vis != g_glast_cv) || (cur_vis && (cur_x != g_glast_cx || cur_y != g_glast_cy));
 
     DXGI_OUTDUPL_FRAME_INFO info;
     IDXGIResource *res = NULL;
@@ -656,7 +664,7 @@ int32_t bd_win_dxgi_read_gpu(
         if (!g_dxgi_gpu_has_img) return -1;
         if (!force_read && !cur_moved) return 0;
         int32_t rc = cb(g_d3d_dev, g_d3d_ctx, g_gpu_copy, (uint32_t)g_dxgi_w, (uint32_t)g_dxgi_h, cur_x, cur_y, cur_vis, ud);
-        s_glast_cx = cur_x; s_glast_cy = cur_y; s_glast_cv = cur_vis;
+        g_glast_cx = cur_x; g_glast_cy = cur_y; g_glast_cv = cur_vis;
         if (cur_moved) g_bd_win_frame_gen++;
         return rc >= 0 ? 1 : rc;
     }
@@ -664,8 +672,8 @@ int32_t bd_win_dxgi_read_gpu(
     if (FAILED(hr) || !res) {
         if (hr == DXGI_ERROR_ACCESS_LOST) {
             dxgi_shutdown();
-            g_dxgi_tried = 0;
-            g_cur_saved = 0;
+            g_dxgi_next_try_ms = 0;
+            reset_cursor_caches();
         }
         return -1;
     }
@@ -675,7 +683,7 @@ int32_t bd_win_dxgi_read_gpu(
         IDXGIOutputDuplication_ReleaseFrame(g_dupl);
         if (!force_read && !cur_moved) return 0;
         int32_t rc = cb(g_d3d_dev, g_d3d_ctx, g_gpu_copy, (uint32_t)g_dxgi_w, (uint32_t)g_dxgi_h, cur_x, cur_y, cur_vis, ud);
-        s_glast_cx = cur_x; s_glast_cy = cur_y; s_glast_cv = cur_vis;
+        g_glast_cx = cur_x; g_glast_cy = cur_y; g_glast_cv = cur_vis;
         if (cur_moved) g_bd_win_frame_gen++;
         return rc >= 0 ? 1 : rc;
     }
@@ -697,7 +705,7 @@ int32_t bd_win_dxgi_read_gpu(
     g_dxgi_has_img = 0;     // g_staging is now behind g_gpu_copy; dxgi_capture_rgba syncs from g_gpu_copy if RAW mode activates!
     g_dxgi_rgba_valid = 0;
     int32_t rc = cb(g_d3d_dev, g_d3d_ctx, g_gpu_copy, (uint32_t)g_dxgi_w, (uint32_t)g_dxgi_h, cur_x, cur_y, cur_vis, ud);
-    s_glast_cx = cur_x; s_glast_cy = cur_y; s_glast_cv = cur_vis;
+    g_glast_cx = cur_x; g_glast_cy = cur_y; g_glast_cv = cur_vis;
     g_bd_win_frame_gen++;
     return rc >= 0 ? 1 : rc;
 }
@@ -764,8 +772,8 @@ static int32_t dxgi_capture_rgba(uint8_t *dst, size_t dst_cap, uint32_t *out_w, 
     if (FAILED(hr) || !res) {
         if (hr == DXGI_ERROR_ACCESS_LOST) {
             dxgi_shutdown();
-            g_dxgi_tried = 0; // Allow clean re-init after display mode / UAC transition.
-            g_cur_saved = 0;
+            g_dxgi_next_try_ms = 0; // Allow clean re-init after display mode / UAC transition.
+            reset_cursor_caches();
         }
         return -1;
     }
@@ -860,8 +868,7 @@ int32_t bd_win_dxgi_read_bgra(
     active_mon_rect(&mr);
     int cur_x = cur_vis ? (int)(ci.ptScreenPos.x - mr.left) : -1;
     int cur_y = cur_vis ? (int)(ci.ptScreenPos.y - mr.top) : -1;
-    static int s_last_cx = -9999, s_last_cy = -9999, s_last_cv = -1;
-    int cur_moved = (cur_vis != s_last_cv) || (cur_vis && (cur_x != s_last_cx || cur_y != s_last_cy));
+    int cur_moved = (cur_vis != g_blast_cv) || (cur_vis && (cur_x != g_blast_cx || cur_y != g_blast_cy));
 
     DXGI_OUTDUPL_FRAME_INFO info;
     IDXGIResource *res = NULL;
@@ -877,7 +884,7 @@ int32_t bd_win_dxgi_read_bgra(
         if (FAILED(hr) || !mapped.pData) return -1;
         int32_t rc = cb((const uint8_t *)mapped.pData, mapped.RowPitch, (uint32_t)g_dxgi_w, (uint32_t)g_dxgi_h, cur_x, cur_y, cur_vis, ud);
         ID3D11DeviceContext_Unmap(g_d3d_ctx, (ID3D11Resource *)g_staging, 0);
-        s_last_cx = cur_x; s_last_cy = cur_y; s_last_cv = cur_vis;
+        g_blast_cx = cur_x; g_blast_cy = cur_y; g_blast_cv = cur_vis;
         if (cur_moved) g_bd_win_frame_gen++;
         return rc >= 0 ? 1 : rc;
     }
@@ -885,8 +892,8 @@ int32_t bd_win_dxgi_read_bgra(
     if (FAILED(hr) || !res) {
         if (hr == DXGI_ERROR_ACCESS_LOST) {
             dxgi_shutdown();
-            g_dxgi_tried = 0;
-            g_cur_saved = 0;
+            g_dxgi_next_try_ms = 0;
+            reset_cursor_caches();
         }
         return -1;
     }
@@ -901,7 +908,7 @@ int32_t bd_win_dxgi_read_bgra(
         if (FAILED(hr) || !mapped.pData) return -1;
         int32_t rc = cb((const uint8_t *)mapped.pData, mapped.RowPitch, (uint32_t)g_dxgi_w, (uint32_t)g_dxgi_h, cur_x, cur_y, cur_vis, ud);
         ID3D11DeviceContext_Unmap(g_d3d_ctx, (ID3D11Resource *)g_staging, 0);
-        s_last_cx = cur_x; s_last_cy = cur_y; s_last_cv = cur_vis;
+        g_blast_cx = cur_x; g_blast_cy = cur_y; g_blast_cv = cur_vis;
         if (cur_moved) g_bd_win_frame_gen++;
         return rc >= 0 ? 1 : rc;
     }
@@ -926,7 +933,7 @@ int32_t bd_win_dxgi_read_bgra(
     ID3D11DeviceContext_Unmap(g_d3d_ctx, (ID3D11Resource *)g_staging, 0);
     g_dxgi_has_img = 1;
     g_dxgi_rgba_valid = 0;
-    s_last_cx = cur_x; s_last_cy = cur_y; s_last_cv = cur_vis;
+    g_blast_cx = cur_x; g_blast_cy = cur_y; g_blast_cv = cur_vis;
     g_bd_win_frame_gen++;
     return rc >= 0 ? 1 : rc;
 }
@@ -980,8 +987,8 @@ int32_t bd_win_set_monitor(int32_t idx) {
     if (idx != g_mon_idx) {
         g_mon_idx = idx;
         dxgi_shutdown();
-        g_dxgi_tried = 0;
-        g_cur_saved = 0;
+        g_dxgi_next_try_ms = 0;
+        reset_cursor_caches();
         g_bd_win_frame_gen++;
     }
     return (int32_t)g_mon_idx;
@@ -1046,9 +1053,9 @@ static void sync_input_desktop(void) {
         if (wcscmp(n1, n2) != 0) {
             if (SetThreadDesktop(hDesk)) {
                 dxgi_shutdown();
-                g_dxgi_tried = 0;
+                g_dxgi_next_try_ms = 0;
                 gdi_shutdown();
-                g_cur_saved = 0;
+                reset_cursor_caches();
             }
         }
         CloseDesktop(hDesk);
@@ -1339,39 +1346,88 @@ uint32_t bd_win_clipboard_seq(void) {
 }
 
 static int win_open_clipboard_retry(void) {
-    // Another program (Explorer, browser, Office) may hold the clipboard briefly.
-    for (int i = 0; i < 10; i++) {
+    // Brief retry without blocking the frame loop when another app holds the clipboard.
+    for (int i = 0; i < 3; i++) {
         if (OpenClipboard(NULL)) return 1;
-        Sleep(5);
+        Sleep(2);
     }
     return 0;
 }
 
 int32_t bd_win_clipboard_get(uint8_t *dst, size_t dst_cap) {
-    if (!dst || dst_cap == 0) return -1;
+    if (!dst || dst_cap < 2u) return -1;
     if (bd_win_clipboard_seq() == 0u) return 0; // Never exfiltrate password-manager entries!
     if (!win_open_clipboard_retry()) return -2;
     HANDLE hdata = GetClipboardData(CF_UNICODETEXT);
     if (!hdata) { CloseClipboard(); return 0; }
     const wchar_t *wstr = (const wchar_t *)GlobalLock(hdata);
     if (!wstr) { CloseClipboard(); return -3; }
-    int needed = WideCharToMultiByte(CP_UTF8, 0, wstr, -1, (char *)dst, (int)dst_cap, NULL, NULL);
+    size_t cap = dst_cap > (size_t)INT32_MAX ? (size_t)INT32_MAX : dst_cap;
+    int needed = WideCharToMultiByte(CP_UTF8, 0, wstr, -1, (char *)dst, (int)cap, NULL, NULL);
+    if (needed > 0) {
+        GlobalUnlock(hdata);
+        CloseClipboard();
+        return needed - 1;
+    }
+    if (GetLastError() == ERROR_INSUFFICIENT_BUFFER) {
+        size_t wtotal = wcslen(wstr);
+        size_t lo = 0, hi = wtotal;
+        while (lo < hi) {
+            size_t mid = lo + (hi - lo + 1u) / 2u;
+            int bytes = WideCharToMultiByte(CP_UTF8, 0, wstr, (int)mid, NULL, 0, NULL, NULL);
+            if (bytes > 0 && (size_t)bytes <= cap - 1u) lo = mid;
+            else hi = mid - 1u;
+        }
+        if (lo > 0 && wstr[lo - 1u] >= 0xD800u && wstr[lo - 1u] <= 0xDBFFu) lo--;
+        int out_n = (lo > 0) ? WideCharToMultiByte(CP_UTF8, 0, wstr, (int)lo, (char *)dst, (int)(cap - 1u), NULL, NULL) : 0;
+        GlobalUnlock(hdata);
+        CloseClipboard();
+        if (out_n < 0) return -4;
+        dst[out_n] = '\0';
+        return out_n;
+    }
     GlobalUnlock(hdata);
     CloseClipboard();
-    if (needed <= 0) return -4;
-    return needed - 1;
+    return -4;
 }
 
 int32_t bd_win_clipboard_set(const uint8_t *src, size_t len) {
-    if (!src) return -1;
-    int wlen = MultiByteToWideChar(CP_UTF8, 0, (const char *)src, (int)len, NULL, 0);
-    if (wlen < 0) return -2;
+    if (!src && len > 0) return -1;
+    if (len == 0) {
+        if (!win_open_clipboard_retry()) return -5;
+        EmptyClipboard();
+        CloseClipboard();
+        return 0;
+    }
+    size_t extra_cr = 0;
+    for (size_t i = 0; i < len; i++) {
+        if (src[i] == '\n' && (i == 0 || src[i - 1] != '\r')) extra_cr++;
+    }
+    const uint8_t *utf8 = src;
+    size_t utf8_len = len;
+    uint8_t *norm = NULL;
+    if (extra_cr > 0) {
+        if (len > (size_t)INT32_MAX - extra_cr) return -2;
+        norm = (uint8_t *)malloc(len + extra_cr);
+        if (!norm) return -3;
+        size_t o = 0;
+        for (size_t i = 0; i < len; i++) {
+            if (src[i] == '\n' && (i == 0 || src[i - 1] != '\r')) norm[o++] = '\r';
+            norm[o++] = src[i];
+        }
+        utf8 = norm;
+        utf8_len = o;
+    }
+    int wlen = MultiByteToWideChar(CP_UTF8, 0, (const char *)utf8, (int)utf8_len, NULL, 0);
+    if (wlen <= 0) { free(norm); return -2; }
     HGLOBAL hmem = GlobalAlloc(GMEM_MOVEABLE, (size_t)(wlen + 1) * sizeof(wchar_t));
-    if (!hmem) return -3;
+    if (!hmem) { free(norm); return -3; }
     wchar_t *wbuf = (wchar_t *)GlobalLock(hmem);
-    if (!wbuf) { GlobalFree(hmem); return -4; }
-    MultiByteToWideChar(CP_UTF8, 0, (const char *)src, (int)len, wbuf, wlen);
-    wbuf[wlen] = L'\0';
+    if (!wbuf) { GlobalFree(hmem); free(norm); return -4; }
+    int conv = MultiByteToWideChar(CP_UTF8, 0, (const char *)utf8, (int)utf8_len, wbuf, wlen);
+    free(norm);
+    if (conv <= 0) { GlobalUnlock(hmem); GlobalFree(hmem); return -2; }
+    wbuf[conv] = L'\0';
     GlobalUnlock(hmem);
     if (!win_open_clipboard_retry()) { GlobalFree(hmem); return -5; }
     EmptyClipboard();
@@ -1745,11 +1801,23 @@ int32_t bd_win_file_write_chunk(
     const uint8_t *data, size_t data_len
 ) {
     if (offset == UINT64_MAX || offset == (UINT64_MAX - 2ull)) {
+        if (name && name_len > 0 && g_wr_f) {
+            wchar_t check[MAX_PATH];
+            if (!sanitize_download_path(name, name_len, check, MAX_PATH) || wcscmp(check, g_wr_path) != 0) {
+                return -6; // Guard active HTTP/WS .part from being aborted by another transfer.
+            }
+        }
         win_wr_abort();
         return 0;
     }
     if (offset == (UINT64_MAX - 1ull)) {
         if (!g_wr_f || g_wr_tmp[0] == L'\0' || g_wr_path[0] == L'\0') return -5;
+        if (name && name_len > 0) {
+            wchar_t check[MAX_PATH];
+            if (!sanitize_download_path(name, name_len, check, MAX_PATH) || wcscmp(check, g_wr_path) != 0) {
+                return -6;
+            }
+        }
         errno = 0;
         SetLastError(0);
         int fl = fflush(g_wr_f);
@@ -1785,6 +1853,9 @@ int32_t bd_win_file_write_chunk(
     if (!sanitize_download_path(name, name_len, full, MAX_PATH)) return -1;
 
     if (!g_wr_f || offset == 0 || wcscmp(full, g_wr_path) != 0) {
+        if (g_wr_f && wcscmp(full, g_wr_path) != 0) {
+            return -6; // Another WS/HTTP upload owns the active .part handle; never clobber it.
+        }
         win_wr_abort();
         int nw = _snwprintf(g_wr_tmp, MAX_PATH + 16, L"%ls.part", full);
         if (nw <= 0 || (size_t)nw >= MAX_PATH + 16) {
@@ -1901,8 +1972,8 @@ int32_t bd_win_file_read_chunk(
 // Releases idle DXGI/GDI capture textures and asks Windows to trim the working set down to bare minimum RSS.
 void bd_win_trim_memory(void) {
     dxgi_shutdown();
-    g_dxgi_tried = 0;
-    g_cur_saved = 0;
+    g_dxgi_next_try_ms = 0;
+    reset_cursor_caches();
     gdi_shutdown();
     SetProcessWorkingSetSize(GetCurrentProcess(), (SIZE_T)-1, (SIZE_T)-1);
 }
@@ -2209,7 +2280,8 @@ int32_t bd_display_match(int32_t action, int32_t mon_idx, uint32_t req_w, uint32
         g_match_saved = 0;
         refresh_monitors();
         dxgi_shutdown();
-        g_dxgi_tried = 0;
+        g_dxgi_next_try_ms = 0;
+        reset_cursor_caches();
         return rc == DISP_CHANGE_SUCCESSFUL ? 0 : (int32_t)rc;
     }
     if (req_w < 640u || req_h < 480u) return -1;
@@ -2256,7 +2328,8 @@ int32_t bd_display_match(int32_t action, int32_t mon_idx, uint32_t req_w, uint32
                 if (rc == DISP_CHANGE_SUCCESSFUL) {
                     refresh_monitors();
                     dxgi_shutdown();
-                    g_dxgi_tried = 0;
+                    g_dxgi_next_try_ms = 0;
+                    reset_cursor_caches();
                     return 0;
                 }
                 return (int32_t)rc;
@@ -2480,15 +2553,121 @@ int32_t bd_resolve_ipv4(const uint8_t *host, size_t host_len, uint8_t *out_ip4) 
     memcpy(hbuf, host, host_len);
     hbuf[host_len] = '\0';
     WSADATA wsa;
-    WSAStartup(MAKEWORD(2, 2), &wsa);
+    int wsa_ok = (WSAStartup(MAKEWORD(2, 2), &wsa) == 0);
     struct addrinfo hints;
     memset(&hints, 0, sizeof(hints));
     hints.ai_family = AF_INET;
     hints.ai_socktype = SOCK_STREAM;
     struct addrinfo *res = NULL;
-    if (getaddrinfo(hbuf, NULL, &hints, &res) != 0 || !res) return -2;
+    if (getaddrinfo(hbuf, NULL, &hints, &res) != 0 || !res) {
+        if (wsa_ok) WSACleanup();
+        return -2;
+    }
     struct sockaddr_in *sin = (struct sockaddr_in *)res->ai_addr;
     memcpy(out_ip4, &sin->sin_addr, 4u);
     freeaddrinfo(res);
+    if (wsa_ok) WSACleanup();
     return 0;
+}
+
+// Prompts the host user with a foreground modal Yes/No dialog when `--ask` is enabled.
+int32_t bd_ask_approval(const uint8_t *label, size_t label_len) {
+    wchar_t wlabel[256];
+    wcscpy(wlabel, L"Remote viewer");
+    if (label && label_len > 0) {
+        char tmp[256];
+        size_t take = label_len < 255u ? label_len : 255u;
+        memcpy(tmp, label, take);
+        tmp[take] = '\0';
+        int n = MultiByteToWideChar(CP_UTF8, 0, tmp, -1, wlabel, 256);
+        if (n <= 0) wcscpy(wlabel, L"Remote viewer");
+    }
+    wchar_t msg[384];
+    _snwprintf(msg, 384, L"%ls has verified the PIN/password.\nAllow this remote session?", wlabel);
+    int ans = MessageBoxW(NULL, msg, L"BloodDesk — Connection Request",
+        MB_YESNO | MB_ICONQUESTION | MB_SYSTEMMODAL | MB_SETFOREGROUND);
+    return (ans == IDYES) ? 1 : 0;
+}
+
+// ---- Pipe-backed headless remote shell (cmd.exe, non-blocking PeekNamedPipe, zero zombies) ----
+static HANDLE g_sh_proc = NULL;
+static HANDLE g_sh_in_w = NULL;
+static HANDLE g_sh_out_r = NULL;
+
+void bd_shell_close(void) {
+    if (g_sh_in_w)  { CloseHandle(g_sh_in_w);  g_sh_in_w = NULL; }
+    if (g_sh_out_r) { CloseHandle(g_sh_out_r); g_sh_out_r = NULL; }
+    if (g_sh_proc) {
+        if (WaitForSingleObject(g_sh_proc, 50u) == WAIT_TIMEOUT) {
+            TerminateProcess(g_sh_proc, 0);
+            WaitForSingleObject(g_sh_proc, 200u);
+        }
+        CloseHandle(g_sh_proc);
+        g_sh_proc = NULL;
+    }
+}
+
+int32_t bd_shell_open(uint16_t cols, uint16_t rows) {
+    (void)cols; (void)rows;
+    bd_shell_close();
+    SECURITY_ATTRIBUTES sa;
+    sa.nLength = sizeof(sa);
+    sa.lpSecurityDescriptor = NULL;
+    sa.bInheritHandle = TRUE;
+
+    HANDLE in_r = NULL, in_w = NULL, out_r = NULL, out_w = NULL;
+    if (!CreatePipe(&in_r, &in_w, &sa, 0)) return -1;
+    SetHandleInformation(in_w, HANDLE_FLAG_INHERIT, 0);
+    if (!CreatePipe(&out_r, &out_w, &sa, 0)) {
+        CloseHandle(in_r); CloseHandle(in_w);
+        return -2;
+    }
+    SetHandleInformation(out_r, HANDLE_FLAG_INHERIT, 0);
+
+    STARTUPINFOW si;
+    memset(&si, 0, sizeof(si));
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE;
+    si.hStdInput = in_r;
+    si.hStdOutput = out_w;
+    si.hStdError = out_w;
+
+    PROCESS_INFORMATION pi;
+    memset(&pi, 0, sizeof(pi));
+    wchar_t cmd[] = L"cmd.exe /Q";
+    BOOL ok = CreateProcessW(NULL, cmd, NULL, NULL, TRUE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi);
+    CloseHandle(in_r);
+    CloseHandle(out_w);
+    if (!ok) {
+        CloseHandle(in_w);
+        CloseHandle(out_r);
+        return -3;
+    }
+    CloseHandle(pi.hThread);
+    g_sh_proc = pi.hProcess;
+    g_sh_in_w = in_w;
+    g_sh_out_r = out_r;
+    return 0;
+}
+
+int32_t bd_shell_read(uint8_t *dst, size_t dst_cap) {
+    if (!g_sh_out_r || !dst || dst_cap == 0) return -1;
+    DWORD avail = 0;
+    if (!PeekNamedPipe(g_sh_out_r, NULL, 0, NULL, &avail, NULL)) return -1;
+    if (avail == 0) {
+        if (g_sh_proc && WaitForSingleObject(g_sh_proc, 0u) == WAIT_OBJECT_0) return -1;
+        return 0;
+    }
+    DWORD want = (avail < dst_cap) ? avail : (DWORD)(dst_cap > 8192u ? 8192u : dst_cap);
+    DWORD got = 0;
+    if (!ReadFile(g_sh_out_r, dst, want, &got, NULL)) return -1;
+    return (int32_t)got;
+}
+
+int32_t bd_shell_write(const uint8_t *src, size_t len) {
+    if (!g_sh_in_w || !src || len == 0) return -1;
+    DWORD wrote = 0;
+    if (!WriteFile(g_sh_in_w, src, (DWORD)(len > 65536u ? 65536u : len), &wrote, NULL)) return -1;
+    return (int32_t)wrote;
 }

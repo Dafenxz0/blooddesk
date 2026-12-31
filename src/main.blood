@@ -219,8 +219,25 @@ priv fn run_cli() -> u8 needs {
             return 2
         }
         return run_windows_cli()?
+    } else if cmd == "shell" {
+        if validate_cli_flags(args, ["--pin"], ["--pin"]) is .Some(err) {
+            std.sys.Stdio.eprintln("[blooddesk] $err")
+            print_usage()?
+            return 2
+        }
+        let target = match find_positional_arg(args, ["--pin"]) {
+            .Some(t) => t
+            .None => {
+                std.sys.Stdio.eprintln("Usage: blooddesk shell <code|host:port> [--pin 482917]")
+                return 2
+            }
+        }
+        let cli_pin = parse_str_flag(args, "--pin", "")
+        let env_pin = std.sys.Env.var("BDK_PIN") ?? ""
+        let pin = if !cli_pin.is_empty() { cli_pin } else { env_pin }
+        return blooddesk.net.run_shell_client(target, pin)
     } else if cmd == "host" {
-        let known = ["--port", "--fps", "--pin", "--password", "--public", "--relay", "--relay-key", "--window", "--gui-ipc", "--hdr", "--eco", "--view-only", "--no-keyboard", "--no-clipboard", "--no-files", "--no-takeover"]
+        let known = ["--port", "--fps", "--pin", "--password", "--public", "--relay", "--relay-key", "--window", "--gui-ipc", "--hdr", "--eco", "--view-only", "--no-keyboard", "--no-clipboard", "--no-files", "--no-takeover", "--no-shell", "--ask"]
         let takes_val = ["--port", "--fps", "--pin", "--password", "--public", "--relay", "--relay-key", "--window"]
         if validate_cli_flags(args, known, takes_val) is .Some(err) {
             std.sys.Stdio.eprintln("[blooddesk] $err")
@@ -283,6 +300,8 @@ priv fn run_cli() -> u8 needs {
         let no_clipboard = view_only || has_flag(args, "--no-clipboard")
         let no_files = view_only || has_flag(args, "--no-files")
         let no_takeover = has_flag(args, "--no-takeover")
+        let no_shell = view_only || has_flag(args, "--no-shell")
+        let ask_approval = has_flag(args, "--ask")
         let final_pin = if pin.is_empty() { generate_session_pin()? } else { pin }
         let ident = load_or_create_identity()?
         let dev_id = blooddesk.crypto.device_id_from_pubkey(ident.pubkey)
@@ -314,6 +333,8 @@ priv fn run_cli() -> u8 needs {
             no_clipboard
             no_files
             no_takeover
+            no_shell
+            ask_approval
         })?
     } else {
         std.sys.Stdio.eprintln("Unknown subcommand: $cmd")
@@ -482,16 +503,10 @@ priv fn run_status_cli(as_json: bool) needs {
         .Ok(sz) => "${sz.width}x${sz.height}"
         .Err(_) => "headless"
     }
-    let addrs = std.sys.Net.local_addrs() catch { std.sys.IoError { .. } => [] }
-    let lan_ip = "127.0.0.1"
-    let ts_ip = ""
-    for i in 0..addrs.len() {
-        let o = addrs[i].octets()
-        if o[0] == 100 && o[1] >= 64 && o[1] <= 127 && ts_ip.is_empty() {
-            ts_ip = addrs[i].text()
-        } else if ((o[0] == 192 && o[1] == 168 && o[2] != 56 && o[2] != 137) || o[0] == 10) && lan_ip == "127.0.0.1" {
-            lan_ip = addrs[i].text()
-        }
+    let lan_ip = blooddesk.net.pick_lan_ipv4().text()
+    let ts_ip = match blooddesk.net.pick_tailscale_ipv4() {
+        .Some(ip) => ip.text()
+        .None => ""
     }
     let listening = probe_local_host_port(blooddesk.net.DEFAULT_HOST_PORT)
     if as_json {
@@ -660,14 +675,7 @@ priv fn print_cli_home() needs {
         .Ok(sz) => "${sz.width}x${sz.height}"
         .Err(_) => "headless"
     }
-    let addrs = std.sys.Net.local_addrs() catch { std.sys.IoError { .. } => [] }
-    let lan_ip = "127.0.0.1"
-    for i in 0..addrs.len() {
-        let o = addrs[i].octets()
-        if ((o[0] == 192 && o[1] == 168 && o[2] != 56 && o[2] != 137) || o[0] == 10) && lan_ip == "127.0.0.1" {
-            lan_ip = addrs[i].text()
-        }
-    }
+    let lan_ip = blooddesk.net.pick_lan_ipv4().text()
     let out = std.bytes.Bytes.with_capacity(3072)
     blooddesk.term.push_banner(mut out, ansi, "Ultra-Light CLI Edition · Zero-Copy GPU 120 FPS · TLS 1.3 LAN")
     blooddesk.term.push_kv(mut out, ansi, "Device ID : ", id_str, blooddesk.term.C_BONE)
@@ -777,8 +785,11 @@ USAGE:
   blooddesk view <code|url|host:port> [--pin 482917]
       Open the native GPU viewer (Windows D3D11 + Media Foundation / Linux X11 + low-delay H.264, global Alt+Tab/Win, F11 fullscreen).
 
-  blooddesk host [--port 21118] [--pin 482917] [--password SECRET] [--fps 120] [--eco] [--window <title|hwnd>] [--hdr] [--view-only] [--no-keyboard] [--no-clipboard] [--no-files] [--no-takeover] [--public https://tunnel] [--relay h1:21116,h2:21116] [--relay-key SECRET]
-      Start the live desktop host (auto HTTP + TLS 1.3 HTTPS/WSS on the same port) + BloodHTTP + optional relay registration (`--eco`: low-CPU/RAM 20 FPS profile; headless Linux: run under `Xvfb :99 -screen 0 1920x1080x24`).
+  blooddesk host [--port 21118] [--pin 482917] [--password SECRET] [--fps 120] [--eco] [--ask] [--window <title|hwnd>] [--hdr] [--view-only] [--no-keyboard] [--no-clipboard] [--no-files] [--no-takeover] [--no-shell] [--public https://tunnel] [--relay h1:21116,h2:21116] [--relay-key SECRET]
+      Start the live desktop host (auto HTTP + TLS 1.3 HTTPS/WSS on the same port) + BloodHTTP + optional relay registration (`--ask`: prompt host approval dialog; `--eco`: low-CPU/RAM 20 FPS profile; headless Linux: run under `Xvfb :99 -screen 0 1920x1080x24`).
+
+  blooddesk shell <code|host:port> [--pin 482917]
+      Open a headless authenticated remote shell session over plain WS (`cmd.exe` on Windows, `/bin/sh` on Linux/macOS; disabled by `--no-shell` or `--view-only`).
 
   blooddesk password <set [<SECRET>]|clear>
       Save or clear the persistent unattended password hash in config.ini (min 4 chars; omit <SECRET> to read from stdin).

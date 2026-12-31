@@ -26,6 +26,7 @@
 #include <sys/select.h>
 #include <sys/socket.h>
 #include <sys/time.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -72,6 +73,7 @@ static void lv_rand_bytes(uint8_t *out, size_t len) {
         size_t off = 0;
         while (off < len) {
             ssize_t r = read(fd, out + off, len - off);
+            if (r < 0 && errno == EINTR) continue;
             if (r <= 0) break;
             off += (size_t)r;
         }
@@ -243,6 +245,7 @@ typedef void EVP_CIPHER;
 typedef void SSL_CTX;
 typedef void SSL;
 typedef void SSL_METHOD;
+typedef void X509_VERIFY_PARAM;
 
 typedef EVP_CIPHER_CTX *(*pEVP_CIPHER_CTX_new)(void);
 typedef void (*pEVP_CIPHER_CTX_free)(EVP_CIPHER_CTX *);
@@ -259,11 +262,17 @@ typedef const SSL_METHOD *(*pTLS_client_method)(void);
 typedef SSL_CTX *(*pSSL_CTX_new)(const SSL_METHOD *);
 typedef void (*pSSL_CTX_free)(SSL_CTX *);
 typedef int (*pSSL_CTX_set_default_verify_paths)(SSL_CTX *);
+typedef void (*pSSL_CTX_set_verify)(SSL_CTX *, int, int (*)(int, void *));
 typedef SSL *(*pSSL_new)(SSL_CTX *);
 typedef void (*pSSL_free)(SSL *);
 typedef int (*pSSL_set_fd)(SSL *, int);
 typedef long (*pSSL_ctrl)(SSL *, int, long, void *);
+typedef int (*pSSL_set1_host)(SSL *, const char *);
+typedef X509_VERIFY_PARAM *(*pSSL_get0_param)(SSL *);
+typedef int (*pX509_VERIFY_PARAM_set1_host)(X509_VERIFY_PARAM *, const char *, size_t);
+typedef int (*pX509_VERIFY_PARAM_set1_ip_asc)(X509_VERIFY_PARAM *, const char *);
 typedef int (*pSSL_connect)(SSL *);
+typedef int (*pSSL_get_error)(const SSL *, int);
 typedef int (*pSSL_read)(SSL *, void *, int);
 typedef int (*pSSL_write)(SSL *, const void *, int);
 
@@ -271,6 +280,10 @@ typedef int (*pSSL_write)(SSL *, const void *, int);
 #define LV_EVP_CTRL_GCM_GET_TAG   0x10
 #define LV_EVP_CTRL_GCM_SET_TAG   0x11
 #define LV_SSL_CTRL_SET_TLSEXT_HOSTNAME 55
+#define LV_SSL_VERIFY_NONE 0
+#define LV_SSL_VERIFY_PEER 1
+#define LV_SSL_ERROR_WANT_READ  2
+#define LV_SSL_ERROR_WANT_WRITE 3
 
 typedef struct {
     void *libcrypto, *libssl;
@@ -289,11 +302,17 @@ typedef struct {
     pSSL_CTX_new fSslCtxNew;
     pSSL_CTX_free fSslCtxFree;
     pSSL_CTX_set_default_verify_paths fSslDefPaths;
+    pSSL_CTX_set_verify fSslCtxSetVerify;
     pSSL_new fSslNew;
     pSSL_free fSslFree;
     pSSL_set_fd fSslSetFd;
     pSSL_ctrl fSslCtrl;
+    pSSL_set1_host fSslSet1Host;
+    pSSL_get0_param fSslGet0Param;
+    pX509_VERIFY_PARAM_set1_host fX509ParamSet1Host;
+    pX509_VERIFY_PARAM_set1_ip_asc fX509ParamSet1Ip;
     pSSL_connect fSslConn;
+    pSSL_get_error fSslGetError;
     pSSL_read fSslRead;
     pSSL_write fSslWrite;
 } OpenSslApi;
@@ -323,11 +342,17 @@ static int lv_load_openssl(void) {
         g_ossl.fSslCtxNew = (pSSL_CTX_new)dlsym(g_ossl.libssl, "SSL_CTX_new");
         g_ossl.fSslCtxFree = (pSSL_CTX_free)dlsym(g_ossl.libssl, "SSL_CTX_free");
         g_ossl.fSslDefPaths = (pSSL_CTX_set_default_verify_paths)dlsym(g_ossl.libssl, "SSL_CTX_set_default_verify_paths");
+        g_ossl.fSslCtxSetVerify = (pSSL_CTX_set_verify)dlsym(g_ossl.libssl, "SSL_CTX_set_verify");
         g_ossl.fSslNew = (pSSL_new)dlsym(g_ossl.libssl, "SSL_new");
         g_ossl.fSslFree = (pSSL_free)dlsym(g_ossl.libssl, "SSL_free");
         g_ossl.fSslSetFd = (pSSL_set_fd)dlsym(g_ossl.libssl, "SSL_set_fd");
         g_ossl.fSslCtrl = (pSSL_ctrl)dlsym(g_ossl.libssl, "SSL_ctrl");
+        g_ossl.fSslSet1Host = (pSSL_set1_host)dlsym(g_ossl.libssl, "SSL_set1_host");
+        g_ossl.fSslGet0Param = (pSSL_get0_param)dlsym(g_ossl.libssl, "SSL_get0_param");
+        g_ossl.fX509ParamSet1Host = (pX509_VERIFY_PARAM_set1_host)dlsym(g_ossl.libssl, "X509_VERIFY_PARAM_set1_host");
+        g_ossl.fX509ParamSet1Ip = (pX509_VERIFY_PARAM_set1_ip_asc)dlsym(g_ossl.libssl, "X509_VERIFY_PARAM_set1_ip_asc");
         g_ossl.fSslConn = (pSSL_connect)dlsym(g_ossl.libssl, "SSL_connect");
+        g_ossl.fSslGetError = (pSSL_get_error)dlsym(g_ossl.libssl, "SSL_get_error");
         g_ossl.fSslRead = (pSSL_read)dlsym(g_ossl.libssl, "SSL_read");
         g_ossl.fSslWrite = (pSSL_write)dlsym(g_ossl.libssl, "SSL_write");
     }
@@ -339,7 +364,7 @@ typedef struct {
     uint8_t h2c[32];
     uint64_t tx_seq;
     uint64_t rx_max_seq;
-    uint64_t rx_bitmap;
+    uint64_t rx_bitmap[16]; // 1024-bit sliding anti-replay window
     int active;
 } LvGcm;
 
@@ -371,7 +396,7 @@ static int lv_gcm_open(LvGcm *g, uint64_t sq, const uint8_t *ct, size_t len, uin
     if (!g->active || len < 16 || sq == 0 || !g_ossl.fCtxNew) return -1;
     if (sq <= g->rx_max_seq) {
         uint64_t diff = g->rx_max_seq - sq;
-        if (diff >= 64u || ((g->rx_bitmap >> diff) & 1ULL)) return -2;
+        if (diff >= 1024u || ((g->rx_bitmap[diff >> 6] >> (diff & 63u)) & 1ULL)) return -2;
     }
     uint8_t nonce[12] = {'B','D','2', 1};
     lv_put64(nonce + 4, sq);
@@ -396,10 +421,26 @@ static int lv_gcm_open(LvGcm *g, uint64_t sq, const uint8_t *ct, size_t len, uin
     if (!ok) return -3;
     if (sq > g->rx_max_seq) {
         uint64_t sh = sq - g->rx_max_seq;
-        g->rx_bitmap = (sh >= 64u) ? 1ULL : ((g->rx_bitmap << sh) | 1ULL);
+        if (sh >= 1024u) {
+            memset(g->rx_bitmap, 0, sizeof(g->rx_bitmap));
+        } else {
+            size_t wsh = (size_t)(sh >> 6);
+            unsigned bsh = (unsigned)(sh & 63u);
+            for (int i = 15; i >= 0; i--) {
+                uint64_t v = 0;
+                int src = i - (int)wsh;
+                if (src >= 0) {
+                    v = g->rx_bitmap[src] << bsh;
+                    if (bsh != 0 && src > 0) v |= (g->rx_bitmap[src - 1] >> (64u - bsh));
+                }
+                g->rx_bitmap[i] = v;
+            }
+        }
+        g->rx_bitmap[0] |= 1ULL;
         g->rx_max_seq = sq;
     } else {
-        g->rx_bitmap |= (1ULL << (g->rx_max_seq - sq));
+        uint64_t diff = g->rx_max_seq - sq;
+        g->rx_bitmap[diff >> 6] |= (1ULL << (diff & 63u));
     }
     return l1 + l2;
 }
@@ -408,7 +449,16 @@ static int lv_gcm_open(LvGcm *g, uint64_t sq, const uint8_t *ct, size_t len, uin
 // 2. RUNTIME dlopen(libavcodec/libavutil) H.264 DECODER (ABI-SAFE ACROSS FFmpeg 4-8)
 // ============================================================================
 
-typedef struct { uint8_t *data[8]; int linesize[8]; } LvAvFrameHead;
+// Frozen AVFrame prefix ABI across FFmpeg 4-8 (libavutil 56-60).
+typedef struct {
+    uint8_t *data[8];
+    int linesize[8];
+    uint8_t **extended_data;
+    int width;
+    int height;
+    int nb_samples;
+    int format;
+} LvAvFrameHead;
 typedef struct { void *buf; int64_t pts; int64_t dts; uint8_t *data; int size; } LvAvPktHead;
 
 typedef const void *(*pAvFindDecByName)(const char *);
@@ -426,6 +476,7 @@ typedef void (*pAvPktFree)(void **);
 typedef int (*pAvNewPkt)(void *, int);
 typedef void (*pAvPktUnref)(void *);
 typedef int (*pAvOptSet)(void *, const char *, const char *, int);
+typedef const char *(*pAvGetPixFmtName)(int);
 
 typedef struct {
     void *lavc, *lavu;
@@ -441,14 +492,15 @@ typedef struct {
     pAvFreeCtx fFreeCtx;
     pAvFrameFree fFrameFree;
     pAvPktFree fPktFree;
+    pAvGetPixFmtName fPixFmtName;
 } LvH264Dec;
 
 static int lv_h264_open(LvH264Dec *d) {
     memset(d, 0, sizeof(*d));
-    const char *avc_names[] = { "libavcodec.so.61", "libavcodec.so.60", "libavcodec.so.59", "libavcodec.so.58", "libavcodec.so" };
-    const char *avu_names[] = { "libavutil.so.59", "libavutil.so.58", "libavutil.so.57", "libavutil.so.56", "libavutil.so" };
-    for (int i = 0; i < 5 && !d->lavc; i++) d->lavc = dlopen(avc_names[i], RTLD_LAZY);
-    for (int i = 0; i < 5 && !d->lavu; i++) d->lavu = dlopen(avu_names[i], RTLD_LAZY);
+    const char *avc_names[] = { "libavcodec.so.62", "libavcodec.so.61", "libavcodec.so.60", "libavcodec.so.59", "libavcodec.so.58", "libavcodec.so" };
+    const char *avu_names[] = { "libavutil.so.60", "libavutil.so.59", "libavutil.so.58", "libavutil.so.57", "libavutil.so.56", "libavutil.so" };
+    for (int i = 0; i < 6 && !d->lavc; i++) d->lavc = dlopen(avc_names[i], RTLD_LAZY);
+    for (int i = 0; i < 6 && !d->lavu; i++) d->lavu = dlopen(avu_names[i], RTLD_LAZY);
     if (!d->lavc || !d->lavu) return -1;
 
     pAvFindDecByName fByName = (pAvFindDecByName)dlsym(d->lavc, "avcodec_find_decoder_by_name");
@@ -466,8 +518,9 @@ static int lv_h264_open(LvH264Dec *d) {
     d->fNewPkt = (pAvNewPkt)dlsym(d->lavc, "av_new_packet");
     d->fPktUnref = (pAvPktUnref)dlsym(d->lavc, "av_packet_unref");
     pAvOptSet fOptSet = (pAvOptSet)dlsym(d->lavu, "av_opt_set");
+    d->fPixFmtName = (pAvGetPixFmtName)dlsym(d->lavu, "av_get_pix_fmt_name");
 
-    if (!fById || !fAlloc || !fOpen || !d->fSend || !d->fRecv || !fFrAlloc || !fPkAlloc || !d->fNewPkt) return -2;
+    if (!fById || !fAlloc || !fOpen || !d->fSend || !d->fRecv || !fFrAlloc || !fPkAlloc || !d->fNewPkt || !d->fPixFmtName) return -2;
 
     // Try hardware-accelerated Linux decoders first (QSV / NVDEC / V4L2-M2M), fallback to low-delay multi-thread SW H.264
     const char *hw_cands[] = { "h264_cuvid", "h264_qsv", "h264_v4l2m2m" };
@@ -506,15 +559,30 @@ static void lv_h264_close(LvH264Dec *d) {
     if (d->ctx && d->fFreeCtx) d->fFreeCtx(&d->ctx);
 }
 
-static void lv_yuv_to_bgra(const LvAvFrameHead *fr, uint32_t w, uint32_t h, uint8_t *bgra) {
-    if (fr->linesize[0] <= 0 || fr->linesize[1] <= 0) return;
-    int is_nv12 = (fr->data[2] == NULL);
-    for (uint32_t y = 0; y < h; y++) {
+static int lv_yuv_to_bgra(const LvAvFrameHead *fr, pAvGetPixFmtName fPixFmtName, uint8_t *bgra) {
+    if (!fr || !fPixFmtName || !bgra) return -1;
+    const char *fmt = fPixFmtName(fr->format);
+    if (!fmt) return -1;
+    int is_nv12 = 0;
+    if (strcmp(fmt, "nv12") == 0) is_nv12 = 1;
+    else if (strcmp(fmt, "yuv420p") == 0 || strcmp(fmt, "yuvj420p") == 0) is_nv12 = 0;
+    else return -1; // Refuse opaque HW surfaces (cuda/qsv/vaapi/drm_prime) and unsupported formats
+
+    int w = fr->width, h = fr->height;
+    if (w <= 0 || h <= 0 || (uint32_t)w > 3840u || (uint32_t)h > 2160u) return -1;
+    int chroma_w = (w + 1) / 2;
+    int min_ls1 = is_nv12 ? chroma_w * 2 : chroma_w;
+    if (!fr->data[0] || !fr->data[1] || (!is_nv12 && !fr->data[2])) return -1;
+    if (fr->linesize[0] < w || fr->linesize[1] <= 0 || fr->linesize[1] < min_ls1 ||
+        (!is_nv12 && (fr->linesize[2] <= 0 || fr->linesize[2] < chroma_w))) return -1;
+
+    uint32_t uw = (uint32_t)w, uh = (uint32_t)h;
+    for (uint32_t y = 0; y < uh; y++) {
         const uint8_t *yr = fr->data[0] + (size_t)y * (size_t)fr->linesize[0];
         const uint8_t *ur = fr->data[1] + (size_t)(y >> 1) * (size_t)fr->linesize[1];
         const uint8_t *vr = is_nv12 ? ur : (fr->data[2] + (size_t)(y >> 1) * (size_t)fr->linesize[2]);
-        uint8_t *dst = bgra + (size_t)y * w * 4u;
-        for (uint32_t x = 0; x < w; x++) {
+        uint8_t *dst = bgra + (size_t)y * (size_t)uw * 4u;
+        for (uint32_t x = 0; x < uw; x++) {
             int Y = (int)yr[x] - 16; if (Y < 0) Y = 0;
             int U = is_nv12 ? ((int)ur[x & ~1u] - 128) : ((int)ur[x >> 1] - 128);
             int V = is_nv12 ? ((int)ur[(x & ~1u) + 1] - 128) : ((int)vr[x >> 1] - 128);
@@ -528,6 +596,7 @@ static void lv_yuv_to_bgra(const LvAvFrameHead *fr, uint32_t w, uint32_t h, uint
             dst[x * 4 + 3] = 255;
         }
     }
+    return 0;
 }
 
 // ============================================================================
@@ -554,40 +623,56 @@ static uint16_t lv_crc16_ccitt(const uint8_t *data, size_t len) {
     return crc;
 }
 
-static void lv_split_host_port(const char *in, char *host_out, size_t host_cap, uint16_t *port_io) {
+static int lv_parse_port(const char *s, uint16_t *out) {
+    if (!s || !s[0]) return -1;
+    unsigned long v = 0;
+    for (const char *p = s; *p; p++) {
+        if (*p < '0' || *p > '9') return -1;
+        v = v * 10ul + (unsigned long)(*p - '0');
+        if (v > 65535ul) return -1;
+    }
+    if (v == 0ul) return -1;
+    *out = (uint16_t)v;
+    return 0;
+}
+
+static int lv_wan_host_char_ok(int v) {
+    return (v >= 'A' && v <= 'Z') || (v >= 'a' && v <= 'z') || (v >= '0' && v <= '9') ||
+           v == '.' || v == '-' || v == ':' || v == '[' || v == ']';
+}
+
+static int lv_split_host_port(const char *in, char *host_out, size_t host_cap, uint16_t *port_io) {
+    if (!in || !in[0] || host_cap < 2) return -1;
     if (in[0] == '[') {
         const char *rb = strchr(in + 1, ']');
-        if (rb) {
-            size_t hl = (size_t)(rb - (in + 1));
-            if (hl >= host_cap) hl = host_cap - 1;
-            memcpy(host_out, in + 1, hl);
-            host_out[hl] = '\0';
-            if (rb[1] == ':' && rb[2]) {
-                int pv = atoi(rb + 2);
-                if (pv > 0 && pv <= 65535) *port_io = (uint16_t)pv;
-            }
-            return;
-        }
+        if (!rb) return -1;
+        size_t hl = (size_t)(rb - (in + 1));
+        if (hl == 0 || hl >= host_cap) return -1;
+        memcpy(host_out, in + 1, hl);
+        host_out[hl] = '\0';
+        if (rb[1] == ':') return lv_parse_port(rb + 2, port_io);
+        return rb[1] == '\0' ? 0 : -1;
     }
     const char *col = strrchr(in, ':');
-    if (col && col == strchr(in, ':') && col[1]) {
+    if (col && col == strchr(in, ':')) {
         size_t hl = (size_t)(col - in);
-        if (hl >= host_cap) hl = host_cap - 1;
+        if (hl == 0 || hl >= host_cap) return -1;
         memcpy(host_out, in, hl);
         host_out[hl] = '\0';
-        int pv = atoi(col + 1);
-        if (pv > 0 && pv <= 65535) *port_io = (uint16_t)pv;
-        return;
+        return lv_parse_port(col + 1, port_io);
     }
-    snprintf(host_out, host_cap, "%s", in);
+    int n = snprintf(host_out, host_cap, "%s", in);
+    return (n > 0 && (size_t)n < host_cap) ? 0 : -1;
 }
 
 // WAN codes and links leave out ".trycloudflare.com"; a name without a dot gets it back.
-static void lv_set_wan_host(const char *name, LvTarget *out) {
+static int lv_set_wan_host(const char *name, LvTarget *out) {
+    if (!name || !name[0]) return -1;
     char full[224];
     int short_name = !strchr(name, '.') && !strchr(name, ':');
-    snprintf(full, sizeof(full), "%s%s", name, short_name ? ".trycloudflare.com" : "");
-    lv_split_host_port(full, out->host, sizeof(out->host), &out->port);
+    int n = snprintf(full, sizeof(full), "%s%s", name, short_name ? ".trycloudflare.com" : "");
+    if (n <= 0 || (size_t)n >= sizeof(full)) return -1;
+    return lv_split_host_port(full, out->host, sizeof(out->host), &out->port);
 }
 
 // Decodes a WAN pairing code ("W..."): mode bit, 6-bit length, 20-bit PIN, host name, 10-bit CRC (see
@@ -607,21 +692,21 @@ static int lv_parse_wan_code(const char *clean, int cn, LvTarget *out) {
     uint32_t pv = 0;
     for (int i = 0; i < 20; i++) pv = (pv << 1) | bits[7 + i];
     int width = mode ? 8 : 5, pos = 27, end = pos + tlen * width;
-    if (tlen <= 0 || pv > 999999u || end + 10 > nb) return 0;
+    char slug[64] = {0};
+    if (tlen <= 0 || tlen >= (int)sizeof(slug) || pv > 999999u || end + 10 > nb) return 0;
     uint8_t packed[83] = {0};
     for (int i = 0; i < end; i++) packed[i >> 3] |= (uint8_t)(bits[i] << (7 - (i & 7)));
     uint32_t got = 0;
     for (int i = 0; i < 10; i++) got = (got << 1) | bits[end + i];
     if (got != (lv_crc16_ccitt(packed, (size_t)(end + 7) / 8u) & 0x03FFu)) return 0;
-    char slug[64] = {0};
     for (int i = 0; i < tlen; i++) {
         int v = 0;
         for (int b = 0; b < width; b++) v = (v << 1) | bits[pos++];
-        if (mode ? (v <= 0x20 || v >= 0x7F) : (v > 26)) return 0;
+        if (mode ? !lv_wan_host_char_ok(v) : (v > 26)) return 0;
         slug[i] = mode ? (char)v : (v == 26 ? '-' : (char)('a' + v));
     }
     out->port = 443; out->tls = 1;
-    lv_set_wan_host(slug, out);
+    if (lv_set_wan_host(slug, out) != 0) return 0;
     if (!out->pin[0]) snprintf(out->pin, sizeof(out->pin), "%06u", (unsigned)pv);
     return 1;
 }
@@ -653,15 +738,18 @@ static int lv_parse_target(const char *raw, const char *opt_pin, LvTarget *out) 
         char *q = strchr(rest, '?');
         if (q) {
             *q++ = '\0';
-            char *pp = strstr(q, "pin=");
-            if (pp && !out->pin[0]) {
-                pp += 4; size_t k = 0;
-                while (pp[k] && pp[k] != '&' && k + 1 < sizeof(out->pin)) { out->pin[k] = pp[k]; k++; }
-                out->pin[k] = '\0';
+            char *tok = q;
+            while (tok && *tok && !out->pin[0]) {
+                char *amp = strchr(tok, '&');
+                if (amp) *amp = '\0';
+                if (strncmp(tok, "pin=", 4) == 0 && tok[4]) {
+                    snprintf(out->pin, sizeof(out->pin), "%s", tok + 4);
+                }
+                tok = amp ? (amp + 1) : NULL;
             }
         }
         char *sl = strchr(rest, '/'); if (sl) *sl = '\0';
-        lv_split_host_port(rest, out->host, sizeof(out->host), &out->port);
+        if (lv_split_host_port(rest, out->host, sizeof(out->host), &out->port) != 0) return -1;
         return out->host[0] ? 0 : -1;
     }
     if (strncasecmp(p, "blooddesk://w/", 14) == 0) {
@@ -671,7 +759,7 @@ static int lv_parse_target(const char *raw, const char *opt_pin, LvTarget *out) 
         *sl++ = '\0';
         if (*sl && !out->pin[0]) snprintf(out->pin, sizeof(out->pin), "%s", sl);
         out->tls = 1; out->port = 443;
-        lv_set_wan_host(rest, out);
+        if (lv_set_wan_host(rest, out) != 0) return -1;
         return out->host[0] ? 0 : -1;
     }
     if (strncasecmp(p, "blooddesk://p/", 14) == 0) {
@@ -683,8 +771,7 @@ static int lv_parse_target(const char *raw, const char *opt_pin, LvTarget *out) 
         char *rest = p + 4, *hash = strchr(rest, '#');
         if (hash) { *hash++ = '\0'; if (*hash && !out->pin[0]) snprintf(out->pin, sizeof(out->pin), "%s", hash); }
         out->tls = 1; out->port = 443;
-        if (strchr(rest, '.')) snprintf(out->host, sizeof(out->host), "%s", rest);
-        else snprintf(out->host, sizeof(out->host), "%s.trycloudflare.com", rest);
+        if (lv_set_wan_host(rest, out) != 0) return -1;
         return out->host[0] ? 0 : -1;
     }
     char clean[140]; int cn = 0;
@@ -733,35 +820,154 @@ static int lv_parse_target(const char *raw, const char *opt_pin, LvTarget *out) 
     }
     if (!strchr(p, '.') && !strchr(p, ':') && lv_parse_wan_code(clean, cn, out)) return 0;
 
-    lv_split_host_port(p, out->host, sizeof(out->host), &out->port);
+    if (lv_split_host_port(p, out->host, sizeof(out->host), &out->port) != 0) return -1;
     if (out->port == 443) out->tls = 1;
     return out->host[0] ? 0 : -1;
 }
 
-typedef struct {
-    int fd;
-    SSL_CTX *sctx;
-    SSL *ssl;
-} LvConn;
+static void lv_b64_encode(const uint8_t *in, size_t len, char *out) {
+    static const char tbl[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    size_t o = 0;
+    for (size_t i = 0; i < len; i += 3) {
+        uint32_t v = ((uint32_t)in[i]) << 16;
+        if (i + 1 < len) v |= ((uint32_t)in[i + 1]) << 8;
+        if (i + 2 < len) v |= (uint32_t)in[i + 2];
+        out[o++] = tbl[(v >> 18) & 63u];
+        out[o++] = tbl[(v >> 12) & 63u];
+        out[o++] = (i + 1 < len) ? tbl[(v >> 6) & 63u] : '=';
+        out[o++] = (i + 2 < len) ? tbl[v & 63u] : '=';
+    }
+    out[o] = '\0';
+}
 
-static int lv_conn_write_all(LvConn *c, const uint8_t *buf, size_t len) {
-    size_t off = 0;
-    while (off < len) {
-        ssize_t n = c->ssl ? g_ossl.fSslWrite(c->ssl, buf + off, (int)(len - off))
-                           : send(c->fd, buf + off, len - off, MSG_NOSIGNAL);
-        if (n <= 0) return -1;
-        off += (size_t)n;
+static int lv_ipv4_is_private(uint32_t ip) {
+    return (ip & 0xFF000000u) == 0x7F000000u || // 127.0.0.0/8
+           (ip & 0xFF000000u) == 0x0A000000u || // 10.0.0.0/8
+           (ip & 0xFFF00000u) == 0xAC100000u || // 172.16.0.0/12
+           (ip & 0xFFFF0000u) == 0xC0A80000u || // 192.168.0.0/16
+           (ip & 0xFFC00000u) == 0x64400000u || // 100.64.0.0/10 (Tailscale CGNAT)
+           (ip & 0xFFFF0000u) == 0xA9FE0000u;   // 169.254.0.0/16
+}
+
+static int lv_ip_version(const char *host) {
+    struct in_addr v4;
+    struct in6_addr v6;
+    if (inet_pton(AF_INET, host, &v4) == 1) return 4;
+    if (inet_pton(AF_INET6, host, &v6) == 1) return 6;
+    return 0;
+}
+
+static int lv_is_private_or_local_ip(const char *host) {
+    struct in_addr v4;
+    struct in6_addr v6;
+    if (inet_pton(AF_INET, host, &v4) == 1) return lv_ipv4_is_private(ntohl(v4.s_addr));
+    if (inet_pton(AF_INET6, host, &v6) == 1) {
+        const uint8_t *b = v6.s6_addr;
+        if (IN6_IS_ADDR_LOOPBACK(&v6)) return 1;            // ::1
+        if ((b[0] & 0xFEu) == 0xFCu) return 1;              // fc00::/7
+        if (b[0] == 0xFEu && (b[1] & 0xC0u) == 0x80u) return 1; // fe80::/10
+        if (IN6_IS_ADDR_V4MAPPED(&v6)) {
+            uint32_t mip = ((uint32_t)b[12] << 24) | ((uint32_t)b[13] << 16) |
+                           ((uint32_t)b[14] << 8)  | (uint32_t)b[15];
+            return lv_ipv4_is_private(mip);
+        }
     }
     return 0;
 }
 
-static int lv_conn_read_exact(LvConn *c, uint8_t *buf, size_t len) {
+typedef struct {
+    int fd;
+    int nonblock;
+    SSL_CTX *sctx;
+    SSL *ssl;
+    pthread_mutex_t ssl_mu; // serializes SSL_read/SSL_write; never held across poll()
+} LvConn;
+
+static int lv_conn_write_all(LvConn *c, const uint8_t *buf, size_t len) {
+    size_t off = 0;
+    int retries = 0;
+    while (off < len) {
+        if (!c->nonblock) {
+            ssize_t n = c->ssl ? g_ossl.fSslWrite(c->ssl, buf + off, (int)(len - off))
+                               : send(c->fd, buf + off, len - off, MSG_NOSIGNAL);
+            if (n <= 0) return -1;
+            off += (size_t)n;
+            continue;
+        }
+        int want = 0;
+        pthread_mutex_lock(&c->ssl_mu);
+        if (c->fd < 0 || (c->ssl && !g_ossl.fSslWrite)) {
+            pthread_mutex_unlock(&c->ssl_mu);
+            return -1;
+        }
+        ssize_t n;
+        if (c->ssl) {
+            int chunk = (len - off > 16384u) ? 16384 : (int)(len - off);
+            n = g_ossl.fSslWrite(c->ssl, buf + off, chunk);
+            if (n <= 0) {
+                int err = g_ossl.fSslGetError ? g_ossl.fSslGetError(c->ssl, (int)n) : 0;
+                if (err == LV_SSL_ERROR_WANT_WRITE) want = POLLOUT;
+                else if (err == LV_SSL_ERROR_WANT_READ) want = POLLIN;
+                else { pthread_mutex_unlock(&c->ssl_mu); return -1; }
+            }
+        } else {
+            n = send(c->fd, buf + off, len - off, MSG_NOSIGNAL);
+            if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) want = POLLOUT;
+            else if (n <= 0) { pthread_mutex_unlock(&c->ssl_mu); return -1; }
+        }
+        pthread_mutex_unlock(&c->ssl_mu);
+        if (n > 0) { off += (size_t)n; retries = 0; continue; }
+        if (want) {
+            if (++retries > 250) return -1;
+            struct pollfd pf = { c->fd, (short)want, 0 };
+            int pr = poll(&pf, 1, 20);
+            if (pr < 0 && errno != EINTR) return -1;
+            if (pr > 0 && (pf.revents & (POLLERR | POLLHUP | POLLNVAL))) return -1;
+        }
+    }
+    return 0;
+}
+
+static int lv_conn_read_exact(LvConn *c, uint8_t *buf, size_t len, volatile int *running) {
     size_t off = 0;
     while (off < len) {
-        ssize_t n = c->ssl ? g_ossl.fSslRead(c->ssl, buf + off, (int)(len - off))
-                           : recv(c->fd, buf + off, len - off, 0);
-        if (n <= 0) return -1;
-        off += (size_t)n;
+        if (running && !__atomic_load_n(running, __ATOMIC_RELAXED)) return -1;
+        if (!c->nonblock) {
+            ssize_t n = c->ssl ? g_ossl.fSslRead(c->ssl, buf + off, (int)(len - off))
+                               : recv(c->fd, buf + off, len - off, 0);
+            if (n <= 0) return -1;
+            off += (size_t)n;
+            continue;
+        }
+        int want = 0;
+        pthread_mutex_lock(&c->ssl_mu);
+        if (c->fd < 0 || (c->ssl && !g_ossl.fSslRead)) {
+            pthread_mutex_unlock(&c->ssl_mu);
+            return -1;
+        }
+        ssize_t n;
+        if (c->ssl) {
+            int chunk = (len - off > 16384u) ? 16384 : (int)(len - off);
+            n = g_ossl.fSslRead(c->ssl, buf + off, chunk);
+            if (n <= 0) {
+                int err = g_ossl.fSslGetError ? g_ossl.fSslGetError(c->ssl, (int)n) : 0;
+                if (err == LV_SSL_ERROR_WANT_READ) want = POLLIN;
+                else if (err == LV_SSL_ERROR_WANT_WRITE) want = POLLOUT;
+                else { pthread_mutex_unlock(&c->ssl_mu); return -1; }
+            }
+        } else {
+            n = recv(c->fd, buf + off, len - off, 0);
+            if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) want = POLLIN;
+            else if (n <= 0) { pthread_mutex_unlock(&c->ssl_mu); return -1; }
+        }
+        pthread_mutex_unlock(&c->ssl_mu);
+        if (n > 0) { off += (size_t)n; continue; }
+        if (want) {
+            struct pollfd pf = { c->fd, (short)want, 0 };
+            int pr = poll(&pf, 1, 20);
+            if (pr < 0 && errno != EINTR) return -1;
+            if (pr > 0 && (pf.revents & (POLLERR | POLLNVAL))) return -1;
+        }
     }
     return 0;
 }
@@ -805,8 +1011,11 @@ static int lv_connect_timeout(int fd, const struct sockaddr *sa, socklen_t len, 
 }
 
 static int lv_ws_connect(LvConn *c, const LvTarget *t) {
-    memset(c, 0, sizeof(*c));
+    // Preserve initialized c->ssl_mu across reconnects.
     c->fd = -1;
+    c->nonblock = 0;
+    c->sctx = NULL;
+    c->ssl = NULL;
     struct addrinfo hints, *res = NULL;
     memset(&hints, 0, sizeof(hints));
     hints.ai_family = AF_UNSPEC;
@@ -830,14 +1039,43 @@ static int lv_ws_connect(LvConn *c, const LvTarget *t) {
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &hs_tv, sizeof(hs_tv));
 
     if (t->tls) {
-        if (!g_ossl.fTlsMethod || !g_ossl.fSslCtxNew || !g_ossl.fSslNew || !g_ossl.fSslConn) return -3;
+        int ip_ver = lv_ip_version(t->host);
+        int allow_self_signed = lv_is_private_or_local_ip(t->host);
+        if (!g_ossl.fTlsMethod || !g_ossl.fSslCtxNew || !g_ossl.fSslNew ||
+            !g_ossl.fSslSetFd || !g_ossl.fSslConn || !g_ossl.fSslRead || !g_ossl.fSslWrite)
+            return -3;
+        if (!allow_self_signed && (!g_ossl.fSslCtxSetVerify || !g_ossl.fSslDefPaths ||
+            (!g_ossl.fSslSet1Host && !(g_ossl.fSslGet0Param && g_ossl.fX509ParamSet1Host))))
+            return -3;
         c->sctx = g_ossl.fSslCtxNew(g_ossl.fTlsMethod());
         if (!c->sctx) return -4;
-        if (g_ossl.fSslDefPaths) g_ossl.fSslDefPaths(c->sctx);
+        if (allow_self_signed) {
+            if (g_ossl.fSslCtxSetVerify) g_ossl.fSslCtxSetVerify(c->sctx, LV_SSL_VERIFY_NONE, NULL);
+        } else {
+            if (!g_ossl.fSslDefPaths(c->sctx)) return -4;
+            g_ossl.fSslCtxSetVerify(c->sctx, LV_SSL_VERIFY_PEER, NULL);
+        }
         c->ssl = g_ossl.fSslNew(c->sctx);
         if (!c->ssl) return -5;
-        g_ossl.fSslSetFd(c->ssl, fd);
-        if (g_ossl.fSslCtrl) g_ossl.fSslCtrl(c->ssl, LV_SSL_CTRL_SET_TLSEXT_HOSTNAME, 0, (void *)t->host);
+        if (!g_ossl.fSslSetFd(c->ssl, fd)) return -5;
+        // RFC 6066 forbids literal IPv4/IPv6 addresses in SNI.
+        if (ip_ver == 0 && g_ossl.fSslCtrl)
+            g_ossl.fSslCtrl(c->ssl, LV_SSL_CTRL_SET_TLSEXT_HOSTNAME, 0, (void *)t->host);
+        if (!allow_self_signed) {
+            if (ip_ver == 0) {
+                int host_ok = 0;
+                if (g_ossl.fSslSet1Host) host_ok = g_ossl.fSslSet1Host(c->ssl, t->host);
+                else {
+                    X509_VERIFY_PARAM *vp = g_ossl.fSslGet0Param(c->ssl);
+                    host_ok = vp ? g_ossl.fX509ParamSet1Host(vp, t->host, strlen(t->host)) : 0;
+                }
+                if (host_ok != 1) return -6;
+            } else {
+                if (!g_ossl.fSslGet0Param || !g_ossl.fX509ParamSet1Ip) return -6;
+                X509_VERIFY_PARAM *vp = g_ossl.fSslGet0Param(c->ssl);
+                if (!vp || g_ossl.fX509ParamSet1Ip(vp, t->host) != 1) return -6;
+            }
+        }
         if (g_ossl.fSslConn(c->ssl) != 1) return -6;
     }
 
@@ -849,22 +1087,30 @@ static int lv_ws_connect(LvConn *c, const LvTarget *t) {
     } else {
         snprintf(host_hdr, sizeof(host_hdr), "%s%s%s:%u", lb, t->host, rb, (unsigned)t->port);
     }
-    char req[512];
+    uint8_t ws_nonce[16];
+    char ws_key[32];
+    lv_rand_bytes(ws_nonce, sizeof(ws_nonce));
+    lv_b64_encode(ws_nonce, sizeof(ws_nonce), ws_key);
+    char req[640];
     int rn = snprintf(req, sizeof(req),
         "GET /ws HTTP/1.1\r\nHost: %s\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
-        "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
-        host_hdr);
+        "Sec-WebSocket-Key: %s\r\nSec-WebSocket-Version: 13\r\n\r\n",
+        host_hdr, ws_key);
+    if (rn <= 0 || (size_t)rn >= sizeof(req)) return -7;
     if (lv_conn_write_all(c, (const uint8_t *)req, (size_t)rn) != 0) return -7;
     char hdr[1024]; size_t hp = 0;
     while (hp + 1 < sizeof(hdr)) {
         uint8_t ch = 0;
-        if (lv_conn_read_exact(c, &ch, 1) != 0) return -8;
+        if (lv_conn_read_exact(c, &ch, 1, NULL) != 0) return -8;
         hdr[hp++] = (char)ch;
         if (hp >= 4 && memcmp(hdr + hp - 4, "\r\n\r\n", 4) == 0) break;
     }
     hdr[hp] = '\0';
-    if (!strstr(hdr, "101")) return -9;
+    if (hp < 12 || strncmp(hdr, "HTTP/1.1 101", 12) != 0 || (hdr[12] != ' ' && hdr[12] != '\r')) return -9;
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &no_tv, sizeof(no_tv));
+    int fl = fcntl(fd, F_GETFL, 0);
+    if (fl < 0 || fcntl(fd, F_SETFL, fl | O_NONBLOCK) < 0) return -10;
+    c->nonblock = 1;
     return 0;
 }
 
@@ -1030,6 +1276,7 @@ static void lv_conn_close(LvConn *c) {
     if (c->ssl && g_ossl.fSslFree) { g_ossl.fSslFree(c->ssl); c->ssl = NULL; }
     if (c->sctx && g_ossl.fSslCtxFree) { g_ossl.fSslCtxFree(c->sctx); c->sctx = NULL; }
     if (c->fd >= 0) { close(c->fd); c->fd = -1; }
+    c->nonblock = 0;
 }
 
 static uint16_t keysym_to_vk(unsigned long ks) {
@@ -1121,10 +1368,98 @@ typedef struct {
 
 static const char *const LV_JPEG_MSG = "This host sends JPEG instead of H.264 (install ffmpeg on Linux or use the web viewer)";
 
+static int lv_spawn_clip_tool(char *const argv[], const uint8_t *data, size_t len) {
+    int in_fd[2], err_fd[2];
+    if (pipe(in_fd) != 0) return -1;
+    if (pipe(err_fd) != 0) { close(in_fd[0]); close(in_fd[1]); return -1; }
+    fcntl(err_fd[1], F_SETFD, FD_CLOEXEC);
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(in_fd[0]); close(in_fd[1]);
+        close(err_fd[0]); close(err_fd[1]);
+        return -1;
+    }
+    if (pid == 0) {
+        // Double-fork so wl-copy/xclip selection owner daemonizes with zero zombie reaping risk.
+        pid_t gp = fork();
+        if (gp < 0) {
+            int e = errno;
+            ssize_t ig = write(err_fd[1], &e, sizeof(e)); (void)ig;
+            _exit(127);
+        }
+        if (gp == 0) {
+            close(in_fd[1]);
+            close(err_fd[0]);
+            dup2(in_fd[0], STDIN_FILENO);
+            close(in_fd[0]);
+            int dn = open("/dev/null", O_WRONLY);
+            if (dn >= 0) { dup2(dn, STDOUT_FILENO); dup2(dn, STDERR_FILENO); close(dn); }
+            execvp(argv[0], argv);
+            int e = errno;
+            ssize_t ig = write(err_fd[1], &e, sizeof(e)); (void)ig;
+            close(err_fd[1]);
+            _exit(127);
+        }
+        close(in_fd[0]); close(in_fd[1]);
+        close(err_fd[0]); close(err_fd[1]);
+        _exit(0);
+    }
+    close(in_fd[0]);
+    close(err_fd[1]);
+    while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {}
+    int e = 0;
+    ssize_t er;
+    do { er = read(err_fd[0], &e, sizeof(e)); } while (er < 0 && errno == EINTR);
+    close(err_fd[0]);
+    if (er > 0) { close(in_fd[1]); return -1; } // execvp/fork failed (try fallback tool)
+
+    int fl = fcntl(in_fd[1], F_GETFL, 0);
+    if (fl >= 0) fcntl(in_fd[1], F_SETFL, fl | O_NONBLOCK);
+    size_t off = 0;
+    uint64_t deadline = lv_now_us() + 250000ULL;
+    while (off < len) {
+        struct pollfd pf = { in_fd[1], POLLOUT, 0 };
+        int pr = poll(&pf, 1, 20);
+        if (pr < 0) { if (errno == EINTR) continue; break; }
+        if (pr > 0 && (pf.revents & (POLLERR | POLLHUP | POLLNVAL))) break;
+        if (pr == 0) { if (lv_now_us() >= deadline) break; continue; }
+        ssize_t w = write(in_fd[1], data + off, len - off);
+        if (w > 0) { off += (size_t)w; continue; }
+        if (w < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) {
+            if (lv_now_us() >= deadline) break;
+            continue;
+        }
+        break;
+    }
+    close(in_fd[1]);
+    return (off == len) ? 0 : -2;
+}
+
+static void lv_set_local_clipboard(const uint8_t *src, size_t len) {
+    if (!src || len == 0 || len > 1024u * 1024u) return;
+    const char *wl = getenv("WAYLAND_DISPLAY");
+    char *const wl_argv[] = { "wl-copy", NULL };
+    char *const xc_argv[] = { "xclip", "-i", "-selection", "clipboard", NULL };
+    if (wl && wl[0]) {
+        if (lv_spawn_clip_tool(wl_argv, src, len) == -1) lv_spawn_clip_tool(xc_argv, src, len);
+    } else {
+        if (lv_spawn_clip_tool(xc_argv, src, len) == -1) lv_spawn_clip_tool(wl_argv, src, len);
+    }
+}
+
 static int lv_send_bdk(LvApp *a, uint8_t kind, uint8_t flags, const uint8_t *pl, size_t plen) {
-    uint8_t inner[512];
-    uint8_t outer[560];
-    if (16 + plen > sizeof(inner)) return -1;
+    if (plen > 2u * 1024u * 1024u) return -1;
+    uint8_t inner_stack[512];
+    uint8_t outer_stack[560];
+    size_t inner_len = 16u + plen;
+    size_t outer_cap = inner_len + 32u;
+    uint8_t *inner = (inner_len <= sizeof(inner_stack)) ? inner_stack : (uint8_t *)malloc(inner_len);
+    uint8_t *outer = (outer_cap <= sizeof(outer_stack)) ? outer_stack : (uint8_t *)malloc(outer_cap);
+    if (!inner || !outer) {
+        if (inner != inner_stack) free(inner);
+        if (outer != outer_stack) free(outer);
+        return -1;
+    }
     pthread_mutex_lock(&a->tx_mu);
     uint32_t seq = a->tx_seq++;
     inner[0]='B'; inner[1]='D'; inner[2]='K'; inner[3]='1';
@@ -1134,7 +1469,7 @@ static int lv_send_bdk(LvApp *a, uint8_t kind, uint8_t flags, const uint8_t *pl,
     int rc = -1;
     if (a->gcm.active && kind != LV_KIND_AUTH_PROOF) {
         uint64_t aseq = 0;
-        int sl = lv_gcm_seal(&a->gcm, inner, 16 + plen, outer + 16, &aseq);
+        int sl = lv_gcm_seal(&a->gcm, inner, inner_len, outer + 16, &aseq);
         if (sl > 0) {
             outer[0]='B'; outer[1]='D'; outer[2]='K'; outer[3]='1';
             outer[4]=LV_KIND_ENCRYPTED; outer[5]=1; outer[6]=0; outer[7]=0;
@@ -1142,9 +1477,11 @@ static int lv_send_bdk(LvApp *a, uint8_t kind, uint8_t flags, const uint8_t *pl,
             rc = lv_ws_send_frame(&a->conn, 0x02, outer, (size_t)(16 + sl));
         }
     } else {
-        rc = lv_ws_send_frame(&a->conn, 0x02, inner, 16 + plen);
+        rc = lv_ws_send_frame(&a->conn, 0x02, inner, inner_len);
     }
     pthread_mutex_unlock(&a->tx_mu);
+    if (inner != inner_stack) free(inner);
+    if (outer != outer_stack) free(outer);
     return rc;
 }
 
@@ -1166,19 +1503,23 @@ static void lv_derive_keys(const uint8_t sh[32], const uint8_t nonce[32], const 
 static void *lv_rx_thread(void *arg) {
     LvApp *a = (LvApp *)arg;
     uint8_t *buf = (uint8_t *)malloc(2 * 1024 * 1024);
+    uint8_t *frag = (uint8_t *)malloc(2 * 1024 * 1024);
     uint8_t *dec_b = (uint8_t *)malloc(2 * 1024 * 1024);
-    while (a->running && buf && dec_b) {
+    int in_frag = 0;
+    size_t frag_len = 0;
+    while (a->running && buf && frag && dec_b) {
         uint8_t hdr[2];
-        if (lv_conn_read_exact(&a->conn, hdr, 2) != 0) break;
+        if (lv_conn_read_exact(&a->conn, hdr, 2, &a->running) != 0) break;
+        int fin = (hdr[0] & 0x80u) != 0;
         uint8_t op = hdr[0] & 0x0Fu;
         int masked = (hdr[1] & 0x80u) != 0;
         uint64_t len = hdr[1] & 0x7Fu;
-        if (len == 126) { uint8_t b2[2]; if (lv_conn_read_exact(&a->conn, b2, 2) != 0) break; len = ((uint64_t)b2[0] << 8) | b2[1]; }
-        else if (len == 127) { uint8_t b8[8]; if (lv_conn_read_exact(&a->conn, b8, 8) != 0) break; len = 0; for (int i=0;i<8;i++) len = (len << 8) | b8[i]; }
+        if (len == 126) { uint8_t b2[2]; if (lv_conn_read_exact(&a->conn, b2, 2, &a->running) != 0) break; len = ((uint64_t)b2[0] << 8) | b2[1]; }
+        else if (len == 127) { uint8_t b8[8]; if (lv_conn_read_exact(&a->conn, b8, 8, &a->running) != 0) break; len = 0; for (int i=0;i<8;i++) len = (len << 8) | b8[i]; }
         uint8_t mk[4] = {0};
-        if (masked && lv_conn_read_exact(&a->conn, mk, 4) != 0) break;
+        if (masked && lv_conn_read_exact(&a->conn, mk, 4, &a->running) != 0) break;
         if (len > 2 * 1024 * 1024) break;
-        if (len > 0 && lv_conn_read_exact(&a->conn, buf, (size_t)len) != 0) break;
+        if (len > 0 && lv_conn_read_exact(&a->conn, buf, (size_t)len, &a->running) != 0) break;
         if (masked) for (size_t i = 0; i < len; i++) buf[i] ^= mk[i & 3];
         if (op == 0x08) break;
         if (op == 0x09) {
@@ -1192,29 +1533,62 @@ static void *lv_rx_thread(void *arg) {
             __atomic_store_n(&a->last_rx_us, lv_now_us(), __ATOMIC_RELAXED);
             continue;
         }
-        if (op != 0x02 || len < 16 || buf[0]!='B' || buf[1]!='D' || buf[2]!='K' || buf[3]!='1') continue;
 
-        const uint8_t *cur = buf;
+        const uint8_t *cur = NULL;
+        size_t cur_len = 0;
+        if (op == 0x02) {
+            if (fin) {
+                in_frag = 0; frag_len = 0;
+                cur = buf; cur_len = (size_t)len;
+            } else {
+                if (len > 0) memcpy(frag, buf, (size_t)len);
+                frag_len = (size_t)len;
+                in_frag = 1;
+                continue;
+            }
+        } else if (op == 0x00) {
+            if (!in_frag) continue;
+            if (frag_len + (size_t)len > 2u * 1024u * 1024u) { in_frag = 0; frag_len = 0; break; }
+            if (len > 0) memcpy(frag + frag_len, buf, (size_t)len);
+            frag_len += (size_t)len;
+            if (!fin) continue;
+            cur = frag; cur_len = frag_len;
+            in_frag = 0; frag_len = 0;
+        } else {
+            continue;
+        }
+        if (cur_len < 16 || cur[0]!='B' || cur[1]!='D' || cur[2]!='K' || cur[3]!='1') continue;
+
         uint8_t kind = cur[4], flags = cur[5];
         uint32_t seq = lv_u32le(cur + 8), plen = lv_u32le(cur + 12);
-        if (16u + plen > len) continue;
+        if (16u + (size_t)plen > cur_len) continue;
         const uint8_t *pl = cur + 16;
         __atomic_store_n(&a->last_rx_us, lv_now_us(), __ATOMIC_RELAXED);
 
         if (kind == LV_KIND_ENCRYPTED) {
-            int dl = -1;
+            int dl = -1, promoted = 0;
+            pthread_mutex_lock(&a->tx_mu);
             if (a->gcm.active) dl = lv_gcm_open(&a->gcm, seq, pl, plen, dec_b);
             else if (a->has_pin) {
                 dl = lv_gcm_open(&a->pend_pin, seq, pl, plen, dec_b);
-                if (dl > 0) { a->gcm = a->pend_pin; a->has_pin = 0; a->has_pass = 0; a->authed = 1; uint8_t q = 1; lv_send_bdk(a, LV_KIND_SET_QUALITY, 0, &q, 1); }
-                else if (a->has_pass) {
+                if (dl > 0) {
+                    a->gcm = a->pend_pin;
+                    a->has_pin = 0; a->has_pass = 0; a->authed = 1;
+                    promoted = 1;
+                } else if (a->has_pass) {
                     dl = lv_gcm_open(&a->pend_pass, seq, pl, plen, dec_b);
-                    if (dl > 0) { a->gcm = a->pend_pass; a->has_pin = 0; a->has_pass = 0; a->authed = 1; uint8_t q = 1; lv_send_bdk(a, LV_KIND_SET_QUALITY, 0, &q, 1); }
+                    if (dl > 0) {
+                        a->gcm = a->pend_pass;
+                        a->has_pin = 0; a->has_pass = 0; a->authed = 1;
+                        promoted = 1;
+                    }
                 }
             }
+            pthread_mutex_unlock(&a->tx_mu);
+            if (promoted) { uint8_t q = 1; lv_send_bdk(a, LV_KIND_SET_QUALITY, 0, &q, 1); }
             if (dl < 16 || dec_b[0]!='B' || dec_b[1]!='D' || dec_b[2]!='K' || dec_b[3]!='1') continue;
             kind = dec_b[4]; flags = dec_b[5]; seq = lv_u32le(dec_b + 8); plen = lv_u32le(dec_b + 12);
-            if (16u + plen > (size_t)dl) continue;
+            if (16u + (size_t)plen > (size_t)dl) continue;
             pl = dec_b + 16;
         }
 
@@ -1226,6 +1600,7 @@ static void *lv_rx_thread(void *arg) {
             uint8_t p1[32], p2[32] = {0};
             lv_compute_proof(pl, (const uint8_t *)a->tgt.pin, strlen(a->tgt.pin), p1);
             uint8_t slen = pl[64];
+            pthread_mutex_lock(&a->tx_mu);
             if (slen > 0 && 65u + slen <= plen && slen < 96) {
                 char salt[96] = {0}; memcpy(salt, pl + 65, slen);
                 char pm[256]; int pn = snprintf(pm, sizeof(pm), "BDK-PASS-V1:%s:%s", salt, a->tgt.pin);
@@ -1239,6 +1614,7 @@ static void *lv_rx_thread(void *arg) {
             memset(&a->pend_pin, 0, sizeof(a->pend_pin));
             lv_derive_keys(sh, pl, p1, a->pend_pin.c2h, a->pend_pin.h2c);
             a->pend_pin.tx_seq = 1; a->pend_pin.active = 1; a->has_pin = 1;
+            pthread_mutex_unlock(&a->tx_mu);
             uint8_t outp[96]; memcpy(outp, cpk, 32); memcpy(outp + 32, p1, 32); memcpy(outp + 64, p2, 32);
             lv_send_bdk(a, LV_KIND_AUTH_PROOF, 2, outp, 96);
         } else if (kind == LV_KIND_AUTH_OK && (flags & 1) == 0) {
@@ -1260,31 +1636,36 @@ static void *lv_rx_thread(void *arg) {
             uint64_t d = lv_now_us() - s;
             a->rtt_ms = (int)((d + 500ULL) / 1000ULL);
             if (a->rtt_ms < 1) a->rtt_ms = 1;
+        } else if (kind == LV_KIND_CLIPBOARD && plen > 0) {
+            lv_set_local_clipboard(pl, (size_t)plen);
         } else if (kind == LV_KIND_JPEG_FRAME) {
             if (__atomic_exchange_n(&a->jpeg_warned, 1, __ATOMIC_RELAXED) == 0) {
                 fprintf(stderr, "[blooddesk] %s\n", LV_JPEG_MSG);
             }
         } else if (kind == LV_KIND_H264_FRAME && plen >= 10) {
             uint8_t ab[4]; lv_put32(ab, seq); lv_send_bdk(a, LV_KIND_FRAME_ACK, 0, ab, 4);
-            uint16_t fw = lv_u16le(pl), fh = lv_u16le(pl + 2);
             uint32_t nl = lv_u32le(pl + 6);
-            if (10u + nl <= plen && a->dec.ctx) {
+            if (nl > 0 && nl <= 2u * 1024u * 1024u && 10u + (size_t)nl <= (size_t)plen && a->dec.ctx) {
                 if (a->dec.fNewPkt(a->dec.pkt, (int)nl) == 0) {
                     LvAvPktHead *pk = (LvAvPktHead *)a->dec.pkt;
                     memcpy(pk->data, pl + 10, nl);
                     if (a->dec.fSend(a->dec.ctx, a->dec.pkt) == 0) {
                         while (a->dec.fRecv(a->dec.ctx, a->dec.frame) == 0) {
                             LvAvFrameHead *fr = (LvAvFrameHead *)a->dec.frame;
-                            if (fr->data[0] && fr->data[1]) {
+                            int dfw = fr->width, dfh = fr->height;
+                            if (dfw > 0 && dfh > 0 && (uint32_t)dfw <= 3840u && (uint32_t)dfh <= 2160u &&
+                                fr->data[0] && fr->data[1]) {
+                                uint32_t fw = (uint32_t)dfw, fh = (uint32_t)dfh;
                                 pthread_mutex_lock(&a->fb_mu);
-                                size_t need = (size_t)fw * fh * 4u;
+                                size_t need = (size_t)fw * (size_t)fh * 4u;
                                 if (a->bgra_cap < need) {
                                     uint8_t *nb = (uint8_t *)realloc(a->bgra, need);
                                     if (nb) { a->bgra = nb; a->bgra_cap = need; }
                                 }
-                                if (a->bgra) {
-                                    lv_yuv_to_bgra(fr, fw, fh, a->bgra);
-                                    a->fb_w = fw; a->fb_h = fh; a->fb_dirty = 1; a->frames++;
+                                if (a->bgra && a->bgra_cap >= need) {
+                                    if (lv_yuv_to_bgra(fr, a->dec.fPixFmtName, a->bgra) == 0) {
+                                        a->fb_w = fw; a->fb_h = fh; a->fb_dirty = 1; a->frames++;
+                                    }
                                 }
                                 pthread_mutex_unlock(&a->fb_mu);
                             }
@@ -1296,7 +1677,7 @@ static void *lv_rx_thread(void *arg) {
             }
         }
     }
-    free(buf); free(dec_b);
+    free(buf); free(frag); free(dec_b);
     a->running = 0;
     return NULL;
 }
@@ -1347,6 +1728,7 @@ int32_t bd_viewer_run(const uint8_t *target, size_t target_len, const uint8_t *p
     if (!dpy) return -5;
 
     lv_h264_open(&app.dec);
+    pthread_mutex_init(&app.conn.ssl_mu, NULL);
     int conn_rc = lv_ws_connect(&app.conn, &app.tgt);
     if (conn_rc != 0) {
         const char *why = (conn_rc == -1) ? "DNS lookup failed"
@@ -1356,6 +1738,7 @@ int32_t bd_viewer_run(const uint8_t *target, size_t target_len, const uint8_t *p
             : "handshake failed";
         fprintf(stderr, "[blooddesk] Could not connect to %s:%u (%s)\n", app.tgt.host, (unsigned)app.tgt.port, why);
         lv_conn_close(&app.conn);
+        pthread_mutex_destroy(&app.conn.ssl_mu);
         lv_h264_close(&app.dec);
         fClose(dpy);
         return -6;
@@ -1498,12 +1881,18 @@ int32_t bd_viewer_run(const uint8_t *target, size_t target_len, const uint8_t *p
                     if (fGrab(dpy, win, 1, 1, 1, 0) == 0) grabbed = 1;
                 } else if (ev.type == 10 && ev.xfocus.mode != 1 && ev.xfocus.mode != 2) { // FocusOut (skip NotifyGrab/NotifyUngrab)
                     if (grabbed && fUngrab) { fUngrab(dpy, 0); grabbed = 0; }
-                    // The release of a key held now goes to another window, so release it on the host here.
+                    // The release of a key or button held now goes to another window, so release it on the host here.
                     for (int vk = 1; vk < 256; vk++) {
                         if (!held[vk]) continue;
                         held[vk] = 0;
                         uint8_t kb[6] = {0}; lv_put16(kb, (uint16_t)vk);
                         if (app.authed) lv_send_bdk(&app, LV_KIND_KEY_EVENT, 0, kb, 6);
+                    }
+                    for (int b = 1; b <= 3; b++) {
+                        if (!held_btn[b]) continue;
+                        held_btn[b] = 0;
+                        uint8_t bb[2] = { (uint8_t)(b == 3 ? 1 : (b == 2 ? 2 : 0)), 0 };
+                        if (app.authed) lv_send_bdk(&app, LV_KIND_MOUSE_BUTTON, 0, bb, 2);
                     }
                 } else if ((ev.type == 2 || ev.type == 3) && fKeysym && app.authed) {
                     int down = (ev.type == 2);
@@ -1520,6 +1909,14 @@ int32_t bd_viewer_run(const uint8_t *target, size_t target_len, const uint8_t *p
                         fs.xclient.data.l[0] = fullscr ? 1 : 0; fs.xclient.data.l[1] = (long)wm_fs;
                         fSendEv(dpy, root, 0, (1L<<20)|(1L<<19), &fs);
                     } else if (down && ctrl && alt && ks == 0xFF50) { // Ctrl+Alt+Home grab toggle
+                        static const uint16_t mod_vks[4] = { 0x11, 0xA3, 0x12, 0xA5 }; // Ctrl_L/R, Alt_L/R
+                        for (int m = 0; m < 4; m++) {
+                            uint16_t mv = mod_vks[m];
+                            if (!held[mv]) continue;
+                            held[mv] = 0;
+                            uint8_t kb[6] = {0}; lv_put16(kb, mv);
+                            lv_send_bdk(&app, LV_KIND_KEY_EVENT, 0, kb, 6);
+                        }
                         if (grabbed && fUngrab) { fUngrab(dpy, 0); grabbed = 0; }
                         else if (!grabbed && fGrab && fGrab(dpy, win, 1, 1, 1, 0) == 0) { grabbed = 1; }
                     } else {
@@ -1638,6 +2035,7 @@ int32_t bd_viewer_run(const uint8_t *target, size_t target_len, const uint8_t *p
         pthread_join(rx_tid, NULL);
         lv_conn_close(&app.conn);
         memset(held, 0, sizeof(held)); // the host releases held keys when a session ends
+        memset(held_btn, 0, sizeof(held_btn));
 
         if (__atomic_load_n(&app.auth_rejected, __ATOMIC_ACQUIRE)) {
             snprintf(title, sizeof(title), "BloodDesk — %s · %s", app.tgt.host, app.auth_err);
@@ -1745,6 +2143,7 @@ int32_t bd_viewer_run(const uint8_t *target, size_t target_len, const uint8_t *p
     free(app.bgra);
     if (fFreeGC) fFreeGC(dpy, gc);
     fClose(dpy);
+    pthread_mutex_destroy(&app.conn.ssl_mu);
     pthread_mutex_destroy(&app.tx_mu);
     pthread_mutex_destroy(&app.fb_mu);
     return exit_code;

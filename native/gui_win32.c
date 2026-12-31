@@ -6,6 +6,7 @@
 
 #define WIN32_LEAN_AND_MEAN
 #include <winsock2.h>
+#include <ws2tcpip.h>
 #include <windows.h>
 #include <bcrypt.h>
 #include <dwmapi.h>
@@ -14,6 +15,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <io.h>
 #include <math.h>
 
 #ifndef DWMWA_USE_IMMERSIVE_DARK_MODE
@@ -50,14 +52,16 @@
 #define ID_EDIT_REMOTE  1001
 #define ID_EDIT_PASS    1002
 #define ID_EDIT_RENAME  1003
+#define ID_EDIT_RELAY   1004
 #define ID_TIMER_POLL   2001
 #define MAX_RECENTS     64
-#define WM_CF_READY     (WM_USER + 1)
-#define WM_WAN_LIVE     (WM_USER + 2)
-#define WM_UPD_READY    (WM_USER + 3)
-#define WM_UPD_DONE     (WM_USER + 4)
+#define WM_CF_READY          (WM_USER + 1)
+#define WM_WAN_LIVE          (WM_USER + 2)
+#define WM_UPD_READY         (WM_USER + 3)
+#define WM_UPD_DONE          (WM_USER + 4)
+#define WM_UPD_STOP_CHILDREN (WM_USER + 5)
 
-#define BD_CUR_VERSION  "3.4.13"
+#define BD_CUR_VERSION  "3.5.0"
 #define BD_REPO_SLUG    "Dafenxz0/blooddesk"
 
 extern int32_t bd_win_list_windows(uint8_t *dst, size_t cap);
@@ -114,6 +118,12 @@ typedef struct {
     const char *t_upd_fail;
     const char *src_lbl;
     const char *full_screen;
+    const char *relay_lbl;
+    const char *relay_ph;
+    const char *t_relay_saved;
+    const char *t_relay_cleared;
+    const char *t_no_relay;
+    const char *t_relay_fail;
 } LangPack;
 
 static const LangPack LANGS[LANG_COUNT] = {
@@ -131,7 +141,9 @@ static const LangPack LANGS[LANG_COUNT] = {
       "Inicio con Windows activado", "Inicio con Windows desactivado", "Modo %d FPS activado", "PC Remoto",
       "Ej: PC de Dafenx", "Nombre guardado",
       "Actualizar %s", "Actualizando...", "Abriendo página de descarga...",
-      "Fuente", "Pantalla completa" },
+      "Fuente", "Pantalla completa",
+      "Relay", "host:21116 (opcional)", "Relay guardado", "Relay quitado",
+      "Configura un servidor Relay para conectar por ID", "No se pudo abrir el túnel Relay" },
     // 1: English
     { "EN", "In session", "Online · 4G", "Tailscale P2P", "Starting...", "Ready · Wi-Fi",
       "Generating QR...", "Scan with BloodDesk Android", "Copy access code", "New",
@@ -146,7 +158,9 @@ static const LangPack LANGS[LANG_COUNT] = {
       "Auto-start enabled", "Auto-start disabled", "%d FPS mode active", "Remote PC",
       "e.g. Dafenx's PC", "Name saved",
       "Update %s", "Updating...", "Opening release page...",
-      "Source", "Full screen" },
+      "Source", "Full screen",
+      "Relay", "host:21116 (optional)", "Relay saved", "Relay cleared",
+      "Set a Relay server to connect by Device ID", "Could not start Relay tunnel" },
     // 2: Français
     { "FR", "En session", "En ligne · 4G", "Tailscale P2P", "Connexion...", "Prêt",
       "Chargement QR...", "Scannez avec BloodDesk Android", "Copier le code d'accès", "Nouveau",
@@ -161,7 +175,9 @@ static const LangPack LANGS[LANG_COUNT] = {
       "Démarrage auto activé", "Démarrage auto désactivé", "Mode %d FPS actif", "PC Distant",
       "ex. PC de Dafenx", "Nom enregistré",
       "MàJ %s", "Mise à jour...", "Ouverture de la page...",
-      "Source", "Plein écran" },
+      "Source", "Plein écran",
+      "Relais", "hôte:21116 (optionnel)", "Relais enregistré", "Relais effacé",
+      "Configurez un serveur Relais pour l'ID", "Impossible de démarrer le tunnel Relais" },
     // 3: Deutsch
     { "DE", "Verbunden", "Online · 4G", "Tailscale P2P", "Verbinde...", "Bereit",
       "QR wird geladen...", "Mit BloodDesk Android scannen", "Zugangscode kopieren", "Neu",
@@ -176,7 +192,9 @@ static const LangPack LANGS[LANG_COUNT] = {
       "Autostart aktiviert", "Autostart deaktiviert", "%d-FPS-Modus aktiv", "Remote-PC",
       "z. B. Dafenx' PC", "Name gespeichert",
       "Update %s", "Lade Update...", "Öffne Downloadseite...",
-      "Quelle", "Vollbild" },
+      "Quelle", "Vollbild",
+      "Relay", "host:21116 (optional)", "Relay gespeichert", "Relay entfernt",
+      "Relay-Server für Geräte-ID festlegen", "Relay-Tunnel konnte nicht starten" },
     // 4: Português
     { "PT", "Em sessão", "Online · 4G", "Tailscale P2P", "Conectando...", "Pronto",
       "Carregando QR...", "Escaneie no BloodDesk Android", "Copiar código de acesso", "Novo",
@@ -191,7 +209,9 @@ static const LangPack LANGS[LANG_COUNT] = {
       "Início automático ativado", "Início automático desativado", "Modo %d FPS ativo", "PC Remoto",
       "Ex: PC do Dafenx", "Nome salvo",
       "Atualizar %s", "Atualizando...", "Abrindo página de download...",
-      "Fonte", "Tela cheia" },
+      "Fonte", "Tela cheia",
+      "Relay", "host:21116 (opcional)", "Relay salvo", "Relay removido",
+      "Configure um servidor Relay para conectar por ID", "Não foi possível iniciar o túnel Relay" },
     // 5: Italiano
     { "IT", "In sessione", "Online · 4G", "Tailscale P2P", "Connessione...", "Pronto",
       "Caricamento QR...", "Scansiona con BloodDesk Android", "Copia codice di accesso", "Nuovo",
@@ -206,7 +226,9 @@ static const LangPack LANGS[LANG_COUNT] = {
       "Avvio con Windows attivo", "Avvio con Windows disattivo", "Modalità %d FPS attiva", "PC Remoto",
       "Es: PC di Dafenx", "Nome salvato",
       "Aggiorna %s", "Aggiorno...", "Apertura pagina download...",
-      "Sorgente", "Schermo intero" },
+      "Sorgente", "Schermo intero",
+      "Relay", "host:21116 (opzionale)", "Relay salvato", "Relay rimosso",
+      "Imposta un server Relay per connetterti per ID", "Impossibile avviare il tunnel Relay" },
     // 6: 日本語
     { "JA", "接続中", "オンライン · 4G", "Tailscale P2P", "接続中...", "待機中",
       "QR読込中...", "BloodDesk Androidでスキャン", "アクセスコードをコピー", "更新",
@@ -221,7 +243,9 @@ static const LangPack LANGS[LANG_COUNT] = {
       "自動起動を有効にしました", "自動起動を無効にしました", "%d FPS モード有効", "リモートPC",
       "例: 自宅PC", "名前を保存しました",
       "更新 %s", "更新中...", "リリースページを開きます...",
-      "画面", "フルスクリーン" },
+      "画面", "フルスクリーン",
+      "Relay", "host:21116 (任意)", "Relayを保存しました", "Relayを削除しました",
+      "ID接続にはRelayサーバーを設定してください", "Relayトンネルを開始できませんでした" },
     // 7: 中文
     { "ZH", "会话中", "在线 · 4G", "Tailscale 直连", "连接中...", "就绪",
       "正在生成二维码...", "使用 BloodDesk Android 扫码", "复制访问码", "刷新",
@@ -236,7 +260,9 @@ static const LangPack LANGS[LANG_COUNT] = {
       "已开启开机自启", "已关闭开机自启", "已切换至 %d FPS", "远程电脑",
       "例如: 朋友的电脑", "名称已保存",
       "更新 %s", "更新中...", "正在打开下载页...",
-      "画面源", "全屏" }
+      "画面源", "全屏",
+      "中继", "host:21116 (可选)", "中继已保存", "中继已清除",
+      "请先配置中继服务器以通过 ID 连接", "无法启动中继隧道" }
 };
 
 // ==================== COMPACT PURE-C FIPS 180-4 SHA-256 ====================
@@ -315,6 +341,7 @@ typedef enum {
     ACT_CONNECT,
     ACT_SAVE_PASS,
     ACT_CLEAR_PASS,
+    ACT_SAVE_RELAY,
     ACT_TOGGLE_AUTOSTART,
     ACT_COPY_TS,
     ACT_OPEN_WEB,
@@ -340,9 +367,11 @@ typedef struct {
     HWND edit_remote;
     HWND edit_pass;
     HWND edit_rename;
+    HWND edit_relay;
     WNDPROC orig_remote_proc;
     WNDPROC orig_pass_proc;
     WNDPROC orig_rename_proc;
+    WNDPROC orig_relay_proc;
     HBRUSH edit_brush;
     HICON app_icon;
     HFONT f_serif, f_serif_it, f_h1, f_h2, f_body, f_small, f_mono, f_mono_sm, f_tiny;
@@ -353,12 +382,12 @@ typedef struct {
     uint32_t *px;
     int w, h;
 
-    HitBox hits[128];
+    HitBox hits[256];
     int hit_count;
     ActionId hover_id;
     ActionId press_id;
     int tracking_mouse;
-    int focus_ctrl; // 0=none, 1=remote, 2=pass, 3=rename
+    int focus_ctrl; // 0=none, 1=remote, 2=pass, 3=rename, 4=relay
     int fast_poll;
 
     int lang;
@@ -366,6 +395,8 @@ typedef struct {
     int autostart_on;
     int has_unattended;
     char pass_hash[128];
+    char relay[192];
+    char relay_key[128];
 
     int port;
     int wan_ready;
@@ -373,6 +404,8 @@ typedef struct {
     int wan_registered;
     int wan_restart_pending;
     int wan_retries;
+    volatile LONG wan_gen;
+    DWORD cf_next_launch_tick;
     int viewer_connected;
     int host_running;
 
@@ -398,6 +431,9 @@ typedef struct {
     HANDLE cf_stderr_r;
     char cf_line_buf[2048];
     int cf_line_len;
+    int cf_line_overflow;
+
+    PROCESS_INFORMATION relay_pi;
 
     RecentItem recents[MAX_RECENTS];
     int recent_count;
@@ -405,10 +441,13 @@ typedef struct {
     int recent_visible;
     RECT recents_rc;
     int edit_recent_idx;
+    DWORD rename_closed_tick;
+    int rename_closed_idx;
 
     int update_avail;
     int update_busy;
     char update_tag[32];
+    HANDLE upd_stop_evt;
 
     char target_win_hwnd[32];
     char target_win_label[64];
@@ -704,7 +743,8 @@ static HICON create_brand_icon(int sz) {
 
 static LRESULT CALLBACK edit_subproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     WNDPROC orig = (hwnd == g_app.edit_pass) ? g_app.orig_pass_proc
-        : ((hwnd == g_app.edit_rename) ? g_app.orig_rename_proc : g_app.orig_remote_proc);
+        : ((hwnd == g_app.edit_rename) ? g_app.orig_rename_proc
+        : ((hwnd == g_app.edit_relay) ? g_app.orig_relay_proc : g_app.orig_remote_proc));
     LRESULT r = CallWindowProcW(orig, hwnd, msg, wp, lp);
     if (msg == WM_PAINT && GetWindowTextLengthW(hwnd) == 0) {
         HDC hdc = GetDC(hwnd);
@@ -712,7 +752,8 @@ static LRESULT CALLBACK edit_subproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             RECT rc;
             GetClientRect(hwnd, &rc);
             const char *ph = (hwnd == g_app.edit_pass) ? L()->pass_ph
-                : ((hwnd == g_app.edit_rename) ? L()->rename_ph : L()->connect_ph);
+                : ((hwnd == g_app.edit_rename) ? L()->rename_ph
+                : ((hwnd == g_app.edit_relay) ? L()->relay_ph : L()->connect_ph));
             wchar_t wph[128];
             int n = MultiByteToWideChar(CP_UTF8, 0, ph, -1, wph, 128);
             HFONT old = (HFONT)SelectObject(hdc, g_app.f_body);
@@ -727,7 +768,7 @@ static LRESULT CALLBACK edit_subproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
 }
 
 static void add_hit(int x, int y, int rw, int rh, ActionId id) {
-    if (g_app.hit_count >= 128) return;
+    if (g_app.hit_count >= 256) return;
     HitBox *hb = &g_app.hits[g_app.hit_count++];
     hb->rc.left = x; hb->rc.top = y; hb->rc.right = x + rw; hb->rc.bottom = y + rh;
     hb->id = id;
@@ -786,11 +827,16 @@ static void copy_to_clipboard(const char *text) {
     HGLOBAL hm = GlobalAlloc(GMEM_MOVEABLE, (size_t)wlen * sizeof(wchar_t));
     if (!hm) return;
     wchar_t *wp = (wchar_t *)GlobalLock(hm);
+    if (!wp) { GlobalFree(hm); return; }
     MultiByteToWideChar(CP_UTF8, 0, text, -1, wp, wlen);
     GlobalUnlock(hm);
     if (OpenClipboard(g_app.hwnd)) {
         EmptyClipboard();
-        SetClipboardData(CF_UNICODETEXT, hm);
+        if (!SetClipboardData(CF_UNICODETEXT, hm)) {
+            CloseClipboard();
+            GlobalFree(hm);
+            return;
+        }
         CloseClipboard();
     } else {
         GlobalFree(hm);
@@ -893,17 +939,56 @@ static int set_autostart_registry(int enable) {
     return rc == ERROR_SUCCESS;
 }
 
+static void sanitize_cli_arg(char *dst, size_t cap, const char *src) {
+    size_t o = 0;
+    if (!dst || cap == 0) return;
+    if (src) {
+        for (size_t i = 0; src[i] && o + 1 < cap; i++) {
+            unsigned char c = (unsigned char)src[i];
+            if (c < 0x20u || c == 0x7Fu || c == '"') continue;
+            dst[o++] = (char)c;
+        }
+    }
+    dst[o] = '\0';
+}
+
+static int write_file_atomic_w(const wchar_t *path, const char *data, size_t len) {
+    wchar_t tmp[MAX_PATH + 8];
+    if (_snwprintf(tmp, MAX_PATH + 8, L"%ls.tmp", path) < 0) return 0;
+    FILE *f = _wfopen(tmp, L"wb");
+    if (!f) return 0;
+    int ok = (len == 0 || fwrite(data, 1, len, f) == len) && fflush(f) == 0 && _commit(_fileno(f)) == 0;
+    if (fclose(f) != 0) ok = 0;
+    if (!ok) { DeleteFileW(tmp); return 0; }
+    if (!MoveFileExW(tmp, path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        DeleteFileW(tmp);
+        return 0;
+    }
+    return 1;
+}
+
 static void save_config(void) {
     wchar_t path[MAX_PATH];
     get_data_path_w(L"config.ini", path);
-    FILE *f = _wfopen(path, L"w");
-    if (!f) return;
-    fprintf(f, "lang=%s\n", LANGS[g_app.lang % LANG_COUNT].code);
-    fprintf(f, "fps=%d\n", g_app.target_fps);
-    if (g_app.has_unattended && g_app.pass_hash[0]) {
-        fprintf(f, "pass_hash=%s\n", g_app.pass_hash);
+    char buf[1024];
+    int n = snprintf(buf, sizeof(buf), "lang=%s\nfps=%d\n",
+        LANGS[g_app.lang % LANG_COUNT].code, g_app.target_fps);
+    if (n < 0) return;
+    if (g_app.has_unattended && g_app.pass_hash[0] && (size_t)n < sizeof(buf)) {
+        int m = snprintf(buf + n, sizeof(buf) - (size_t)n, "pass_hash=%s\n", g_app.pass_hash);
+        if (m > 0) n += m;
     }
-    fclose(f);
+    if (g_app.relay[0] && (size_t)n < sizeof(buf)) {
+        int m = snprintf(buf + n, sizeof(buf) - (size_t)n, "relay=%s\n", g_app.relay);
+        if (m > 0) n += m;
+    }
+    if (g_app.relay_key[0] && (size_t)n < sizeof(buf)) {
+        int m = snprintf(buf + n, sizeof(buf) - (size_t)n, "relay_key=%s\n", g_app.relay_key);
+        if (m > 0) n += m;
+    }
+    if ((size_t)n >= sizeof(buf)) n = (int)sizeof(buf) - 1;
+    write_file_atomic_w(path, buf, (size_t)n);
+    SecureZeroMemory(buf, sizeof(buf));
 }
 
 static void load_config(void) {
@@ -911,13 +996,15 @@ static void load_config(void) {
     g_app.target_fps = 60;
     g_app.has_unattended = 0;
     g_app.pass_hash[0] = '\0';
+    g_app.relay[0] = '\0';
+    g_app.relay_key[0] = '\0';
     g_app.autostart_on = check_autostart_registry();
 
     wchar_t path[MAX_PATH];
     get_data_path_w(L"config.ini", path);
     FILE *f = _wfopen(path, L"r");
     if (!f) return;
-    char line[256];
+    char line[320];
     while (fgets(line, sizeof(line), f)) {
         char *nl = strpbrk(line, "\r\n");
         if (nl) *nl = '\0';
@@ -933,8 +1020,13 @@ static void load_config(void) {
                 snprintf(g_app.pass_hash, sizeof(g_app.pass_hash), "%s", line + 10);
                 g_app.has_unattended = 1;
             }
+        } else if (strncmp(line, "relay=", 6) == 0) {
+            sanitize_cli_arg(g_app.relay, sizeof(g_app.relay), line + 6);
+        } else if (strncmp(line, "relay_key=", 10) == 0) {
+            sanitize_cli_arg(g_app.relay_key, sizeof(g_app.relay_key), line + 10);
         }
     }
+    SecureZeroMemory(line, sizeof(line));
     fclose(f);
 }
 
@@ -956,6 +1048,7 @@ static void make_salted_pass_hash(const char *password, char out[128]) {
     if ((size_t)mlen >= sizeof(msg)) mlen = (int)sizeof(msg) - 1;
     char digest[65];
     sha256_hex((const uint8_t *)msg, (size_t)mlen, digest);
+    SecureZeroMemory(msg, sizeof(msg));
     snprintf(out, 128, "%s:%s", salt, digest);
 }
 
@@ -1004,14 +1097,18 @@ static void load_recents(void) {
 static void save_recents(void) {
     wchar_t path[MAX_PATH];
     get_data_path_w(L"recent.txt", path);
-    FILE *f = _wfopen(path, L"w");
-    if (!f) return;
-    for (int i = 0; i < g_app.recent_count; i++) {
+    size_t cap = (size_t)MAX_RECENTS * 240u + 64u;
+    char *buf = (char *)malloc(cap);
+    if (!buf) return;
+    size_t off = 0;
+    for (int i = 0; i < g_app.recent_count && off + 230u < cap; i++) {
         char clean[64];
         sanitize_label(clean, sizeof(clean), g_app.recents[i].label);
-        fprintf(f, "%s|%s\n", clean, g_app.recents[i].code);
+        int m = snprintf(buf + off, cap - off, "%s|%s\n", clean, g_app.recents[i].code);
+        if (m > 0 && (size_t)m < cap - off) off += (size_t)m;
     }
-    fclose(f);
+    write_file_atomic_w(path, buf, off);
+    free(buf);
 }
 
 static void finish_rename_recent(int commit);
@@ -1046,7 +1143,7 @@ static void stop_child(PROCESS_INFORMATION *pi, HANDLE *pipe_r) {
         CloseHandle(pi->hThread);
         memset(pi, 0, sizeof(*pi));
     }
-    if (*pipe_r) {
+    if (pipe_r && *pipe_r) {
         CloseHandle(*pipe_r);
         *pipe_r = NULL;
     }
@@ -1061,27 +1158,46 @@ static void start_host_process(void) {
     wchar_t exe_path[MAX_PATH];
     GetModuleFileNameW(NULL, exe_path, MAX_PATH);
 
-    wchar_t pin_w[32] = {0}, wan_w[192] = {0}, win_arg[96] = {0}, cmd[1024];
+    wchar_t pin_w[32] = {0}, wan_w[192] = {0}, win_arg[96] = {0}, relay_arg[240] = {0}, rkey_w[128] = {0}, cmd[1280];
     MultiByteToWideChar(CP_UTF8, 0, g_app.pin, -1, pin_w, 32);
     if (g_app.target_win_hwnd[0]) {
         wchar_t win_w[32] = {0};
         MultiByteToWideChar(CP_UTF8, 0, g_app.target_win_hwnd, -1, win_w, 32);
         _snwprintf(win_arg, 96, L" --window %ls", win_w);
     }
-    // Pass PIN via child environment variable so other local users cannot read it via Task Manager / process command line!
+    if (g_app.relay[0]) {
+        char rclean[192];
+        wchar_t rw[192] = {0};
+        sanitize_cli_arg(rclean, sizeof(rclean), g_app.relay);
+        if (rclean[0]) {
+            MultiByteToWideChar(CP_UTF8, 0, rclean, -1, rw, 192);
+            _snwprintf(relay_arg, 240, L" --relay \"%ls\"", rw);
+        }
+    }
+    // Pass PIN and relay key via child env vars so other local users cannot read them from process command lines.
     SetEnvironmentVariableW(L"BDK_PIN", pin_w);
+    if (g_app.relay[0] && g_app.relay_key[0]) {
+        MultiByteToWideChar(CP_UTF8, 0, g_app.relay_key, -1, rkey_w, 128);
+        SetEnvironmentVariableW(L"BDK_RELAY_KEY", rkey_w);
+    } else {
+        SetEnvironmentVariableW(L"BDK_RELAY_KEY", NULL);
+    }
     if (g_app.wan_ready && g_app.wan_host[0]) {
         MultiByteToWideChar(CP_UTF8, 0, g_app.wan_host, -1, wan_w, 192);
-        _snwprintf(cmd, 1024, L"\"%ls\" host --port %d --fps %d%ls --public https://%ls --gui-ipc",
-            exe_path, g_app.port, g_app.target_fps, win_arg, wan_w);
+        _snwprintf(cmd, 1280, L"\"%ls\" host --port %d --fps %d%ls%ls --public https://%ls --gui-ipc",
+            exe_path, g_app.port, g_app.target_fps, win_arg, relay_arg, wan_w);
     } else {
-        _snwprintf(cmd, 1024, L"\"%ls\" host --port %d --fps %d%ls --gui-ipc",
-            exe_path, g_app.port, g_app.target_fps, win_arg);
+        _snwprintf(cmd, 1280, L"\"%ls\" host --port %d --fps %d%ls%ls --gui-ipc",
+            exe_path, g_app.port, g_app.target_fps, win_arg, relay_arg);
     }
 
     SECURITY_ATTRIBUTES sa = { sizeof(sa), NULL, TRUE };
     HANDLE r = NULL, w = NULL;
-    if (!CreatePipe(&r, &w, &sa, 0)) return;
+    if (!CreatePipe(&r, &w, &sa, 0)) {
+        SetEnvironmentVariableW(L"BDK_PIN", NULL);
+        SetEnvironmentVariableW(L"BDK_RELAY_KEY", NULL);
+        return;
+    }
     SetHandleInformation(r, HANDLE_FLAG_INHERIT, 0);
 
     STARTUPINFOW si;
@@ -1100,15 +1216,21 @@ static void start_host_process(void) {
         CloseHandle(r);
     }
     SetEnvironmentVariableW(L"BDK_PIN", NULL);
+    SetEnvironmentVariableW(L"BDK_RELAY_KEY", NULL);
+    SecureZeroMemory(pin_w, sizeof(pin_w));
+    SecureZeroMemory(rkey_w, sizeof(rkey_w));
     CloseHandle(w);
 }
 
 static void launch_cloudflared_now(void) {
     stop_child(&g_app.cf_pi, &g_app.cf_stderr_r);
+    InterlockedIncrement(&g_app.wan_gen);
     g_app.wan_host[0] = '\0';
     g_app.wan_ready = 0;
     g_app.wan_registered = 0;
     g_app.cf_line_len = 0;
+    g_app.cf_line_overflow = 0;
+    g_app.cf_next_launch_tick = 0;
 
     wchar_t cf_path[MAX_PATH];
     get_data_path_w(L"cloudflared.exe", cf_path);
@@ -1144,13 +1266,25 @@ static void launch_cloudflared_now(void) {
     CloseHandle(w);
 }
 
+static int verify_pe_file(const wchar_t *path, long long min_size) {
+    FILE *f = _wfopen(path, L"rb");
+    if (!f) return 0;
+    uint8_t mz[2] = {0, 0};
+    size_t rd = fread(mz, 1, 2, f);
+    _fseeki64(f, 0, SEEK_END);
+    long long sz = _ftelli64(f);
+    fclose(f);
+    return (rd == 2 && mz[0] == 'M' && mz[1] == 'Z' && sz >= min_size);
+}
+
 static DWORD WINAPI download_cf_thread(LPVOID param) {
     HWND target = (HWND)param;
     wchar_t cf_path[MAX_PATH], tmp_path[MAX_PATH], cmd[768];
     get_data_path_w(L"cloudflared.exe", cf_path);
     get_data_path_w(L"cloudflared.tmp", tmp_path);
+    DeleteFileW(tmp_path);
     _snwprintf(cmd, 768,
-        L"curl.exe -sSL -o \"%ls\" https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-windows-amd64.exe",
+        L"curl.exe -fsSL --max-time 55 -o \"%ls\" https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-windows-amd64.exe",
         tmp_path);
 
     STARTUPINFOW si;
@@ -1161,12 +1295,17 @@ static DWORD WINAPI download_cf_thread(LPVOID param) {
     si.dwFlags = STARTF_USESHOWWINDOW;
     si.wShowWindow = SW_HIDE;
     if (CreateProcessW(NULL, cmd, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
-        WaitForSingleObject(pi.hProcess, 60000);
+        DWORD wr = WaitForSingleObject(pi.hProcess, 58000);
         DWORD code = 1;
-        GetExitCodeProcess(pi.hProcess, &code);
+        if (wr == WAIT_TIMEOUT) {
+            TerminateProcess(pi.hProcess, 1);
+            WaitForSingleObject(pi.hProcess, 2000);
+        } else {
+            GetExitCodeProcess(pi.hProcess, &code);
+        }
         CloseHandle(pi.hProcess);
         CloseHandle(pi.hThread);
-        if (code == 0 && GetFileAttributesW(tmp_path) != INVALID_FILE_ATTRIBUTES) {
+        if (code == 0 && verify_pe_file(tmp_path, 1000000LL)) {
             MoveFileExW(tmp_path, cf_path, MOVEFILE_REPLACE_EXISTING);
         } else {
             DeleteFileW(tmp_path);
@@ -1176,10 +1315,50 @@ static DWORD WINAPI download_cf_thread(LPVOID param) {
     return 0;
 }
 
-static int dns_a_live(const char *host, uint32_t dns_ip_be, int recursive) {
+typedef struct {
+    HWND target;
+    char host[160];
+    LONG gen;
+} WanDnsCtx;
+
+static int dns_skip_name(const uint8_t *resp, int n, int pos) {
+    int jumps = 0;
+    while (pos < n && jumps < 16) {
+        uint8_t len = resp[pos];
+        if (len == 0) return pos + 1;
+        if ((len & 0xC0u) == 0xC0u) {
+            if (pos + 1 >= n) return -1;
+            return pos + 2;
+        }
+        if (len > 63u || pos + 1 + (int)len > n) return -1;
+        pos += 1 + (int)len;
+        jumps++;
+    }
+    return -1;
+}
+
+static int dns_qname_matches(const uint8_t *resp, int n, int pos, const char *host) {
+    const char *p = host;
+    while (*p) {
+        if (pos >= n) return 0;
+        uint8_t len = resp[pos++];
+        if (len == 0 || len > 63u || pos + (int)len > n) return 0;
+        const char *dot = strchr(p, '.');
+        size_t hlen = dot ? (size_t)(dot - p) : strlen(p);
+        if (hlen != (size_t)len || _strnicmp((const char *)(resp + pos), p, hlen) != 0) return 0;
+        pos += (int)len;
+        if (!dot) { p += hlen; break; }
+        p = dot + 1;
+    }
+    return (*p == '\0' && pos < n && resp[pos] == 0) ? (pos + 1) : 0;
+}
+
+static int dns_a_live(const char *host, uint32_t dns_ip_be, int recursive, int *got_reply) {
     uint8_t pkt[256];
     memset(pkt, 0, sizeof(pkt));
-    pkt[0] = 0xBD; pkt[1] = 0x01;
+    uint8_t txid[2] = {0xBD, 0x01};
+    csprng_bytes(txid, 2);
+    pkt[0] = txid[0]; pkt[1] = txid[1];
     // RD=0 for direct authoritative Cloudflare NS probes (zero 60s negative-cache poisoning!).
     pkt[2] = recursive ? 0x01 : 0x00;
     pkt[3] = 0x00;
@@ -1204,33 +1383,68 @@ static int dns_a_live(const char *host, uint32_t dns_ip_be, int recursive) {
     if (s == INVALID_SOCKET) return 0;
     DWORD tv = 900;
     setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, (const char *)&tv, sizeof(tv));
-    struct sockaddr_in dst;
+    struct sockaddr_in dst, src;
     memset(&dst, 0, sizeof(dst));
     dst.sin_family = AF_INET;
     dst.sin_port = htons(53);
     dst.sin_addr.s_addr = dns_ip_be;
     sendto(s, (const char *)pkt, pos, 0, (struct sockaddr *)&dst, sizeof(dst));
     uint8_t resp[512];
-    int n = recv(s, (char *)resp, sizeof(resp), 0);
+    int slen = sizeof(src);
+    int n = recvfrom(s, (char *)resp, sizeof(resp), 0, (struct sockaddr *)&src, &slen);
     closesocket(s);
-    if (n >= 12 && resp[0] == 0xBD && resp[1] == 0x01) {
-        int rcode = resp[3] & 0x0F;
-        int ancount = ((int)resp[6] << 8) | (int)resp[7];
-        return (rcode == 0 && ancount > 0);
+    if (n < 12 || src.sin_addr.s_addr != dns_ip_be || ntohs(src.sin_port) != 53) return 0;
+    if (resp[0] != txid[0] || resp[1] != txid[1] || (resp[2] & 0x80u) == 0) return 0;
+    if (got_reply) *got_reply = 1;
+    int rcode = resp[3] & 0x0F;
+    int qdcount = ((int)resp[4] << 8) | (int)resp[5];
+    int ancount = ((int)resp[6] << 8) | (int)resp[7];
+    if (rcode != 0 || qdcount != 1 || ancount <= 0) return 0;
+    int rpos = dns_qname_matches(resp, n, 12, host);
+    if (rpos == 0 || rpos + 4 > n) return 0;
+    rpos += 4; // skip QTYPE + QCLASS
+    for (int i = 0; i < ancount && rpos < n; i++) {
+        rpos = dns_skip_name(resp, n, rpos);
+        if (rpos < 0 || rpos + 10 > n) break;
+        int rtype = ((int)resp[rpos] << 8) | (int)resp[rpos + 1];
+        int rclass = ((int)resp[rpos + 2] << 8) | (int)resp[rpos + 3];
+        int rdlen = ((int)resp[rpos + 8] << 8) | (int)resp[rpos + 9];
+        rpos += 10;
+        if (rpos + rdlen > n) break;
+        if (rtype == 1 && rclass == 1 && rdlen == 4) {
+            uint32_t ip = ((uint32_t)resp[rpos] << 24) | ((uint32_t)resp[rpos + 1] << 16)
+                        | ((uint32_t)resp[rpos + 2] << 8) | (uint32_t)resp[rpos + 3];
+            if (ip != 0) return 1;
+        }
+        rpos += rdlen;
+    }
+    return 0;
+}
+
+static int dns_getaddrinfo_live(const char *host) {
+    struct addrinfo hints, *res = NULL;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_INET;
+    hints.ai_socktype = SOCK_STREAM;
+    if (getaddrinfo(host, "443", &hints, &res) == 0 && res) {
+        freeaddrinfo(res);
+        return 1;
     }
     return 0;
 }
 
 static DWORD WINAPI wait_wan_dns_thread(LPVOID param) {
-    HWND target = (HWND)param;
+    WanDnsCtx *ctx = (WanDnsCtx *)param;
+    if (!ctx) return 0;
+    HWND target = ctx->target;
+    LONG gen = ctx->gen;
     char host[160];
-    snprintf(host, sizeof(host), "%s", g_app.wan_host);
+    snprintf(host, sizeof(host), "%s", ctx->host);
+    free(ctx);
+
     WSADATA wsa;
     int wsa_ok = (WSAStartup(MAKEWORD(2, 2), &wsa) == 0);
     int resolved = 0;
-    // Direct non-recursive (RD=0) probes across ALL 4 trycloudflare.com authoritative NS IPs
-    // (kevin + marjory.ns.cloudflare.com). NEVER query recursive resolvers (1.1.1.1 / 8.8.8.8)
-    // before authoritative NS publishes A — avoids 60-second NXDOMAIN negative-cache poisoning!
     static const uint32_t AUTH_NS[4] = {
         0xAC4021BFu, // 172.64.33.191  (kevin.ns.cloudflare.com)
         0x6CA2C0C1u, // 108.162.192.193 (marjory.ns.cloudflare.com)
@@ -1238,23 +1452,29 @@ static DWORD WINAPI wait_wan_dns_thread(LPVOID param) {
         0xADF53AC1u  // 173.245.58.193 (marjory.ns.cloudflare.com)
     };
     Sleep(800);
-    int auth_live = 0;
+    int auth_live = 0, any_udp_reply = 0;
     for (int i = 0; i < 42 && !auth_live; i++) {
-        if (!IsWindow(target) || g_app.wan_host[0] == '\0' || strcmp(g_app.wan_host, host) != 0) break;
-        if (wsa_ok && dns_a_live(host, htonl(AUTH_NS[i & 3]), 0)) {
+        if (!IsWindow(target) || InterlockedCompareExchange(&g_app.wan_gen, 0, 0) != gen) break;
+        if (wsa_ok && dns_a_live(host, htonl(AUTH_NS[i & 3]), 0, &any_udp_reply)) {
             auth_live = 1;
+            break;
+        }
+        // Corporate/ISP firewall blocking raw UDP/53 -> fall back to OS getaddrinfo after first 4 probes
+        if (!any_udp_reply && i >= 4 && wsa_ok && dns_getaddrinfo_live(host)) {
+            resolved = 1;
+            Sleep(1200);
             break;
         }
         Sleep(850);
     }
-    // Only warm recursive resolvers ONCE authoritative NS confirmed publication (instant 0ms hit!).
-    if (auth_live) {
+    if (auth_live && !resolved) {
+        int rec_reply = 0;
         for (int i = 0; i < 10; i++) {
-            if (!IsWindow(target) || g_app.wan_host[0] == '\0' || strcmp(g_app.wan_host, host) != 0) break;
-            if (wsa_ok && (dns_a_live(host, htonl(0x01010101u), 1)
-                    || dns_a_live(host, htonl(0x08080808u), 1))) {
+            if (!IsWindow(target) || InterlockedCompareExchange(&g_app.wan_gen, 0, 0) != gen) break;
+            if (wsa_ok && (dns_a_live(host, htonl(0x01010101u), 1, &rec_reply)
+                    || dns_a_live(host, htonl(0x08080808u), 1, &rec_reply)
+                    || (!rec_reply && dns_getaddrinfo_live(host)))) {
                 resolved = 1;
-                // Brief edge-routing & mobile-carrier propagation settle so first phone scan succeeds cleanly.
                 Sleep(1200);
                 break;
             }
@@ -1262,8 +1482,8 @@ static DWORD WINAPI wait_wan_dns_thread(LPVOID param) {
         }
     }
     if (wsa_ok) WSACleanup();
-    if (IsWindow(target) && strcmp(g_app.wan_host, host) == 0) {
-        PostMessageW(target, WM_WAN_LIVE, (WPARAM)resolved, 0);
+    if (IsWindow(target) && InterlockedCompareExchange(&g_app.wan_gen, 0, 0) == gen) {
+        PostMessageW(target, WM_WAN_LIVE, (WPARAM)resolved, (LPARAM)gen);
     }
     return 0;
 }
@@ -1320,7 +1540,10 @@ static DWORD WINAPI check_update_thread(LPVOID param) {
         while (total + 1 < sizeof(buf) && ReadFile(r, buf + total, (DWORD)(sizeof(buf) - 1 - total), &got, NULL) && got > 0) {
             total += got;
         }
-        WaitForSingleObject(pi.hProcess, 7000);
+        if (WaitForSingleObject(pi.hProcess, 7000) == WAIT_TIMEOUT) {
+            TerminateProcess(pi.hProcess, 1);
+            WaitForSingleObject(pi.hProcess, 1000);
+        }
         CloseHandle(pi.hProcess);
         CloseHandle(pi.hThread);
     }
@@ -1385,28 +1608,27 @@ static DWORD WINAPI apply_update_thread(LPVOID param) {
 
     int ok = 0;
     if (CreateProcessW(NULL, cmd, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
-        WaitForSingleObject(pi.hProcess, 95000);
+        DWORD wr = WaitForSingleObject(pi.hProcess, 95000);
         DWORD code = 1;
-        GetExitCodeProcess(pi.hProcess, &code);
+        if (wr == WAIT_TIMEOUT) {
+            TerminateProcess(pi.hProcess, 1);
+            WaitForSingleObject(pi.hProcess, 2000);
+        } else {
+            GetExitCodeProcess(pi.hProcess, &code);
+        }
         CloseHandle(pi.hProcess);
         CloseHandle(pi.hThread);
-        if (code == 0) {
-            FILE *f = _wfopen(new_exe, L"rb");
-            if (f) {
-                uint8_t mz[2] = {0, 0};
-                size_t rd = fread(mz, 1, 2, f);
-                _fseeki64(f, 0, SEEK_END);
-                long long sz = _ftelli64(f);
-                fclose(f);
-                if (rd == 2 && mz[0] == 'M' && mz[1] == 'Z' && sz >= 500000) ok = 1;
-            }
-        }
+        if (code == 0 && verify_pe_file(new_exe, 500000LL)) ok = 1;
     }
 
     if (ok) {
-        // Stop host/tunnel children before swapping running binary so ports are freed cleanly.
-        stop_child(&g_app.host_pi, &g_app.host_stdout_r);
-        stop_child(&g_app.cf_pi, &g_app.cf_stderr_r);
+        // Ask the UI thread to stop child processes safely (no cross-thread stop_child race!)
+        if (g_app.upd_stop_evt && IsWindow(target)) {
+            ResetEvent(g_app.upd_stop_evt);
+            if (PostMessageW(target, WM_UPD_STOP_CHILDREN, 0, 0)) {
+                WaitForSingleObject(g_app.upd_stop_evt, 5000);
+            }
+        }
         DeleteFileW(old_exe);
         if (MoveFileExW(cur_exe, old_exe, MOVEFILE_REPLACE_EXISTING) &&
             MoveFileExW(new_exe, cur_exe, MOVEFILE_REPLACE_EXISTING)) {
@@ -1527,26 +1749,55 @@ static void poll_pipes(void) {
         for (DWORD i = 0; i < got; i++) {
             char c = chunk[i];
             if (c == '\n' || c == '\r') {
-                if (g_app.cf_line_len > 0) {
+                if (!g_app.cf_line_overflow && g_app.cf_line_len > 0) {
                     g_app.cf_line_buf[g_app.cf_line_len] = '\0';
-                    const char *u = strstr(g_app.cf_line_buf, "https://");
-                    const char *cf = u ? strstr(u, ".trycloudflare.com") : NULL;
-                    if (u && cf && !g_app.wan_host[0]) {
-                        size_t hlen = (size_t)((cf + 18) - (u + 8));
-                        if (hlen > 10 && hlen < sizeof(g_app.wan_host)) {
-                            memcpy(g_app.wan_host, u + 8, hlen);
-                            g_app.wan_host[hlen] = '\0';
+                    const char *scan = g_app.cf_line_buf;
+                    while (!g_app.wan_host[0] && (scan = strstr(scan, "https://")) != NULL) {
+                        const char *sub = scan + 8;
+                        const char *cf = strstr(sub, ".trycloudflare.com");
+                        if (cf) {
+                            size_t slen = (size_t)(cf - sub);
+                            char after = cf[18];
+                            int delim_ok = (after == '\0' || after == '/' || after == ':' ||
+                                            after == ' ' || after == '\t' || after == '"' || after == '\'');
+                            int chars_ok = (slen >= 4 && slen <= 80 && sub[0] != '-' && sub[slen - 1] != '-' &&
+                                            !(slen == 3 && _strnicmp(sub, "api", 3) == 0));
+                            for (size_t k = 0; chars_ok && k < slen; k++) {
+                                char ch = sub[k];
+                                if (!((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') ||
+                                      (ch >= '0' && ch <= '9') || ch == '-')) {
+                                    chars_ok = 0;
+                                }
+                            }
+                            if (chars_ok && delim_ok && slen + 18u < sizeof(g_app.wan_host)) {
+                                memcpy(g_app.wan_host, sub, slen + 18u);
+                                g_app.wan_host[slen + 18u] = '\0';
+                                break;
+                            }
                         }
+                        scan += 8;
                     }
                     if (!g_app.wan_registered && g_app.wan_host[0] && strstr(g_app.cf_line_buf, "Registered tunnel connection")) {
                         g_app.wan_registered = 1;
-                        HANDLE th = CreateThread(NULL, 0, wait_wan_dns_thread, (LPVOID)g_app.hwnd, 0, NULL);
-                        if (th) CloseHandle(th);
+                        WanDnsCtx *dctx = (WanDnsCtx *)malloc(sizeof(WanDnsCtx));
+                        if (dctx) {
+                            dctx->target = g_app.hwnd;
+                            dctx->gen = InterlockedCompareExchange(&g_app.wan_gen, 0, 0);
+                            snprintf(dctx->host, sizeof(dctx->host), "%s", g_app.wan_host);
+                            HANDLE th = CreateThread(NULL, 0, wait_wan_dns_thread, (LPVOID)dctx, 0, NULL);
+                            if (th) CloseHandle(th);
+                            else free(dctx);
+                        }
                     }
-                    g_app.cf_line_len = 0;
                 }
-            } else if (g_app.cf_line_len < (int)sizeof(g_app.cf_line_buf) - 1) {
-                g_app.cf_line_buf[g_app.cf_line_len++] = c;
+                g_app.cf_line_len = 0;
+                g_app.cf_line_overflow = 0;
+            } else if (!g_app.cf_line_overflow) {
+                if (g_app.cf_line_len < (int)sizeof(g_app.cf_line_buf) - 1) {
+                    g_app.cf_line_buf[g_app.cf_line_len++] = c;
+                } else {
+                    g_app.cf_line_overflow = 1;
+                }
             }
         }
     }
@@ -1560,16 +1811,24 @@ static void poll_pipes(void) {
     }
 
     if (g_app.cf_pi.hProcess && WaitForSingleObject(g_app.cf_pi.hProcess, 0) == WAIT_OBJECT_0) {
-        // Tunnel process exited unexpectedly (sleep/network drop) -> auto-relaunch cleanly!
+        // Tunnel process exited unexpectedly -> exponential backoff auto-relaunch!
         stop_child(&g_app.cf_pi, &g_app.cf_stderr_r);
         g_app.wan_ready = 0;
         g_app.wan_registered = 0;
         if (g_app.wan_retries < 5) {
+            DWORD delay = 2000u << (g_app.wan_retries < 5 ? g_app.wan_retries : 4);
             g_app.wan_retries++;
-            launch_cloudflared_now();
+            g_app.cf_next_launch_tick = GetTickCount() + delay;
         } else {
             g_app.wan_connecting = 0;
         }
+        InvalidateRect(g_app.hwnd, NULL, FALSE);
+    }
+
+    if (!g_app.cf_pi.hProcess && g_app.cf_next_launch_tick != 0 &&
+        (int32_t)(GetTickCount() - g_app.cf_next_launch_tick) >= 0) {
+        g_app.cf_next_launch_tick = 0;
+        launch_cloudflared_now();
         InvalidateRect(g_app.hwnd, NULL, FALSE);
     }
 
@@ -1662,6 +1921,86 @@ static int decode_wan_code(const char *compact, int cn, char *out_host, size_t h
     return 1;
 }
 
+static int extract_9digit_id(const char *s, char out[16]) {
+    int n = 0;
+    for (const char *p = s; *p; p++) {
+        if (*p == ' ' || *p == '-') continue;
+        if (*p < '0' || *p > '9') return 0;
+        if (n >= 9) return 0;
+        out[n++] = *p;
+    }
+    out[n] = '\0';
+    return n == 9;
+}
+
+static int start_relay_bridge_and_wait(const char *digits9, uint16_t listen_port) {
+    char first_relay[192] = {0};
+    const char *comma = strchr(g_app.relay, ',');
+    size_t rlen = comma ? (size_t)(comma - g_app.relay) : strlen(g_app.relay);
+    while (rlen > 0 && (g_app.relay[rlen - 1] == ' ' || g_app.relay[rlen - 1] == '\t')) rlen--;
+    const char *rs = g_app.relay;
+    while (rlen > 0 && (*rs == ' ' || *rs == '\t')) { rs++; rlen--; }
+    if (rlen == 0 || rlen >= sizeof(first_relay)) return 0;
+    char raw_first[192];
+    memcpy(raw_first, rs, rlen);
+    raw_first[rlen] = '\0';
+    sanitize_cli_arg(first_relay, sizeof(first_relay), raw_first);
+    if (!first_relay[0]) return 0;
+
+    stop_child(&g_app.relay_pi, NULL);
+
+    wchar_t exe[MAX_PATH], wdig[16] = {0}, wrel[192] = {0}, wrk[128] = {0}, cmd[640];
+    if (GetModuleFileNameW(NULL, exe, MAX_PATH) == 0) return 0;
+    MultiByteToWideChar(CP_UTF8, 0, digits9, -1, wdig, 16);
+    MultiByteToWideChar(CP_UTF8, 0, first_relay, -1, wrel, 192);
+    _snwprintf(cmd, 640, L"\"%ls\" connect --id \"%ls\" --server \"%ls\" --listen %u",
+        exe, wdig, wrel, (unsigned)listen_port);
+
+    if (g_app.relay_key[0]) {
+        MultiByteToWideChar(CP_UTF8, 0, g_app.relay_key, -1, wrk, 128);
+        SetEnvironmentVariableW(L"BDK_RELAY_KEY", wrk);
+    } else {
+        SetEnvironmentVariableW(L"BDK_RELAY_KEY", NULL);
+    }
+
+    STARTUPINFOW si;
+    memset(&si, 0, sizeof(si));
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE;
+    int started = CreateProcessW(NULL, cmd, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &g_app.relay_pi) ? 1 : 0;
+    SetEnvironmentVariableW(L"BDK_RELAY_KEY", NULL);
+    SecureZeroMemory(wrk, sizeof(wrk));
+    if (!started) return 0;
+
+    // Poll local relay bridge port briefly (up to ~1.5 s) so viewer connects on first attempt.
+    WSADATA wsa;
+    int wsa_ok = (WSAStartup(MAKEWORD(2, 2), &wsa) == 0);
+    int ready = 0;
+    if (wsa_ok) {
+        struct sockaddr_in sa;
+        memset(&sa, 0, sizeof(sa));
+        sa.sin_family = AF_INET;
+        sa.sin_port = htons(listen_port);
+        sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        for (int i = 0; i < 25; i++) {
+            if (WaitForSingleObject(g_app.relay_pi.hProcess, 0) == WAIT_OBJECT_0) break;
+            SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+            if (s != INVALID_SOCKET) {
+                if (connect(s, (struct sockaddr *)&sa, sizeof(sa)) == 0) {
+                    closesocket(s);
+                    ready = 1;
+                    break;
+                }
+                closesocket(s);
+            }
+            Sleep(60);
+        }
+        WSACleanup();
+    }
+    return ready;
+}
+
 static void open_remote_target(const char *raw_in) {
     char s[256];
     snprintf(s, sizeof(s), "%s", raw_in);
@@ -1672,7 +2011,19 @@ static void open_remote_target(const char *raw_in) {
     if (len == 0) { show_toast(L()->t_paste_code); return; }
 
     char url[320] = {0};
-    if (_strnicmp(p, "http://", 7) == 0 || _strnicmp(p, "https://", 8) == 0 ||
+    char digits9[16] = {0};
+    if (extract_9digit_id(p, digits9)) {
+        if (!g_app.relay[0]) {
+            show_toast(L()->t_no_relay);
+            return;
+        }
+        if (!start_relay_bridge_and_wait(digits9, 21119)) {
+            stop_child(&g_app.relay_pi, NULL);
+            show_toast(L()->t_relay_fail);
+            return;
+        }
+        snprintf(url, sizeof(url), "http://127.0.0.1:21119");
+    } else if (_strnicmp(p, "http://", 7) == 0 || _strnicmp(p, "https://", 8) == 0 ||
         _strnicmp(p, "ws://", 5) == 0 || _strnicmp(p, "wss://", 6) == 0 ||
         _strnicmp(p, "blooddesk://", 12) == 0) {
         snprintf(url, sizeof(url), "%s", p);
@@ -1683,9 +2034,11 @@ static void open_remote_target(const char *raw_in) {
         int hlen = hash ? (int)(hash - (p + 4)) : (int)strlen(p + 4);
         if (hlen <= 0 || hlen >= (int)sizeof(host)) { show_toast(L()->t_paste_code); return; }
         snprintf(host, sizeof(host), "%.*s", hlen, p + 4);
+        const char *pin_part = hash ? (hash + 1) : "";
+        if (_strnicmp(pin_part, "pin=", 4) == 0) pin_part += 4;
         snprintf(url, sizeof(url), "https://%s%s/%s%s", host,
             (strchr(host, '.') || strchr(host, ':')) ? "" : ".trycloudflare.com",
-            hash ? "#pin=" : "", hash ? hash + 1 : "");
+            (hash && *pin_part) ? "#pin=" : "", pin_part);
     } else {
         char clean[128];
         int cn = 0;
@@ -1705,7 +2058,6 @@ static void open_remote_target(const char *raw_in) {
             uint32_t pin12 = (uint32_t)((v60 >> 8) & 0xFFFFFu);
             uint8_t chk[7] = { (uint8_t)(v60 >> 52), (uint8_t)(v60 >> 44), (uint8_t)(v60 >> 36), (uint8_t)(v60 >> 28),
                                (uint8_t)(pin12 >> 16), (uint8_t)(pin12 >> 8), (uint8_t)pin12 };
-            // CRC-8 + PIN range avoid mistaking a 12-letter hostname like "workstation1" for a code.
             if (ok && pin12 <= 999999u && (bdk_crc16_ccitt(chk, 7) & 0xFFu) == (uint32_t)(v60 & 0xFFu)) {
                 snprintf(url, sizeof(url), "http://%u.%u.%u.%u:21118/#pin=%06u",
                     (unsigned)chk[0], (unsigned)chk[1], (unsigned)chk[2], (unsigned)chk[3], (unsigned)pin12);
@@ -1714,27 +2066,38 @@ static void open_remote_target(const char *raw_in) {
             const char *c20 = (cn == 23) ? (clean + 3) : clean;
             char h20[64]; uint16_t p20 = 0; uint32_t pin20 = 0;
             if (decode_lan20_code(c20, h20, sizeof(h20), &p20, &pin20)) {
-                snprintf(url, sizeof(url), "http://%s:%u/#pin=%06u", h20, (unsigned)p20, pin20);
+                snprintf(url, sizeof(url), "%s://%s:%u/#pin=%06u",
+                    (p20 == 443) ? "https" : "http", h20, (unsigned)p20, pin20);
             }
         }
-        // WAN codes can also be 12 or 20 chars long, so try decoding whenever LAN didn't match.
         char wan_host[96]; uint32_t wan_pin = 0;
         if (!url[0] && !strchr(p, '.') && !strchr(p, ':') &&
             decode_wan_code(clean, cn, wan_host, sizeof(wan_host), &wan_pin)) {
             snprintf(url, sizeof(url), "https://%s/#pin=%06u", wan_host, (unsigned)wan_pin);
         }
         if (!url[0]) {
-            if (strchr(p, ':')) snprintf(url, sizeof(url), "http://%s", p);
-            else snprintf(url, sizeof(url), "http://%s:21118", p);
+            const char *c1 = strchr(p, ':');
+            int multi_colon = (c1 != NULL && strchr(c1 + 1, ':') != NULL);
+            if (multi_colon && p[0] != '[') {
+                snprintf(url, sizeof(url), "http://[%s]:21118", p);
+            } else if (c1) {
+                snprintf(url, sizeof(url), "http://%s", p);
+            } else {
+                snprintf(url, sizeof(url), "http://%s:21118", p);
+            }
         }
     }
+
+    char safe_url[320];
+    sanitize_cli_arg(safe_url, sizeof(safe_url), url);
+    if (!safe_url[0]) { show_toast(L()->t_paste_code); return; }
 
     add_recent(p);
     // Launch native GPU viewer (`blooddesk view "<url>"`) for <5 ms PC-to-PC latency & global Alt+Tab/Win!
     wchar_t exe[MAX_PATH], wurl[320], cmd[640];
     int launched = 0;
     if (GetModuleFileNameW(NULL, exe, MAX_PATH) > 0 &&
-        MultiByteToWideChar(CP_UTF8, 0, url, -1, wurl, 320) > 0) {
+        MultiByteToWideChar(CP_UTF8, 0, safe_url, -1, wurl, 320) > 0) {
         _snwprintf(cmd, 640, L"\"%ls\" view \"%ls\"", exe, wurl);
         STARTUPINFOW si;
         PROCESS_INFORMATION pi;
@@ -1747,7 +2110,9 @@ static void open_remote_target(const char *raw_in) {
             launched = 1;
         }
     }
-    if (!launched) ShellExecuteA(NULL, "open", url, NULL, NULL, SW_SHOWNORMAL);
+    if (!launched && (_strnicmp(safe_url, "http://", 7) == 0 || _strnicmp(safe_url, "https://", 8) == 0)) {
+        ShellExecuteA(NULL, "open", safe_url, NULL, NULL, SW_SHOWNORMAL);
+    }
     show_toast(L()->t_opening);
     InvalidateRect(g_app.hwnd, NULL, FALSE);
 }
@@ -1783,7 +2148,7 @@ static void layout_rename_control(void) {
     int sb_w = dp(312);
     int mx = sb_w + dp(28);
     int mw = W - mx - dp(28);
-    int cy0 = dp(342);
+    int cy0 = dp(372);
     int row_step = dp(50);
     int vis = (H - dp(20) - cy0) / row_step;
     if (vis < 1) vis = 1;
@@ -1854,7 +2219,15 @@ static void layout_edit_controls(void) {
         int right_btns = g_app.has_unattended ? dp(156) : dp(88);
         int pw = mw - right_btns - dp(12);
         if (pw < dp(100)) pw = dp(100);
-        MoveWindow(g_app.edit_pass, mx + dp(12), dp(212), pw - dp(24), dp(20), TRUE);
+        MoveWindow(g_app.edit_pass, mx + dp(12), dp(211), pw - dp(24), dp(20), TRUE);
+    }
+    if (g_app.edit_relay) {
+        int lbl_w = dp(52);
+        int save_w = dp(76);
+        int rx = mx + lbl_w;
+        int rw = mw - lbl_w - save_w - dp(12);
+        if (rw < dp(100)) rw = dp(100);
+        MoveWindow(g_app.edit_relay, rx + dp(12), dp(289), rw - dp(24), dp(20), TRUE);
     }
     layout_rename_control();
 }
@@ -2081,26 +2454,38 @@ static void paint_app(HDC hdc) {
     int py = dp(204);
     int right_btns = g_app.has_unattended ? dp(156) : dp(88);
     int pw = mw - right_btns - dp(12);
-    fill_round_rect(mx, py, pw, dp(36), (float)dp(8), C_SURFACE, (g_app.focus_ctrl == 2) ? C_FOCUS : C_BORDER_HI);
+    fill_round_rect(mx, py, pw, dp(34), (float)dp(8), C_SURFACE, (g_app.focus_ctrl == 2) ? C_FOCUS : C_BORDER_HI);
     if (g_app.has_unattended) {
-        draw_button(mx + pw + dp(12), py, dp(84), dp(36), lp->save_btn, ACT_SAVE_PASS, 0, g_app.f_small);
-        draw_button(mx + pw + dp(104), py, dp(52), dp(36), lp->clear_btn, ACT_CLEAR_PASS, 2, g_app.f_small);
+        draw_button(mx + pw + dp(12), py, dp(84), dp(34), lp->save_btn, ACT_SAVE_PASS, 0, g_app.f_small);
+        draw_button(mx + pw + dp(104), py, dp(52), dp(34), lp->clear_btn, ACT_CLEAR_PASS, 2, g_app.f_small);
     } else {
-        draw_button(mx + pw + dp(12), py, dp(88), dp(36), lp->save_btn, ACT_SAVE_PASS, 0, g_app.f_small);
+        draw_button(mx + pw + dp(12), py, dp(88), dp(34), lp->save_btn, ACT_SAVE_PASS, 0, g_app.f_small);
     }
 
     // Real toggle-switch row for Start with Windows
-    int ay = dp(252);
+    int ay = dp(246);
     int auto_hov = (g_app.hover_id == ACT_TOGGLE_AUTOSTART);
-    if (auto_hov) fill_round_rect(mx - dp(8), ay, mw + dp(16), dp(32), (float)dp(8), C_SIDEBAR, C_SIDEBAR);
-    draw_text_utf8(lp->autostart_lbl, mx, ay, mw - dp(48), dp(32), g_app.f_body, C_SEC, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-    draw_toggle_switch(mx + mw - dp(36), ay + dp(6), g_app.autostart_on, ACT_TOGGLE_AUTOSTART);
-    add_hit(mx, ay, mw, dp(32), ACT_TOGGLE_AUTOSTART);
+    if (auto_hov) fill_round_rect(mx - dp(8), ay, mw + dp(16), dp(30), (float)dp(8), C_SIDEBAR, C_SIDEBAR);
+    draw_text_utf8(lp->autostart_lbl, mx, ay, mw - dp(48), dp(30), g_app.f_body, C_SEC, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    draw_toggle_switch(mx + mw - dp(36), ay + dp(5), g_app.autostart_on, ACT_TOGGLE_AUTOSTART);
+    add_hit(mx, ay, mw, dp(30), ACT_TOGGLE_AUTOSTART);
+
+    // Compact 1-click Relay server row (optional; enables 9-digit Device ID connections)
+    {
+        int rly_y = dp(282);
+        int lbl_w = dp(52), save_w = dp(76);
+        int rx = mx + lbl_w;
+        int rw = mw - lbl_w - save_w - dp(12);
+        if (rw < dp(100)) rw = dp(100);
+        draw_text_utf8(lp->relay_lbl, mx, rly_y, lbl_w - dp(4), dp(32), g_app.f_small, C_SEC, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        fill_round_rect(rx, rly_y, rw, dp(32), (float)dp(8), C_SURFACE, (g_app.focus_ctrl == 4) ? C_FOCUS : C_BORDER_HI);
+        draw_button(rx + rw + dp(12), rly_y, save_w, dp(32), lp->save_btn, ACT_SAVE_RELAY, 0, g_app.f_small);
+    }
 
     // Hairline divider -> Recents section
-    fill_rect(mx, dp(296), mw, 1, C_BORDER);
+    fill_rect(mx, dp(326), mw, 1, C_BORDER);
 
-    int ry = dp(310);
+    int ry = dp(340);
     draw_text_utf8(lp->recents_title, mx, ry, mw - dp(48), dp(24), g_app.f_h2, C_TEXT, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
     if (g_app.recent_count > 0) {
         char cnt_buf[16];
@@ -2108,9 +2493,9 @@ static void paint_app(HDC hdc) {
         draw_text_utf8(cnt_buf, mx + mw - dp(48), ry, dp(48), dp(24), g_app.f_mono_sm, C_MUTED, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
     }
 
-    int cy = dp(342);
+    int cy = dp(372);
     g_app.recents_rc.left = mx;
-    g_app.recents_rc.top = dp(304);
+    g_app.recents_rc.top = dp(334);
     g_app.recents_rc.right = mx + mw;
     g_app.recents_rc.bottom = H - dp(12);
     if (g_app.recent_count == 0) {
@@ -2303,10 +2688,23 @@ static void on_action(ActionId id) {
         save_config();
         InvalidateRect(g_app.edit_remote, NULL, TRUE);
         InvalidateRect(g_app.edit_pass, NULL, TRUE);
+        if (g_app.edit_relay) InvalidateRect(g_app.edit_relay, NULL, TRUE);
     } else if (id == ACT_CONNECT) {
-        char buf[256] = {0};
-        GetWindowTextA(g_app.edit_remote, buf, sizeof(buf));
+        wchar_t wbuf[256] = {0};
+        char buf[512] = {0};
+        GetWindowTextW(g_app.edit_remote, wbuf, 256);
+        WideCharToMultiByte(CP_UTF8, 0, wbuf, -1, buf, sizeof(buf), NULL, NULL);
         open_remote_target(buf);
+    } else if (id == ACT_SAVE_RELAY) {
+        wchar_t wbuf[192] = {0};
+        char utf8[384] = {0}, clean[192] = {0};
+        GetWindowTextW(g_app.edit_relay, wbuf, 192);
+        WideCharToMultiByte(CP_UTF8, 0, wbuf, -1, utf8, sizeof(utf8), NULL, NULL);
+        sanitize_cli_arg(clean, sizeof(clean), utf8);
+        snprintf(g_app.relay, sizeof(g_app.relay), "%s", clean);
+        save_config();
+        start_host_process();
+        show_toast(g_app.relay[0] ? lp->t_relay_saved : lp->t_relay_cleared);
     } else if (id == ACT_SAVE_PASS) {
         wchar_t wbuf[128] = {0};
         GetWindowTextW(g_app.edit_pass, wbuf, 128);
@@ -2323,6 +2721,8 @@ static void on_action(ActionId id) {
             start_host_process();
             show_toast(lp->t_pass_saved);
         }
+        SecureZeroMemory(wbuf, sizeof(wbuf));
+        SecureZeroMemory(utf8, sizeof(utf8));
     } else if (id == ACT_CLEAR_PASS) {
         g_app.has_unattended = 0;
         g_app.pass_hash[0] = '\0';
@@ -2366,7 +2766,10 @@ static void on_action(ActionId id) {
     } else if (id >= ACT_RECENT_EDIT_BASE && id < ACT_RECENT_EDIT_BASE + MAX_RECENTS) {
         int idx = (int)(id - ACT_RECENT_EDIT_BASE);
         if (g_app.edit_recent_idx == idx) finish_rename_recent(1);
-        else begin_rename_recent(idx);
+        else if (!(g_app.rename_closed_idx == idx && (GetTickCount() - g_app.rename_closed_tick) < 250u)) {
+            begin_rename_recent(idx);
+        }
+        g_app.rename_closed_idx = -1;
     }
     InvalidateRect(g_app.hwnd, NULL, FALSE);
 }
@@ -2393,7 +2796,7 @@ static LRESULT CALLBACK gui_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_GETMINMAXINFO: {
             MINMAXINFO *mm = (MINMAXINFO *)lp;
             mm->ptMinTrackSize.x = dp(760);
-            mm->ptMinTrackSize.y = dp(476);
+            mm->ptMinTrackSize.y = dp(506);
             return 0;
         }
         case WM_CTLCOLOREDIT: {
@@ -2404,11 +2807,17 @@ static LRESULT CALLBACK gui_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
         case WM_COMMAND: {
             int cid = LOWORD(wp), code = HIWORD(wp);
-            if ((cid == ID_EDIT_REMOTE || cid == ID_EDIT_PASS || cid == ID_EDIT_RENAME) && (code == EN_SETFOCUS || code == EN_KILLFOCUS)) {
+            if ((cid == ID_EDIT_REMOTE || cid == ID_EDIT_PASS || cid == ID_EDIT_RENAME || cid == ID_EDIT_RELAY) &&
+                (code == EN_SETFOCUS || code == EN_KILLFOCUS)) {
                 if (code == EN_SETFOCUS) {
-                    g_app.focus_ctrl = (cid == ID_EDIT_REMOTE) ? 1 : ((cid == ID_EDIT_PASS) ? 2 : 3);
+                    g_app.focus_ctrl = (cid == ID_EDIT_REMOTE) ? 1
+                        : ((cid == ID_EDIT_PASS) ? 2 : ((cid == ID_EDIT_RENAME) ? 3 : 4));
                 } else {
-                    if (cid == ID_EDIT_RENAME && g_app.edit_recent_idx >= 0) finish_rename_recent(1);
+                    if (cid == ID_EDIT_RENAME && g_app.edit_recent_idx >= 0) {
+                        g_app.rename_closed_idx = g_app.edit_recent_idx;
+                        g_app.rename_closed_tick = GetTickCount();
+                        finish_rename_recent(1);
+                    }
                     g_app.focus_ctrl = 0;
                 }
                 InvalidateRect(hwnd, NULL, FALSE);
@@ -2480,6 +2889,7 @@ static LRESULT CALLBACK gui_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             InvalidateRect(hwnd, NULL, FALSE);
             return 0;
         case WM_WAN_LIVE:
+            if (lp != (LPARAM)InterlockedCompareExchange(&g_app.wan_gen, 0, 0)) return 0;
             g_app.wan_connecting = 0;
             if (wp == 1) {
                 g_app.wan_ready = 1;
@@ -2492,15 +2902,22 @@ static LRESULT CALLBACK gui_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     show_toast(L()->st_online);
                 }
             } else {
-                // Quick Tunnel subdomain failed to publish DNS in 35s -> auto-heal with a fresh tunnel (up to 3 tries)!
+                // Quick Tunnel subdomain failed to publish DNS in 35s -> backoff & auto-heal with a fresh tunnel!
                 g_app.wan_ready = 0;
                 g_app.wan_registered = 0;
                 if (g_app.wan_retries < 3) {
+                    DWORD delay = 2000u << g_app.wan_retries;
                     g_app.wan_retries++;
-                    launch_cloudflared_now();
+                    g_app.cf_next_launch_tick = GetTickCount() + delay;
                 }
             }
             InvalidateRect(hwnd, NULL, FALSE);
+            return 0;
+        case WM_UPD_STOP_CHILDREN:
+            stop_child(&g_app.host_pi, &g_app.host_stdout_r);
+            stop_child(&g_app.cf_pi, &g_app.cf_stderr_r);
+            stop_child(&g_app.relay_pi, NULL);
+            if (g_app.upd_stop_evt) SetEvent(g_app.upd_stop_evt);
             return 0;
         case WM_UPD_READY:
             InvalidateRect(hwnd, NULL, FALSE);
@@ -2521,6 +2938,7 @@ static LRESULT CALLBACK gui_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             KillTimer(hwnd, ID_TIMER_POLL);
             stop_child(&g_app.host_pi, &g_app.host_stdout_r);
             stop_child(&g_app.cf_pi, &g_app.cf_stderr_r);
+            stop_child(&g_app.relay_pi, NULL);
             PostQuitMessage(0);
             return 0;
     }
@@ -2539,6 +2957,8 @@ int32_t bd_gui_run(int32_t auto_wan) {
     SetProcessDPIAware();
     memset(&g_app, 0, sizeof(g_app));
     g_app.edit_recent_idx = -1;
+    g_app.rename_closed_idx = -1;
+    g_app.upd_stop_evt = CreateEventW(NULL, TRUE, FALSE, NULL);
 
     HDC sdc = GetDC(NULL);
     g_app.dpi = sdc ? ((float)GetDeviceCaps(sdc, LOGPIXELSX) / 96.0f) : 1.0f;
@@ -2572,14 +2992,21 @@ int32_t bd_gui_run(int32_t auto_wan) {
     RegisterClassExW(&wc);
 
     int sw = GetSystemMetrics(SM_CXSCREEN), sh = GetSystemMetrics(SM_CYSCREEN);
-    int ww = dp(824), wh = dp(640);
+    int ww = dp(824), wh = dp(660);
     g_app.hwnd = CreateWindowExW(
         0, wc.lpszClassName, L"BloodDesk",
         WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
         (sw - ww) / 2 > 0 ? (sw - ww) / 2 : 60,
         (sh - wh) / 2 > 0 ? (sh - wh) / 2 : 60,
         ww, wh, NULL, NULL, wc.hInstance, NULL);
-    if (!g_app.hwnd) return -1;
+    if (!g_app.hwnd) {
+        if (g_app.upd_stop_evt) { CloseHandle(g_app.upd_stop_evt); g_app.upd_stop_evt = NULL; }
+        if (g_app.edit_brush) DeleteObject(g_app.edit_brush);
+        DeleteObject(g_app.f_serif); DeleteObject(g_app.f_serif_it); DeleteObject(g_app.f_h1); DeleteObject(g_app.f_h2);
+        DeleteObject(g_app.f_body); DeleteObject(g_app.f_small); DeleteObject(g_app.f_tiny);
+        DeleteObject(g_app.f_mono); DeleteObject(g_app.f_mono_sm);
+        return -1;
+    }
 
     BOOL dark = TRUE;
     DwmSetWindowAttribute(g_app.hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark, sizeof(dark));
@@ -2609,6 +3036,7 @@ int32_t bd_gui_run(int32_t auto_wan) {
         0, 0, 200, 24,
         g_app.hwnd, (HMENU)(INT_PTR)ID_EDIT_REMOTE, wc.hInstance, NULL);
     SendMessageW(g_app.edit_remote, WM_SETFONT, (WPARAM)g_app.f_body, TRUE);
+    SendMessageW(g_app.edit_remote, EM_SETLIMITTEXT, 255, 0);
     g_app.orig_remote_proc = (WNDPROC)SetWindowLongPtrW(g_app.edit_remote, GWLP_WNDPROC, (LONG_PTR)edit_subproc);
 
     g_app.edit_pass = CreateWindowExW(
@@ -2617,7 +3045,22 @@ int32_t bd_gui_run(int32_t auto_wan) {
         0, 0, 180, 22,
         g_app.hwnd, (HMENU)(INT_PTR)ID_EDIT_PASS, wc.hInstance, NULL);
     SendMessageW(g_app.edit_pass, WM_SETFONT, (WPARAM)g_app.f_body, TRUE);
+    SendMessageW(g_app.edit_pass, EM_SETLIMITTEXT, 127, 0);
     g_app.orig_pass_proc = (WNDPROC)SetWindowLongPtrW(g_app.edit_pass, GWLP_WNDPROC, (LONG_PTR)edit_subproc);
+
+    g_app.edit_relay = CreateWindowExW(
+        0, L"EDIT", L"",
+        WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL,
+        0, 0, 180, 20,
+        g_app.hwnd, (HMENU)(INT_PTR)ID_EDIT_RELAY, wc.hInstance, NULL);
+    SendMessageW(g_app.edit_relay, WM_SETFONT, (WPARAM)g_app.f_body, TRUE);
+    SendMessageW(g_app.edit_relay, EM_SETLIMITTEXT, 191, 0);
+    if (g_app.relay[0]) {
+        wchar_t wr[192] = {0};
+        MultiByteToWideChar(CP_UTF8, 0, g_app.relay, -1, wr, 192);
+        SetWindowTextW(g_app.edit_relay, wr);
+    }
+    g_app.orig_relay_proc = (WNDPROC)SetWindowLongPtrW(g_app.edit_relay, GWLP_WNDPROC, (LONG_PTR)edit_subproc);
 
     g_app.edit_rename = CreateWindowExW(
         0, L"EDIT", L"",
@@ -2625,6 +3068,7 @@ int32_t bd_gui_run(int32_t auto_wan) {
         0, 0, 180, 20,
         g_app.hwnd, (HMENU)(INT_PTR)ID_EDIT_RENAME, wc.hInstance, NULL);
     SendMessageW(g_app.edit_rename, WM_SETFONT, (WPARAM)g_app.f_body, TRUE);
+    SendMessageW(g_app.edit_rename, EM_SETLIMITTEXT, 63, 0);
     g_app.orig_rename_proc = (WNDPROC)SetWindowLongPtrW(g_app.edit_rename, GWLP_WNDPROC, (LONG_PTR)edit_subproc);
 
     layout_edit_controls();
@@ -2641,10 +3085,12 @@ int32_t bd_gui_run(int32_t auto_wan) {
             if (m.wParam == VK_RETURN) {
                 if (GetFocus() == g_app.edit_remote) { on_action(ACT_CONNECT); continue; }
                 if (GetFocus() == g_app.edit_pass) { on_action(ACT_SAVE_PASS); continue; }
+                if (GetFocus() == g_app.edit_relay) { on_action(ACT_SAVE_RELAY); continue; }
                 if (GetFocus() == g_app.edit_rename) { finish_rename_recent(1); continue; }
             } else if (m.wParam == VK_TAB) {
-                if (GetFocus() == g_app.edit_rename) { finish_rename_recent(1); continue; }
-                SetFocus(GetFocus() == g_app.edit_remote ? g_app.edit_pass : g_app.edit_remote);
+                HWND fc = GetFocus();
+                if (fc == g_app.edit_rename) { finish_rename_recent(1); continue; }
+                SetFocus(fc == g_app.edit_remote ? g_app.edit_pass : (fc == g_app.edit_pass ? g_app.edit_relay : g_app.edit_remote));
                 continue;
             } else if (m.wParam == VK_ESCAPE) {
                 if (GetFocus() == g_app.edit_rename) { finish_rename_recent(0); SetFocus(g_app.hwnd); continue; }
@@ -2656,6 +3102,7 @@ int32_t bd_gui_run(int32_t auto_wan) {
         DispatchMessageW(&m);
     }
 
+    if (g_app.upd_stop_evt) { CloseHandle(g_app.upd_stop_evt); g_app.upd_stop_evt = NULL; }
     if (g_app.app_icon) DestroyIcon(g_app.app_icon);
     if (g_app.dib) DeleteObject(g_app.dib);
     if (g_app.mem_dc) DeleteDC(g_app.mem_dc);

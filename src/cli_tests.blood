@@ -131,3 +131,11 @@ test "view finds its address on either side of --pin, and wake checks --ip (#112
     assert parse_broadcast_ipv4("1.2.3.256") is .None
     assert parse_broadcast_ipv4("1..2.3") is .None
 }
+
+test "host accepts --ask and --no-shell flags and shell finds target" {
+    let known = ["--port", "--fps", "--pin", "--ask", "--no-shell", "--view-only"]
+    let vals = ["--port", "--fps", "--pin"]
+    assert validate_cli_flags(["host", "--ask", "--no-shell", "--pin", "123456"], known, vals) is .None
+    assert find_positional_arg(["shell", "--pin", "482917", "10.0.0.5:21118"], ["--pin"]) is .Some("10.0.0.5:21118")
+    assert find_positional_arg(["shell", "10.0.0.5:21118", "--pin", "482917"], ["--pin"]) is .Some("10.0.0.5:21118")
+}

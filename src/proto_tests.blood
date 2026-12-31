@@ -96,6 +96,30 @@ test "MAC address parser and 102-byte Wake-on-LAN magic packet" {
     assert PacketKind.from_u8(PacketKind.MatchScreen.to_u8())? is .MatchScreen
 }
 
+test "Approval and Shell packet kinds roundtrip wire framing" {
+    let kinds: [PacketKind; 6] = [
+        .ApprovalPending,
+        .ApprovalDecision,
+        .ShellOpen,
+        .ShellData,
+        .ShellResize,
+        .ShellClose,
+    ]
+    let expected: [u8; 6] = [7, 8, 35, 36, 37, 38]
+    let buf = std.bytes.Bytes.with_capacity(64)
+    for i in 0..6 {
+        let raw = kinds[i].to_u8()
+        assert raw == expected[i]
+        let decoded = PacketKind.from_u8(raw)?
+        assert decoded == kinds[i]
+        buf.clear()
+        let pl: [u8; 3] = [i.to_u8(), 0x41, 0x0a]
+        encode_frame_into(mut buf, kinds[i], 0, 100 + i.to_u32(), pl)?
+        let (hdr, body) = decode_frame_view(buf.view_of())?
+        assert hdr.kind == kinds[i] && hdr.seq == 100 + i.to_u32() && body.len == 3 && body[1] == 0x41
+    }
+}
+
 test "property: mouse move and frame header roundtrip" {
     verify.property(verify.TrialOptions { seed: 2026, trials: 150, name: "proto_roundtrip" }) { mut t =>
         let x = t.draw<u16>()

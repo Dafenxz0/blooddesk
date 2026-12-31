@@ -1,5 +1,6 @@
 package com.blooddesk.app;
 
+import java.net.URLDecoder;
 import java.util.Locale;
 
 /**
@@ -51,7 +52,7 @@ public final class PairingCodec {
     /** Parses any WAN or LAN BloodDesk Pairing Code, QR URI, or HTTPS URL. */
     public static Parsed parseAny(String input) {
         if (input == null) return null;
-        String s = input.trim();
+        String s = stripNoise(input);
         if (s.isEmpty()) return null;
 
         String lower = s.toLowerCase(Locale.US);
@@ -74,7 +75,7 @@ public final class PairingCodec {
             if (slash <= 0 || slash >= path.length() - 1) return null;
             String hostPort = path.substring(0, slash).trim();
             String pin = path.substring(slash + 1).trim();
-            return buildWanParsed(hostPort, pin, deviceId, s);
+            return buildWanParsed(hostPort, pin, deviceId, s, false);
         }
 
         // 3. Direct HTTPS / WSS URL with #PIN or ?pin=PIN
@@ -96,7 +97,7 @@ public final class PairingCodec {
             }
             int slash = rest.indexOf('/');
             String hostPort = (slash >= 0 ? rest.substring(0, slash) : rest).trim();
-            return buildWanParsed(hostPort, pin, deviceId, s);
+            return buildWanParsed(hostPort, pin, deviceId, s, false);
         }
 
         // 4. Unwrap QR URI prefix (`blooddesk://p/...`) if present
@@ -106,7 +107,7 @@ public final class PairingCodec {
             int q = s.indexOf('?');
             String path = q >= 0 ? s.substring(12, q) : s.substring(12);
             if (q >= 0) deviceId = extractQueryParam(s.substring(q + 1), "id");
-            if (path.startsWith("p/")) path = path.substring(2);
+            if (path.toLowerCase(Locale.US).startsWith("p/")) path = path.substring(2);
             codePart = path;
         }
 
@@ -186,6 +187,7 @@ public final class PairingCodec {
 
         String host = (raw[0] & 0xFF) + "." + (raw[1] & 0xFF) + "." + (raw[2] & 0xFF) + "." + (raw[3] & 0xFF);
         int port = ((raw[4] & 0xFF) << 8) | (raw[5] & 0xFF);
+        if (port <= 0 || port > 65535) return null;
         long pinVal = (((long) (raw[6] & 0xFF)) << 24)
                 | (((long) (raw[7] & 0xFF)) << 16)
                 | (((long) (raw[8] & 0xFF)) << 8)
@@ -254,7 +256,7 @@ public final class PairingCodec {
             }
         }
         String pin = String.format(Locale.US, "%06d", pinVal);
-        return buildWanParsed(host.toString(), pin, deviceId, raw);
+        return buildWanParsed(host.toString(), pin, deviceId, raw, mode == 0);
     }
 
     private static Parsed parseWanShort(String body, String deviceId, String raw) {
@@ -262,35 +264,70 @@ public final class PairingCodec {
         if (sep <= 0 || sep >= body.length() - 1) return null;
         String target = body.substring(0, sep).trim();
         String pin = body.substring(sep + 1).trim();
-        return buildWanParsed(target, pin, deviceId, raw);
+        return buildWanParsed(target, pin, deviceId, raw, true);
     }
 
-    private static Parsed buildWanParsed(String hostPort, String pin, String deviceId, String raw) {
+    private static Parsed buildWanParsed(String hostPort, String pin, String deviceId, String raw, boolean expandQuickSlug) {
+        hostPort = stripNoise(hostPort);
+        pin = stripNoise(pin);
+        while (pin.endsWith("/")) pin = pin.substring(0, pin.length() - 1).trim();
+        while (hostPort.endsWith("/")) hostPort = hostPort.substring(0, hostPort.length() - 1).trim();
         if (hostPort.isEmpty() || pin.isEmpty()) return null;
-        String host = hostPort;
+
+        String host;
         int port = 443;
-        int colon = hostPort.lastIndexOf(':');
-        if (colon > 0 && colon < hostPort.length() - 1) {
-            try {
-                port = Integer.parseInt(hostPort.substring(colon + 1));
-                host = hostPort.substring(0, colon);
-            } catch (NumberFormatException e) {
-                return null;
+        if (hostPort.startsWith("[")) {
+            int rb = hostPort.indexOf(']');
+            if (rb <= 1) return null;
+            host = hostPort.substring(1, rb).trim();
+            if (rb < hostPort.length() - 1) {
+                if (hostPort.charAt(rb + 1) != ':' || rb + 2 >= hostPort.length()) return null;
+                try {
+                    port = Integer.parseInt(hostPort.substring(rb + 2).trim());
+                } catch (NumberFormatException e) {
+                    return null;
+                }
+            }
+        } else {
+            int firstColon = hostPort.indexOf(':');
+            int lastColon = hostPort.lastIndexOf(':');
+            if (firstColon > 0 && firstColon == lastColon && lastColon < hostPort.length() - 1) {
+                try {
+                    port = Integer.parseInt(hostPort.substring(lastColon + 1).trim());
+                    host = hostPort.substring(0, lastColon).trim();
+                } catch (NumberFormatException e) {
+                    return null;
+                }
+            } else {
+                host = hostPort;
             }
         }
         if (port <= 0 || port > 65535) return null;
-        while (host.endsWith("/")) host = host.substring(0, host.length() - 1);
         host = host.toLowerCase(Locale.US);
         if (host.isEmpty() || host.indexOf(' ') >= 0) return null;
-        if (host.indexOf('.') < 0) host = host + QUICK_TUNNEL_SUFFIX;
+        if (expandQuickSlug && host.indexOf('.') < 0 && host.indexOf(':') < 0) {
+            host = host + QUICK_TUNNEL_SUFFIX;
+        }
         String id = deviceId.isEmpty() ? host : formatDeviceId(deviceId);
         return new Parsed(host, port, pin, id, raw, true);
+    }
+
+    private static String stripNoise(String s) {
+        if (s == null) return "";
+        return s.replace("\t", "").replace("\r", "").replace("\n", "").replace("\u00A0", "").trim();
     }
 
     private static String extractQueryParam(String query, String key) {
         String prefix = key + "=";
         for (String kv : query.split("&")) {
-            if (kv.startsWith(prefix)) return kv.substring(prefix.length()).trim();
+            if (kv.startsWith(prefix)) {
+                String val = kv.substring(prefix.length());
+                try {
+                    return URLDecoder.decode(val, "UTF-8").trim();
+                } catch (Exception e) {
+                    return val.trim();
+                }
+            }
         }
         return "";
     }

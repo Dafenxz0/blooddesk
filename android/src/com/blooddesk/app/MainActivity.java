@@ -91,6 +91,8 @@ public final class MainActivity extends Activity implements BdkClient.Listener,
     private static final int REQ_CAM_PERM = 1002;
     private static final int REQ_FILE_PICK = 1003;
     private static final int MAX_RECONNECT = 4;
+    private static final int MAX_RECEIVED_CLIP_CHARS = 512_000;
+    private static final int MAX_IME_DELETES = 128;
 
     private static final int VK_CTRL = 0x11;
     private static final int VK_ALT = 0x12;
@@ -196,13 +198,42 @@ public final class MainActivity extends Activity implements BdkClient.Listener,
     private boolean audioEnabled = false;
     private int remoteMonitorCount = 1;
     private int remoteActiveMonitor = 0;
+    private final Object audioLock = new Object();
     private AudioTrack audioTrack;
+    private int audioSampleRate = 0;
     private int qualityPreset = BdkClient.QUALITY_4G;
     private DeviceStore.SavedDevice activeDevice;
     private DeviceStore.SavedDevice pendingDevice;
     private int reconnectAttempt = 0;
     private Runnable pendingReconnectTask;
+    private boolean pendingReconnectOnResume = false;
+    private boolean isActivityResumed = false;
+    private int activeDialogCount = 0;
     private long lastBackPressMs = 0L;
+
+    private final Runnable clipCheckTask = () -> {
+        if (hasWindowFocus() && homeScreen != null && homeScreen.getVisibility() == View.VISIBLE) {
+            checkClipboardForCode();
+        }
+    };
+    private final Runnable showImeTask = () -> {
+        if (!softKeyboardOpen || hiddenImeInput == null || sessionScreen.getVisibility() != View.VISIBLE) return;
+        InputMethodManager imm = (InputMethodManager) getSystemService(Context.INPUT_METHOD_SERVICE);
+        if (imm != null) imm.showSoftInput(hiddenImeInput, InputMethodManager.SHOW_IMPLICIT);
+    };
+    private final Runnable reImmersiveTask = () -> {
+        if (!softKeyboardOpen && sessionScreen.getVisibility() == View.VISIBLE) setImmersiveMode(true);
+    };
+    private final Runnable centerImeCursorTask = () -> {
+        if (softKeyboardOpen && surfaceView != null && sessionScreen.getVisibility() == View.VISIBLE) {
+            surfaceView.centerCursorForKeyboard();
+        }
+    };
+    private final Runnable autoCloseImeTask = () -> {
+        if (!imeVisible && softKeyboardOpen && activeDialogCount == 0) {
+            closeSoftKeyboard();
+        }
+    };
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -211,7 +242,7 @@ public final class MainActivity extends Activity implements BdkClient.Listener,
 
         prefs = new UiPrefs(this);
         deviceStore = new DeviceStore(this);
-        client = new BdkClient(this);
+        client = createClient();
         rootContainer = buildRoot();
         setContentView(rootContainer);
 
@@ -240,19 +271,28 @@ public final class MainActivity extends Activity implements BdkClient.Listener,
             if (inSession) {
                 boolean kbNow = bot > dp(120);
                 v.setPadding(0, 0, 0, kbNow ? bot : 0);
-                if (kbNow && !imeVisible && softKeyboardOpen) {
-                    imeVisible = true;
-                    uiHandler.postDelayed(() -> {
-                        if (softKeyboardOpen && surfaceView != null) surfaceView.centerCursorForKeyboard();
-                    }, 90L);
-                } else if (!kbNow && imeVisible && softKeyboardOpen) {
+                if (kbNow) {
+                    uiHandler.removeCallbacks(autoCloseImeTask);
+                    if (!imeVisible && softKeyboardOpen) {
+                        imeVisible = true;
+                        if (surfaceView != null) surfaceView.setImeOpen(true);
+                        uiHandler.removeCallbacks(centerImeCursorTask);
+                        uiHandler.postDelayed(centerImeCursorTask, 90L);
+                    } else {
+                        imeVisible = true;
+                    }
+                } else if (imeVisible && softKeyboardOpen) {
                     imeVisible = false;
-                    uiHandler.post(this::closeSoftKeyboard);
+                    if (activeDialogCount == 0) {
+                        uiHandler.removeCallbacks(autoCloseImeTask);
+                        uiHandler.postDelayed(autoCloseImeTask, 150L);
+                    }
                 } else {
-                    imeVisible = kbNow;
+                    imeVisible = false;
                 }
                 applySessionSafeInsets();
             } else {
+                uiHandler.removeCallbacks(autoCloseImeTask);
                 imeVisible = false;
                 v.setPadding(left, top, right, bot);
             }
@@ -354,6 +394,9 @@ public final class MainActivity extends Activity implements BdkClient.Listener,
             // Re-clamp on inset-only changes too (e.g. 180-deg landscape flip moving the cutout side).
             bloodOrb.post(() -> moveOrbTo(bloodOrb.getTranslationX(), bloodOrb.getTranslationY()));
         }
+        if (keyHelpBar != null) {
+            keyHelpBar.setPadding(insetLeftPx, 0, insetRightPx, imeVisible ? 0 : insetBottomPx);
+        }
     }
 
     @SuppressWarnings("deprecation")
@@ -389,10 +432,33 @@ public final class MainActivity extends Activity implements BdkClient.Listener,
     @Override
     protected void onResume() {
         super.onResume();
+        isActivityResumed = true;
         if (sessionScreen.getVisibility() == View.VISIBLE) {
+            if (pendingReconnectOnResume && activeDevice != null && reconnectAttempt < MAX_RECONNECT) {
+                pendingReconnectOnResume = false;
+                scheduleReconnect(200L);
+            }
             if (!softKeyboardOpen) setImmersiveMode(true);
-        } else {
-            uiHandler.postDelayed(this::checkClipboardForCode, 180L);
+        }
+    }
+
+    @Override
+    protected void onPause() {
+        isActivityResumed = false;
+        uiHandler.removeCallbacks(clipCheckTask);
+        if (pendingReconnectTask != null) {
+            cancelReconnect();
+            pendingReconnectOnResume = true;
+        }
+        super.onPause();
+    }
+
+    @Override
+    public void onWindowFocusChanged(boolean hasFocus) {
+        super.onWindowFocusChanged(hasFocus);
+        uiHandler.removeCallbacks(clipCheckTask);
+        if (hasFocus && homeScreen != null && homeScreen.getVisibility() == View.VISIBLE) {
+            uiHandler.postDelayed(clipCheckTask, 60L);
         }
     }
 
@@ -413,6 +479,13 @@ public final class MainActivity extends Activity implements BdkClient.Listener,
     @Override
     protected void onDestroy() {
         cancelReconnect();
+        uiHandler.removeCallbacks(clipCheckTask);
+        uiHandler.removeCallbacks(reImmersiveTask);
+        uiHandler.removeCallbacks(centerImeCursorTask);
+        uiHandler.removeCallbacks(autoCloseImeTask);
+        uiHandler.removeCallbacks(dimOrbTask);
+        if (hiddenImeInput != null) hiddenImeInput.removeCallbacks(showImeTask);
+        stopAudioTrack();
         if (surfaceView != null) surfaceView.resetDecoder();
         if (client != null) client.disconnect();
         super.onDestroy();
@@ -565,7 +638,7 @@ public final class MainActivity extends Activity implements BdkClient.Listener,
         inputRow.setGravity(Gravity.CENTER_VERTICAL);
 
         codeInput = makeInput(I18n.t("Código del PC", "PC access code"),
-                InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_CAP_CHARACTERS);
+                InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
         codeInput.setTypeface(Typeface.MONOSPACE);
         codeInput.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
         codeInput.setBackground(box(COL_SURFACE, COL_HAIRLINE_HI, dp(12)));
@@ -788,7 +861,7 @@ public final class MainActivity extends Activity implements BdkClient.Listener,
         hiddenImeInput.setInputType(InputType.TYPE_CLASS_TEXT
                 | InputType.TYPE_TEXT_FLAG_MULTI_LINE
                 | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
-        hiddenImeInput.setImeOptions(EditorInfo.IME_FLAG_NO_EXTRACT_UI);
+        hiddenImeInput.setImeOptions(EditorInfo.IME_FLAG_NO_EXTRACT_UI | EditorInfo.IME_FLAG_NO_FULLSCREEN);
         hiddenImeInput.addTextChangedListener(new TextWatcher() {
             @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
             @Override public void onTextChanged(CharSequence s, int start, int before, int count) {}
@@ -1038,7 +1111,7 @@ public final class MainActivity extends Activity implements BdkClient.Listener,
         } else if ("K_COPY".equals(id)) {
             sendCombo(new int[] { VK_CTRL, 'C' });
         } else if ("K_PASTE".equals(id)) {
-            sendCombo(new int[] { VK_CTRL, 'V' });
+            sendComboTcp(new int[] { VK_CTRL, 'V' });
         } else if ("K_ATAB".equals(id)) {
             sendCombo(new int[] { VK_ALT, VK_TAB });
         } else if ("K_WIN".equals(id)) {
@@ -1220,6 +1293,9 @@ public final class MainActivity extends Activity implements BdkClient.Listener,
 
     private void openSoftKeyboard() {
         softKeyboardOpen = true;
+        if (surfaceView != null) surfaceView.setImeOpen(true);
+        uiHandler.removeCallbacks(reImmersiveTask);
+        uiHandler.removeCallbacks(autoCloseImeTask);
         showFnRow = false;
         syncKeyRows();
         setImmersiveMode(false);
@@ -1234,16 +1310,18 @@ public final class MainActivity extends Activity implements BdkClient.Listener,
         syncKeyHelpBarVisibility();
 
         hiddenImeInput.requestFocus();
-        hiddenImeInput.postDelayed(() -> {
-            InputMethodManager imm = (InputMethodManager) getSystemService(Context.INPUT_METHOD_SERVICE);
-            if (imm != null) imm.showSoftInput(hiddenImeInput, InputMethodManager.SHOW_IMPLICIT);
-        }, 50L);
+        hiddenImeInput.removeCallbacks(showImeTask);
+        hiddenImeInput.postDelayed(showImeTask, 50L);
     }
 
     private void closeSoftKeyboard() {
+        uiHandler.removeCallbacks(autoCloseImeTask);
+        uiHandler.removeCallbacks(centerImeCursorTask);
+        if (hiddenImeInput != null) hiddenImeInput.removeCallbacks(showImeTask);
         if (!softKeyboardOpen) return;
         softKeyboardOpen = false;
         imeVisible = false;
+        if (surfaceView != null) surfaceView.setImeOpen(false);
         InputMethodManager imm = (InputMethodManager) getSystemService(Context.INPUT_METHOD_SERVICE);
         if (imm != null) imm.hideSoftInputFromWindow(hiddenImeInput.getWindowToken(), 0);
         hiddenImeInput.clearFocus();
@@ -1251,39 +1329,52 @@ public final class MainActivity extends Activity implements BdkClient.Listener,
         if (bloodOrb != null) { bloodOrb.setVisibility(View.VISIBLE); wakeBloodOrb(); }
         syncGamePadVisibility();
         syncKeyHelpBarVisibility();
+        applySessionSafeInsets();
         if (sessionScreen.getVisibility() == View.VISIBLE) {
-            uiHandler.postDelayed(() -> setImmersiveMode(true), 80L);
+            uiHandler.removeCallbacks(reImmersiveTask);
+            uiHandler.postDelayed(reImmersiveTask, 80L);
         }
     }
 
     private void handleSoftKeyboardDiff(String newVal) {
         if (!isControlEnabled()) return;
         String oldVal = lastImeValue;
-        lastImeValue = newVal;
+        if (newVal.equals(oldVal)) return;
 
-        if (newVal.length() < oldVal.length()) {
-            int deletes = oldVal.length() - newVal.length();
-            for (int i = 0; i < deletes; i++) sendKeyWithMods(0x08);
-            if (newVal.length() < 128) {
-                suppressingIme = true;
-                lastImeValue = INIT_TEXT;
-                hiddenImeInput.setText(INIT_TEXT);
-                hiddenImeInput.setSelection(INIT_TEXT.length());
-                suppressingIme = false;
-            }
-        } else if (newVal.length() > oldVal.length()) {
-            int common = 0;
-            int minLen = Math.min(oldVal.length(), newVal.length());
-            while (common < minLen && oldVal.charAt(common) == newVal.charAt(common)) common++;
-            int backspaces = oldVal.length() - common;
-            for (int i = 0; i < backspaces; i++) sendKeyWithMods(0x08);
-            String added = newVal.substring(common);
-            if (!added.isEmpty()) sendTypedText(added);
-        } else if (!newVal.equals(oldVal)) {
-            int common = 0;
-            while (common < oldVal.length() && oldVal.charAt(common) == newVal.charAt(common)) common++;
-            for (int i = common; i < oldVal.length(); i++) sendKeyWithMods(0x08);
-            sendTypedText(newVal.substring(common));
+        int minLen = Math.min(oldVal.length(), newVal.length());
+        int common = 0;
+        while (common < minLen && oldVal.charAt(common) == newVal.charAt(common)) {
+            common++;
+        }
+        // Keep common prefix aligned on UTF-16 code-point boundaries.
+        if (common > 0 && common < oldVal.length()
+                && Character.isHighSurrogate(oldVal.charAt(common - 1))
+                && Character.isLowSurrogate(oldVal.charAt(common))) {
+            common--;
+        } else if (common > 0 && common < newVal.length()
+                && Character.isHighSurrogate(newVal.charAt(common - 1))
+                && Character.isLowSurrogate(newVal.charAt(common))) {
+            common--;
+        }
+
+        int deletes = Math.min(oldVal.codePointCount(common, oldVal.length()), MAX_IME_DELETES);
+        for (int i = 0; i < deletes; i++) {
+            sendKeyWithMods(0x08);
+        }
+
+        String added = newVal.substring(common);
+        if (!added.isEmpty()) {
+            sendTypedText(added);
+        }
+
+        if (newVal.length() < 128 || newVal.length() > 2048) {
+            suppressingIme = true;
+            lastImeValue = INIT_TEXT;
+            hiddenImeInput.setText(INIT_TEXT);
+            hiddenImeInput.setSelection(INIT_TEXT.length());
+            suppressingIme = false;
+        } else {
+            lastImeValue = newVal;
         }
     }
 
@@ -1307,7 +1398,7 @@ public final class MainActivity extends Activity implements BdkClient.Listener,
         lp.topMargin = dp(14);
         send.setOnClickListener(v -> {
             String txt = et.getText().toString();
-            if (!txt.isEmpty()) client.sendUnicodeText(txt);
+            if (!txt.isEmpty() && isControlEnabled()) client.sendUnicodeText(txt);
             if (holder[0] != null) holder[0].dismiss();
         });
         content.addView(send, lp);
@@ -1500,21 +1591,32 @@ public final class MainActivity extends Activity implements BdkClient.Listener,
 
     // ==================== DEVICE LIST & CONNECTION LOGIC ====================
 
-    private void checkClipboardForCode() {
-        ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
-        if (cm != null && cm.hasPrimaryClip()) {
-            ClipData clip = cm.getPrimaryClip();
-            if (clip != null && clip.getItemCount() > 0 && clip.getItemAt(0).getText() != null) {
-                String txt = clip.getItemAt(0).getText().toString().trim();
-                PairingCodec.Parsed p = PairingCodec.parseAny(txt);
-                if (p != null) {
-                    detectedClipCode = txt;
-                    clipBannerSub.setText(p.tls
-                            ? I18n.t("Código 4G copiado", "Copied 4G code")
-                            : I18n.t("Código Wi-Fi · ", "Wi-Fi code · ") + p.host);
-                    clipBanner.setVisibility(View.VISIBLE);
-                    return;
+    private String readClipboardText() {
+        try {
+            ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+            if (cm != null && cm.hasPrimaryClip()) {
+                ClipData clip = cm.getPrimaryClip();
+                if (clip != null && clip.getItemCount() > 0) {
+                    CharSequence cs = clip.getItemAt(0).coerceToText(this);
+                    if (cs != null) return cs.toString();
                 }
+            }
+        } catch (RuntimeException ignored) {}
+        return null;
+    }
+
+    private void checkClipboardForCode() {
+        String raw = readClipboardText();
+        if (raw != null) {
+            String txt = raw.trim();
+            PairingCodec.Parsed p = PairingCodec.parseAny(txt);
+            if (p != null) {
+                detectedClipCode = txt;
+                clipBannerSub.setText(p.tls
+                        ? I18n.t("Código 4G copiado", "Copied 4G code")
+                        : I18n.t("Código Wi-Fi · ", "Wi-Fi code · ") + p.host);
+                clipBanner.setVisibility(View.VISIBLE);
+                return;
             }
         }
         detectedClipCode = "";
@@ -1735,16 +1837,13 @@ public final class MainActivity extends Activity implements BdkClient.Listener,
     }
 
     private boolean tryPastePairingCode() {
-        ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
-        if (cm != null && cm.hasPrimaryClip()) {
-            ClipData clip = cm.getPrimaryClip();
-            if (clip != null && clip.getItemCount() > 0 && clip.getItemAt(0).getText() != null) {
-                String txt = clip.getItemAt(0).getText().toString().trim();
-                if (PairingCodec.parseAny(txt) != null) {
-                    codeInput.setText(txt);
-                    connectWithCodeOrUri(txt);
-                    return true;
-                }
+        String raw = readClipboardText();
+        if (raw != null) {
+            String txt = raw.trim();
+            if (PairingCodec.parseAny(txt) != null) {
+                codeInput.setText(txt);
+                connectWithCodeOrUri(txt);
+                return true;
             }
         }
         return false;
@@ -1769,29 +1868,107 @@ public final class MainActivity extends Activity implements BdkClient.Listener,
             showHomeError(I18n.t("Introduce dirección y PIN.", "Enter host and session PIN."));
             return;
         }
+        String lower = raw.toLowerCase(Locale.US);
         boolean tls = false;
         String clean = raw;
-        if (clean.startsWith("https://")) { tls = true; clean = clean.substring(8); }
-        else if (clean.startsWith("wss://")) { tls = true; clean = clean.substring(6); }
-        else if (clean.startsWith("http://")) { clean = clean.substring(7); }
-        else if (clean.startsWith("ws://")) { clean = clean.substring(5); }
+        if (lower.startsWith("https://")) { tls = true; clean = raw.substring(8); }
+        else if (lower.startsWith("wss://")) { tls = true; clean = raw.substring(6); }
+        else if (lower.startsWith("http://")) { clean = raw.substring(7); }
+        else if (lower.startsWith("ws://")) { clean = raw.substring(5); }
         int slash = clean.indexOf('/');
         if (slash >= 0) clean = clean.substring(0, slash);
+        int q = clean.indexOf('?');
+        if (q >= 0) clean = clean.substring(0, q);
+        int h = clean.indexOf('#');
+        if (h >= 0) clean = clean.substring(0, h);
+        clean = clean.trim();
 
-        String host = clean;
+        String host;
         int port = tls ? 443 : 21118;
-        int colon = clean.lastIndexOf(':');
-        if (colon > 0 && colon < clean.length() - 1) {
-            host = clean.substring(0, colon).trim();
-            try { port = Integer.parseInt(clean.substring(colon + 1).trim()); }
-            catch (NumberFormatException e) { showHomeError(I18n.t("Puerto inválido.", "Invalid port.")); return; }
+        if (clean.startsWith("[")) {
+            int rb = clean.indexOf(']');
+            if (rb <= 1) { showHomeError(I18n.t("Dirección inválida.", "Invalid host.")); return; }
+            host = clean.substring(1, rb).trim();
+            if (rb < clean.length() - 1) {
+                if (clean.charAt(rb + 1) != ':' || rb + 2 >= clean.length()) {
+                    showHomeError(I18n.t("Puerto inválido.", "Invalid port.")); return;
+                }
+                try { port = Integer.parseInt(clean.substring(rb + 2).trim()); }
+                catch (NumberFormatException e) { showHomeError(I18n.t("Puerto inválido.", "Invalid port.")); return; }
+            }
+        } else {
+            int firstColon = clean.indexOf(':');
+            int lastColon = clean.lastIndexOf(':');
+            if (firstColon > 0 && firstColon == lastColon && lastColon < clean.length() - 1) {
+                host = clean.substring(0, lastColon).trim();
+                try { port = Integer.parseInt(clean.substring(lastColon + 1).trim()); }
+                catch (NumberFormatException e) { showHomeError(I18n.t("Puerto inválido.", "Invalid port.")); return; }
+            } else {
+                host = clean;
+            }
+        }
+        if (host.isEmpty() || port <= 0 || port > 65535) {
+            showHomeError(I18n.t("Dirección o puerto inválido.", "Invalid host or port.")); return;
         }
         if (port == 443) tls = true;
         connectSavedDevice(new DeviceStore.SavedDevice(host, host, host, port, pin, System.currentTimeMillis(), tls));
     }
 
+    private BdkClient createClient() {
+        final BdkClient[] holder = new BdkClient[1];
+        BdkClient c = new BdkClient(new BdkClient.Listener() {
+            private boolean isActive() { return holder[0] != null && holder[0] == client; }
+
+            @Override public void onAuthOk() {
+                runOnUiThread(() -> { if (isActive()) MainActivity.this.onAuthOk(); });
+            }
+            @Override public void onAuthReject(String reason) {
+                runOnUiThread(() -> { if (isActive()) MainActivity.this.onAuthReject(reason); });
+            }
+            @Override public void onResize(int w, int h) {
+                if (isActive()) MainActivity.this.onResize(w, h);
+            }
+            @Override public void onTile(int x0, int y0, int tw, int th, int[] argb) {
+                if (isActive()) MainActivity.this.onTile(x0, y0, tw, th, argb);
+            }
+            @Override public void runTileBatch(Runnable decode) {
+                if (isActive()) MainActivity.this.runTileBatch(decode);
+            }
+            @Override public void onJpegRect(int x, int y, int w, int h, byte[] d, int o, int l) {
+                if (isActive()) MainActivity.this.onJpegRect(x, y, w, h, d, o, l);
+            }
+            @Override public void onH264Frame(int w, int h, boolean isKey, byte[] d, int o, int l) {
+                if (isActive()) MainActivity.this.onH264Frame(w, h, isKey, d, o, l);
+            }
+            @Override public void onFrameComplete(int w, int h, int d, int us, int b) {
+                if (isActive()) MainActivity.this.onFrameComplete(w, h, d, us, b);
+            }
+            @Override public void onStats(int fps, int kbps, int rttMs, int lastDirty, int lastDecodeUs) {
+                runOnUiThread(() -> { if (isActive()) MainActivity.this.onStats(fps, kbps, rttMs, lastDirty, lastDecodeUs); });
+            }
+            @Override public void onClipboardReceived(String text) {
+                runOnUiThread(() -> { if (isActive()) MainActivity.this.onClipboardReceived(text); });
+            }
+            @Override public void onDisconnected(String reason) {
+                runOnUiThread(() -> { if (isActive()) MainActivity.this.onDisconnected(reason); });
+            }
+            @Override public void onMonitorInfo(int count, int active) {
+                if (isActive()) MainActivity.this.onMonitorInfo(count, active);
+            }
+            @Override public void onAudioPcm(short[] samples, int count, int sampleRateHz) {
+                if (isActive()) MainActivity.this.onAudioPcm(samples, count, sampleRateHz);
+            }
+            @Override public void onAudioUnavailable() {
+                runOnUiThread(() -> { if (isActive()) MainActivity.this.onAudioUnavailable(); });
+            }
+        });
+        holder[0] = c;
+        return c;
+    }
+
     private void connectSavedDevice(DeviceStore.SavedDevice dev) {
         cancelReconnect();
+        pendingReconnectOnResume = false;
         reconnectAttempt = 0;
         pendingDevice = dev;
         // Default mobile sessions to smooth 60 FPS <=1080p hardware decode (avoids 3440x1440 Wi-Fi/MediaCodec stutter; Sharp is 1 tap in radial menu).
@@ -1799,8 +1976,23 @@ public final class MainActivity extends Activity implements BdkClient.Listener,
         showHomeError(I18n.t("Conectando con ", "Connecting to ") + dev.name + "...");
         surfaceView.resetDecoder();
         client.disconnect();
-        client = new BdkClient(this);
+        client = createClient();
         client.connect(dev.host, dev.port, dev.pin, dev.tls);
+    }
+
+    private void scheduleReconnect(long delayMs) {
+        cancelReconnect();
+        final DeviceStore.SavedDevice target = activeDevice;
+        if (target == null) return;
+        pendingReconnectTask = () -> {
+            pendingReconnectTask = null;
+            if (sessionScreen.getVisibility() != View.VISIBLE || activeDevice == null) return;
+            surfaceView.resetDecoder();
+            client.disconnect();
+            client = createClient();
+            client.connect(target.host, target.port, target.pin, target.tls);
+        };
+        uiHandler.postDelayed(pendingReconnectTask, delayMs);
     }
 
     private void cancelReconnect() {
@@ -1818,16 +2010,20 @@ public final class MainActivity extends Activity implements BdkClient.Listener,
     }
 
     private void pushClipboardToPc() {
-        ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
-        if (cm != null && cm.hasPrimaryClip()) {
-            ClipData clip = cm.getPrimaryClip();
-            if (clip != null && clip.getItemCount() > 0 && clip.getItemAt(0).getText() != null) {
-                client.sendClipboard(clip.getItemAt(0).getText().toString());
-                announce(I18n.t("Portapapeles enviado al PC", "Clipboard sent to PC"));
-                return;
-            }
+        if (!isControlEnabled()) {
+            announce(I18n.t("Control desactivado", "Control disabled"));
+            return;
         }
-        announce(I18n.t("Portapapeles vacío", "Clipboard is empty"));
+        String txt = readClipboardText();
+        if (txt == null || txt.isEmpty()) {
+            announce(I18n.t("Portapapeles vacío", "Clipboard is empty"));
+            return;
+        }
+        if (client.sendClipboard(txt)) {
+            announce(I18n.t("Portapapeles enviado al PC", "Clipboard sent to PC"));
+        } else {
+            announce(I18n.t("No se pudo enviar el portapapeles", "Could not send clipboard"));
+        }
     }
 
     // ==================== KEY DISPATCH ====================
@@ -1836,6 +2032,12 @@ public final class MainActivity extends Activity implements BdkClient.Listener,
         if (!isControlEnabled()) return;
         for (int vk : vks) client.sendKeyEvent(vk, true);
         for (int i = vks.length - 1; i >= 0; i--) client.sendKeyEvent(vks[i], false);
+    }
+
+    private void sendComboTcp(int[] vks) {
+        if (!isControlEnabled()) return;
+        for (int vk : vks) client.sendKeyEventTcp(vk, true);
+        for (int i = vks.length - 1; i >= 0; i--) client.sendKeyEventTcp(vks[i], false);
     }
 
     private boolean hasArmedMods() { return modCtrl || modAlt || modShift || modWin; }
@@ -1859,26 +2061,146 @@ public final class MainActivity extends Activity implements BdkClient.Listener,
         syncKeyHelpBarVisibility();
     }
 
+    private void clearStickyMods() {
+        modCtrl = false; modAlt = false; modShift = false; modWin = false;
+        if (modCtrlBtn != null) styleKeyChip(modCtrlBtn, false);
+        if (modAltBtn != null) styleKeyChip(modAltBtn, false);
+        if (modShiftBtn != null) styleKeyChip(modShiftBtn, false);
+        if (modWinBtn != null) styleKeyChip(modWinBtn, false);
+        keyBarPinned = false;
+        if (keyHelpBar != null) syncKeyHelpBarVisibility();
+    }
+
+    private static int asciiPunctToVk(int cp) {
+        switch (cp) {
+            case '-': case '_': return 0xBD;
+            case '=': case '+': return 0xBB;
+            case '[': case '{': return 0xDB;
+            case ']': case '}': return 0xDD;
+            case '\\': case '|': return 0xDC;
+            case ';': case ':': return 0xBA;
+            case '\'': case '"': return 0xDE;
+            case ',': case '<': return 0xBC;
+            case '.': case '>': return 0xBE;
+            case '/': case '?': return 0xBF;
+            case '`': case '~': return 0xC0;
+            default: return 0;
+        }
+    }
+
+    private static int androidKeyToVk(int keyCode) {
+        if (keyCode >= KeyEvent.KEYCODE_A && keyCode <= KeyEvent.KEYCODE_Z) {
+            return 'A' + (keyCode - KeyEvent.KEYCODE_A);
+        }
+        if (keyCode >= KeyEvent.KEYCODE_0 && keyCode <= KeyEvent.KEYCODE_9) {
+            return '0' + (keyCode - KeyEvent.KEYCODE_0);
+        }
+        if (keyCode >= KeyEvent.KEYCODE_F1 && keyCode <= KeyEvent.KEYCODE_F12) {
+            return 0x70 + (keyCode - KeyEvent.KEYCODE_F1);
+        }
+        switch (keyCode) {
+            case KeyEvent.KEYCODE_ENTER:
+            case KeyEvent.KEYCODE_NUMPAD_ENTER: return 0x0D;
+            case KeyEvent.KEYCODE_DEL: return 0x08;
+            case KeyEvent.KEYCODE_FORWARD_DEL: return VK_DEL;
+            case KeyEvent.KEYCODE_TAB: return VK_TAB;
+            case KeyEvent.KEYCODE_SPACE: return 0x20;
+            case KeyEvent.KEYCODE_ESCAPE: return VK_ESC;
+            case KeyEvent.KEYCODE_DPAD_LEFT: return 0x25;
+            case KeyEvent.KEYCODE_DPAD_UP: return 0x26;
+            case KeyEvent.KEYCODE_DPAD_RIGHT: return 0x27;
+            case KeyEvent.KEYCODE_DPAD_DOWN: return 0x28;
+            case KeyEvent.KEYCODE_MOVE_HOME: return VK_HOME;
+            case KeyEvent.KEYCODE_MOVE_END: return VK_END;
+            case KeyEvent.KEYCODE_PAGE_UP: return VK_PGUP;
+            case KeyEvent.KEYCODE_PAGE_DOWN: return VK_PGDN;
+            case KeyEvent.KEYCODE_INSERT: return 0x2D;
+            case KeyEvent.KEYCODE_CAPS_LOCK: return 0x14;
+            case KeyEvent.KEYCODE_SHIFT_LEFT:
+            case KeyEvent.KEYCODE_SHIFT_RIGHT: return VK_SHIFT;
+            case KeyEvent.KEYCODE_CTRL_LEFT:
+            case KeyEvent.KEYCODE_CTRL_RIGHT: return VK_CTRL;
+            case KeyEvent.KEYCODE_ALT_LEFT:
+            case KeyEvent.KEYCODE_ALT_RIGHT: return VK_ALT;
+            case KeyEvent.KEYCODE_META_LEFT:
+            case KeyEvent.KEYCODE_META_RIGHT: return VK_LWIN;
+            case KeyEvent.KEYCODE_MINUS: return 0xBD;
+            case KeyEvent.KEYCODE_EQUALS: return 0xBB;
+            case KeyEvent.KEYCODE_LEFT_BRACKET: return 0xDB;
+            case KeyEvent.KEYCODE_RIGHT_BRACKET: return 0xDD;
+            case KeyEvent.KEYCODE_BACKSLASH: return 0xDC;
+            case KeyEvent.KEYCODE_SEMICOLON: return 0xBA;
+            case KeyEvent.KEYCODE_APOSTROPHE: return 0xDE;
+            case KeyEvent.KEYCODE_COMMA: return 0xBC;
+            case KeyEvent.KEYCODE_PERIOD: return 0xBE;
+            case KeyEvent.KEYCODE_SLASH: return 0xBF;
+            case KeyEvent.KEYCODE_GRAVE: return 0xC0;
+            default: return 0;
+        }
+    }
+
+    private boolean canForwardHardwareKey() {
+        return sessionScreen != null
+                && sessionScreen.getVisibility() == View.VISIBLE
+                && !softKeyboardOpen
+                && activeDialogCount == 0
+                && (radialMenu == null || !radialMenu.isOpen())
+                && isControlEnabled();
+    }
+
+    @Override
+    public boolean onKeyDown(int keyCode, KeyEvent event) {
+        if (canForwardHardwareKey()) {
+            int vk = androidKeyToVk(keyCode);
+            if (vk != 0) {
+                client.sendKeyEvent(vk, true);
+                return true;
+            }
+        }
+        return super.onKeyDown(keyCode, event);
+    }
+
+    @Override
+    public boolean onKeyUp(int keyCode, KeyEvent event) {
+        if (canForwardHardwareKey()) {
+            int vk = androidKeyToVk(keyCode);
+            if (vk != 0) {
+                client.sendKeyEvent(vk, false);
+                return true;
+            }
+        }
+        return super.onKeyUp(keyCode, event);
+    }
+
     private void sendTypedText(String text) {
         if (!isControlEnabled() || text == null || text.isEmpty()) return;
         // Dispatch ASCII letters/digits/space as real hardware VK events so games (e.g. WoW 'w') respond natively!
-        for (int i = 0; i < text.length(); i++) {
-            char ch = text.charAt(i);
-            if (ch >= 'a' && ch <= 'z') {
-                sendKeyWithMods(Character.toUpperCase(ch));
-            } else if (ch >= 'A' && ch <= 'Z') {
+        for (int i = 0; i < text.length(); ) {
+            int cp = text.codePointAt(i);
+            i += Character.charCount(cp);
+            if (cp == '\r') {
+                continue;
+            } else if (cp == '\n') {
+                sendKeyWithMods(0x0D);
+            } else if (cp == '\t') {
+                sendKeyWithMods(VK_TAB);
+            } else if (cp >= 'a' && cp <= 'z') {
+                sendKeyWithMods(Character.toUpperCase(cp));
+            } else if (cp >= 'A' && cp <= 'Z') {
                 if (!hasArmedMods()) {
                     client.sendKeyEvent(VK_SHIFT, true);
-                    client.sendKeyEvent(ch, true);
-                    client.sendKeyEvent(ch, false);
+                    client.sendKeyEvent(cp, true);
+                    client.sendKeyEvent(cp, false);
                     client.sendKeyEvent(VK_SHIFT, false);
                 } else {
-                    sendKeyWithMods(ch);
+                    sendKeyWithMods(cp);
                 }
-            } else if ((ch >= '0' && ch <= '9') || ch == ' ') {
-                sendKeyWithMods(ch);
+            } else if ((cp >= '0' && cp <= '9') || cp == ' ') {
+                sendKeyWithMods(cp);
             } else {
-                client.sendUnicodeText(String.valueOf(ch));
+                int punctVk = hasArmedMods() ? asciiPunctToVk(cp) : 0;
+                if (punctVk != 0) sendKeyWithMods(punctVk);
+                else client.sendUnicodeCodePoint(cp);
             }
         }
     }
@@ -1887,52 +2209,57 @@ public final class MainActivity extends Activity implements BdkClient.Listener,
 
     @Override
     public void onAuthOk() {
-        runOnUiThread(() -> {
-            reconnectAttempt = 0;
-            cancelReconnect();
-            if (pendingDevice != null) {
-                pendingDevice.lastUsedMs = System.currentTimeMillis();
-                deviceStore.upsert(pendingDevice);
-                activeDevice = pendingDevice;
-                refreshSavedDevices();
-            }
-            client.setQuality(qualityPreset);
-            // The host starts every session with audio off, also after an automatic reconnect.
-            if (audioEnabled) client.setAudioEnabled(true);
-            getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
-            homeStatus.setVisibility(View.GONE);
-            homeScreen.setVisibility(View.GONE);
-            sessionScreen.setVisibility(View.VISIBLE);
-            telemetryDot.setBackground(box(COL_EMERALD, COL_EMERALD, dp(4)));
-            syncInputModeUi();
-            syncGamePadVisibility();
-            if (radialMenu != null) radialMenu.close();
-            if (bloodOrb != null) { bloodOrb.setVisibility(View.VISIBLE); wakeBloodOrb(); }
-            setImmersiveMode(true);
-            applySessionSafeInsets();
-            surfaceView.requestFocus();
-        });
+        reconnectAttempt = 0;
+        pendingReconnectOnResume = false;
+        cancelReconnect();
+        if (pendingDevice != null) {
+            pendingDevice.lastUsedMs = System.currentTimeMillis();
+            deviceStore.upsert(pendingDevice);
+            activeDevice = pendingDevice;
+            refreshSavedDevices();
+        }
+        client.setQuality(qualityPreset);
+        // The host starts every session with audio off, also after an automatic reconnect.
+        if (audioEnabled) client.setAudioEnabled(true);
+        getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        homeStatus.setVisibility(View.GONE);
+        homeScreen.setVisibility(View.GONE);
+        sessionScreen.setVisibility(View.VISIBLE);
+        telemetryDot.setBackground(box(COL_EMERALD, COL_EMERALD, dp(4)));
+        syncInputModeUi();
+        syncGamePadVisibility();
+        if (radialMenu != null) radialMenu.close();
+        if (bloodOrb != null) { bloodOrb.setVisibility(View.VISIBLE); wakeBloodOrb(); }
+        setImmersiveMode(true);
+        applySessionSafeInsets();
+        surfaceView.requestFocus();
     }
 
     @Override
     public void onAuthReject(final String reason) {
-        runOnUiThread(() -> {
-            cancelReconnect();
-            String base = I18n.t("PIN incorrecto o sesión bloqueada.", "Invalid PIN or session locked.");
-            String detail = (reason != null && !reason.isEmpty()) ? ("\n(" + reason + ")") : "";
-            disconnectToHome(base + detail);
-        });
+        pendingReconnectOnResume = false;
+        cancelReconnect();
+        String base = I18n.t("PIN incorrecto o sesión bloqueada.", "Invalid PIN or session locked.");
+        String detail = (reason != null && !reason.isEmpty()) ? ("\n(" + reason + ")") : "";
+        disconnectToHome(base + detail);
     }
 
     @Override
     public void onClipboardReceived(final String text) {
-        runOnUiThread(() -> {
+        if (!isActivityResumed || text == null || text.isEmpty()) return;
+        String safe = text;
+        if (safe.length() > MAX_RECEIVED_CLIP_CHARS) {
+            int end = MAX_RECEIVED_CLIP_CHARS;
+            if (Character.isHighSurrogate(safe.charAt(end - 1))) end--;
+            safe = safe.substring(0, end);
+        }
+        try {
             ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
             if (cm != null) {
-                cm.setPrimaryClip(ClipData.newPlainText("BloodDesk PC", text));
+                cm.setPrimaryClip(ClipData.newPlainText("BloodDesk PC", safe));
                 announce(I18n.t("Portapapeles del PC copiado en tu móvil", "PC clipboard copied to phone"));
             }
-        });
+        } catch (RuntimeException ignored) {}
     }
 
     @Override public void onResize(int w, int h) { surfaceView.resizeBitmap(w, h); }
@@ -1970,33 +2297,53 @@ public final class MainActivity extends Activity implements BdkClient.Listener,
 
     @Override
     public void onAudioPcm(short[] samples, int count, int sampleRateHz) {
-        if (!audioEnabled || count <= 0) return;
-        try {
-            if (audioTrack == null) {
-                int minBuf = AudioTrack.getMinBufferSize(
-                        sampleRateHz, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_16BIT);
-                AudioTrack.Builder b = new AudioTrack.Builder()
-                        .setAudioAttributes(new AudioAttributes.Builder()
-                                .setUsage(AudioAttributes.USAGE_MEDIA)
-                                .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
-                                .build())
-                        .setAudioFormat(new AudioFormat.Builder()
-                                .setSampleRate(sampleRateHz)
-                                .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-                                .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
-                                .build())
-                        .setBufferSizeInBytes(Math.max(minBuf, 4096))
-                        .setTransferMode(AudioTrack.MODE_STREAM);
-                audioTrack = b.build();
-                audioTrack.play();
-            }
-            audioTrack.write(samples, 0, count);
-        } catch (Throwable ignored) {}
+        if (!audioEnabled || count <= 0 || sampleRateHz <= 0) return;
+        synchronized (audioLock) {
+            if (!audioEnabled) return;
+            try {
+                if (audioTrack == null || audioSampleRate != sampleRateHz) {
+                    stopAudioTrackLocked();
+                    int minBuf = AudioTrack.getMinBufferSize(
+                            sampleRateHz, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_16BIT);
+                    if (minBuf <= 0) return;
+                    AudioTrack.Builder b = new AudioTrack.Builder()
+                            .setAudioAttributes(new AudioAttributes.Builder()
+                                    .setUsage(AudioAttributes.USAGE_MEDIA)
+                                    .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                                    .build())
+                            .setAudioFormat(new AudioFormat.Builder()
+                                    .setSampleRate(sampleRateHz)
+                                    .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                                    .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                                    .build())
+                            .setBufferSizeInBytes(Math.max(minBuf, 4096))
+                            .setTransferMode(AudioTrack.MODE_STREAM);
+                    audioTrack = b.build();
+                    audioSampleRate = sampleRateHz;
+                    audioTrack.play();
+                }
+                audioTrack.write(samples, 0, count, AudioTrack.WRITE_NON_BLOCKING);
+            } catch (Throwable ignored) {}
+        }
+    }
+
+    @Override
+    public void onAudioUnavailable() {
+        audioEnabled = false;
+        stopAudioTrack();
+        announce(I18n.t("Audio del PC no disponible", "PC audio unavailable"));
     }
 
     private void stopAudioTrack() {
+        synchronized (audioLock) {
+            stopAudioTrackLocked();
+        }
+    }
+
+    private void stopAudioTrackLocked() {
         AudioTrack at = audioTrack;
         audioTrack = null;
+        audioSampleRate = 0;
         if (at != null) {
             try { at.stop(); } catch (Throwable ignored) {}
             try { at.release(); } catch (Throwable ignored) {}
@@ -2009,39 +2356,42 @@ public final class MainActivity extends Activity implements BdkClient.Listener,
                 ? (qualityPreset == BdkClient.QUALITY_HD ? "HD" : "H264")
                 : (qualityPreset == BdkClient.QUALITY_RAW ? "RAW" : "JPG");
         final String encTag = client.isE2eeActive() ? " · E2EE" : "";
-        runOnUiThread(() -> telemetryText.setText(
-                fps + " fps · " + (rttMs > 0 ? rttMs + "ms" : "--") + " · " + kbps + "K · " + modeTag + encTag));
+        telemetryText.setText(
+                fps + " fps · " + (rttMs > 0 ? rttMs + "ms" : "--") + " · " + kbps + "K · " + modeTag + encTag);
     }
 
     @Override public void onZoomChanged(final float z) {}
 
     @Override
     public void onDisconnected(final String reason) {
-        runOnUiThread(() -> {
-            if (sessionScreen.getVisibility() == View.VISIBLE && activeDevice != null && reconnectAttempt < MAX_RECONNECT) {
-                reconnectAttempt++;
-                long delayMs = reconnectAttempt * 1200L;
-                telemetryDot.setBackground(box(COL_AMBER, COL_AMBER, dp(4)));
-                telemetryText.setText(I18n.t("Reconectando ", "Reconnecting ") + reconnectAttempt + "/" + MAX_RECONNECT);
-                final DeviceStore.SavedDevice target = activeDevice;
-                pendingReconnectTask = () -> {
-                    surfaceView.resetDecoder();
-                    client = new BdkClient(MainActivity.this);
-                    client.connect(target.host, target.port, target.pin, target.tls);
-                };
-                uiHandler.postDelayed(pendingReconnectTask, delayMs);
+        if (sessionScreen.getVisibility() == View.VISIBLE && activeDevice != null && reconnectAttempt < MAX_RECONNECT) {
+            reconnectAttempt++;
+            long delayMs = reconnectAttempt * 1200L;
+            telemetryDot.setBackground(box(COL_AMBER, COL_AMBER, dp(4)));
+            telemetryText.setText(I18n.t("Reconectando ", "Reconnecting ") + reconnectAttempt + "/" + MAX_RECONNECT);
+            if (isActivityResumed) {
+                scheduleReconnect(delayMs);
             } else {
-                String base = I18n.t("Conexión perdida. Comprueba BloodDesk en tu PC.", "Connection lost. Check BloodDesk on your PC.");
-                String detail = (reason != null && !reason.isEmpty()) ? ("\n(" + reason + ")") : "";
-                disconnectToHome(base + detail);
+                cancelReconnect();
+                pendingReconnectOnResume = true;
             }
-        });
+        } else {
+            String base = I18n.t("Conexión perdida. Comprueba BloodDesk en tu PC.", "Connection lost. Check BloodDesk on your PC.");
+            String detail = (reason != null && !reason.isEmpty()) ? ("\n(" + reason + ")") : "";
+            disconnectToHome(base + detail);
+        }
     }
 
     private void disconnectToHome(String msg) {
+        pendingReconnectOnResume = false;
+        cancelReconnect();
         activeDevice = null;
         audioEnabled = false;
         stopAudioTrack();
+        clearStickyMods();
+        uiHandler.removeCallbacks(reImmersiveTask);
+        uiHandler.removeCallbacks(centerImeCursorTask);
+        uiHandler.removeCallbacks(autoCloseImeTask);
         if (radialMenu != null) radialMenu.close();
         if (gamePadOverlay != null) { gamePadOverlay.releaseAll(); gamePadOverlay.setVisibility(View.GONE); }
         closeSoftKeyboard();
@@ -2054,7 +2404,7 @@ public final class MainActivity extends Activity implements BdkClient.Listener,
         homeScreen.setVisibility(View.VISIBLE);
         setImmersiveMode(false);
         refreshSavedDevices();
-        checkClipboardForCode();
+        if (hasWindowFocus()) checkClipboardForCode();
         if (msg != null && !msg.isEmpty()) showHomeError(msg);
     }
 
@@ -2179,6 +2529,14 @@ public final class MainActivity extends Activity implements BdkClient.Listener,
         // Smooth hardware-accelerated slide-up entrance
         sheet.setTranslationY(dp(56));
         sheet.setAlpha(0f);
+        activeDialogCount++;
+        dlg.setOnDismissListener(d -> {
+            activeDialogCount = Math.max(0, activeDialogCount - 1);
+            if (!imeVisible && softKeyboardOpen && activeDialogCount == 0) {
+                uiHandler.removeCallbacks(autoCloseImeTask);
+                uiHandler.postDelayed(autoCloseImeTask, 150L);
+            }
+        });
         dlg.show();
         sheet.animate()
                 .translationY(0f)

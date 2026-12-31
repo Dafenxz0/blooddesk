@@ -33,6 +33,10 @@ test "iso 18004 qr code generates valid v3 v4 and v5 matrices with pure alphanum
     }
 
     assert clean_public_host("https://rapid-crimson-tile.trycloudflare.com/") == "rapid-crimson-tile.trycloudflare.com"
+    assert clean_public_host("HTTPS://Example.COM/path") == "Example.COM"
+    assert clean_public_host("WSS://peer.example:21118?x=1") == "peer.example:21118"
+    assert clean_public_host("HTTP://192.168.1.10:21118") == "192.168.1.10:21118"
+    assert clean_public_host("Ws://127.0.0.1:21118") == "127.0.0.1:21118"
     let wan_cf = format_wan_pair_code("https://rapid-crimson-tile.trycloudflare.com", "534242")
     assert wan_cf.starts_with("W")
     // Verify strictly pure alphanumeric + spaces (zero @, #, -)!

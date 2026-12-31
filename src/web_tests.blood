@@ -98,6 +98,12 @@ test "http header lookup and embedded viewer html" {
     assert html.contains("kbTrap.addEventListener('blur'")
     assert html.contains("queueMovePt(t.clientX, t.clientY)")
     assert html.contains("dv.setInt16(0, outX, true); dv.setInt16(2, outY, true);")
+    // v3.5.0: JPEG fallback sends explicit mode 3, VideoDecoder error requests KeyReq (29), approval/denied/empty clip UI.
+    assert html.contains("sendPacket(26, new Uint8Array([3]))")
+    assert html.contains("vdecErrCount >= 3")
+    assert html.contains("kind === 7")
+    assert html.contains("msg === 'denied'")
+    assert html.contains("clipText.value = '';")
     // #97: audio-unavailable feedback when host replies with empty kind 17 packet.
     assert html.contains("audioUnavail:'Audio unavailable on host'")
     assert html.contains("kind === 17 && plen === 0")

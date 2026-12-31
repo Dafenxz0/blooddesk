@@ -757,6 +757,8 @@ static int32_t copy_sample_to_out(IMFSample *samp, uint8_t *out_buf, size_t out_
 // Encodes an RGBA framebuffer into Annex-B H.264 bytes in `out_buf`.
 // Returns: >0 bytes written, 0 if identical frame (skip transmit), <0 on error.
 // `out_flags[0]` receives bit0 = 1 if keyframe (IDR+SPS+PPS), 0 if P-frame.
+static void nv12_to_p010(const uint8_t *nv12, uint16_t *p010, size_t n_samples);
+
 int32_t bd_h264_encode_rgba(
     const uint8_t *rgba,
     uint32_t src_w,
@@ -844,9 +846,13 @@ int32_t bd_h264_encode_rgba(
                 MFT_OUTPUT_DATA_BUFFER ob = {0};
                 DWORD st = 0;
                 if (SUCCEEDED(IMFTransform_ProcessOutput(g_mft, 0, 1, &ob, &st)) && ob.pSample) {
+                    if (produced == 0) {
+                        produced = copy_sample_to_out(ob.pSample, out_buf, out_cap, out_flags);
+                    }
                     IMFSample_Release(ob.pSample);
                 }
                 if (ob.pEvents) IMFCollection_Release(ob.pEvents);
+                if (produced > 0) return produced;
             }
         }
         if (!got_need) {
@@ -856,18 +862,27 @@ int32_t bd_h264_encode_rgba(
         }
     }
 
+    size_t in_sz = g_is_hdr10 ? (nv12_sz * 2u) : nv12_sz;
     IMFSample *sample = NULL;
     IMFMediaBuffer *buf = NULL;
-    if (FAILED(MFCreateSample(&sample)) || FAILED(MFCreateMemoryBuffer((DWORD)nv12_sz, &buf))) {
+    if (FAILED(MFCreateSample(&sample)) || !sample || FAILED(MFCreateMemoryBuffer((DWORD)in_sz, &buf)) || !buf) {
         if (buf) IMFMediaBuffer_Release(buf);
         if (sample) IMFSample_Release(sample);
         return -3;
     }
     BYTE *dst = NULL;
-    IMFMediaBuffer_Lock(buf, &dst, NULL, NULL);
-    memcpy(dst, g_nv12_cur, nv12_sz);
+    if (FAILED(IMFMediaBuffer_Lock(buf, &dst, NULL, NULL)) || !dst) {
+        IMFMediaBuffer_Release(buf);
+        IMFSample_Release(sample);
+        return -3;
+    }
+    if (g_is_hdr10) {
+        nv12_to_p010(g_nv12_cur, (uint16_t *)dst, nv12_sz);
+    } else {
+        memcpy(dst, g_nv12_cur, nv12_sz);
+    }
     IMFMediaBuffer_Unlock(buf);
-    IMFMediaBuffer_SetCurrentLength(buf, (DWORD)nv12_sz);
+    IMFMediaBuffer_SetCurrentLength(buf, (DWORD)in_sz);
     IMFSample_AddBuffer(sample, buf);
     LONGLONG dur = 10000000LL / (LONGLONG)g_enc_fps;
     IMFSample_SetSampleTime(sample, (LONGLONG)g_frame_idx * dur);
@@ -912,8 +927,11 @@ int32_t bd_h264_encode_rgba(
         IMFSample *osamp = NULL;
         IMFMediaBuffer *obuf = NULL;
         if (!g_provides_samp) {
-            MFCreateSample(&osamp);
-            MFCreateMemoryBuffer(g_out_buf_min, &obuf);
+            if (FAILED(MFCreateSample(&osamp)) || !osamp || FAILED(MFCreateMemoryBuffer(g_out_buf_min, &obuf)) || !obuf) {
+                if (obuf) IMFMediaBuffer_Release(obuf);
+                if (osamp) IMFSample_Release(osamp);
+                return -3;
+            }
             IMFSample_AddBuffer(osamp, obuf);
             ob.pSample = osamp;
         }
@@ -1542,8 +1560,17 @@ static int32_t encode_nv12_buffer_ex(
             if (met == METransformNeedInput) { got_need = 1; break; }
             if (met == METransformHaveOutput) {
                 MFT_OUTPUT_DATA_BUFFER ob = {0}; DWORD st = 0;
-                if (SUCCEEDED(IMFTransform_ProcessOutput(g_mft, 0, 1, &ob, &st)) && ob.pSample) IMFSample_Release(ob.pSample);
+                if (SUCCEEDED(IMFTransform_ProcessOutput(g_mft, 0, 1, &ob, &st)) && ob.pSample) {
+                    if (produced == 0) {
+                        produced = copy_sample_to_out(ob.pSample, out_buf, out_cap, out_flags);
+                    }
+                    IMFSample_Release(ob.pSample);
+                }
                 if (ob.pEvents) IMFCollection_Release(ob.pEvents);
+                if (produced > 0) {
+                    IMFMediaBuffer_Release(buf);
+                    return produced;
+                }
             }
         }
         if (!got_need) {
@@ -1601,8 +1628,11 @@ static int32_t encode_nv12_buffer_ex(
         MFT_OUTPUT_DATA_BUFFER ob = {0};
         IMFSample *osamp = NULL; IMFMediaBuffer *obuf = NULL;
         if (!g_provides_samp) {
-            MFCreateSample(&osamp);
-            MFCreateMemoryBuffer(g_out_buf_min, &obuf);
+            if (FAILED(MFCreateSample(&osamp)) || !osamp || FAILED(MFCreateMemoryBuffer(g_out_buf_min, &obuf)) || !obuf) {
+                if (obuf) IMFMediaBuffer_Release(obuf);
+                if (osamp) IMFSample_Release(osamp);
+                return -3;
+            }
             IMFSample_AddBuffer(osamp, obuf);
             ob.pSample = osamp;
         }
@@ -1822,10 +1852,17 @@ int32_t bd_h264_capture_and_encode(
                     if (out_flags) *out_flags |= 0x80u; // bit 7 = zero-copy VRAM GPU pipeline active
                     return enc;
                 }
-                if (g_last_enc_timed_out) return -2; // Don't stall a second time on CPU fallback with the same MFT.
+                if (g_last_enc_timed_out) return -2; // Don't permanently disable GPU on transient timeout.
+                // Only disable zero-copy GPU path on hard ProcessInput surface rejection (-4).
+                if (enc == -4) {
+                    g_gpu_enc_active = 0;
+                } else {
+                    return enc;
+                }
+            } else {
+                // Transient WAIT_TIMEOUT / ACCESS_LOST / --window: fall back for this frame only, keep GPU path enabled.
+                return -99;
             }
-            // Gracefully disable zero-copy GPU path if driver rejected surface input, falling back cleanly to 4-thread SSE2.
-            g_gpu_enc_active = 0;
         }
     }
 

@@ -19,21 +19,27 @@ import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.SecureRandom;
+import java.security.cert.X509Certificate;
 import java.util.ArrayDeque;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.Iterator;
+import java.util.Locale;
 import java.util.Map;
 import java.util.TreeMap;
-import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.zip.DataFormatException;
 import java.util.zip.Inflater;
+import javax.net.ssl.HttpsURLConnection;
 import javax.net.ssl.SNIHostName;
+import javax.net.ssl.SSLContext;
 import javax.net.ssl.SSLParameters;
 import javax.net.ssl.SSLSocket;
 import javax.net.ssl.SSLSocketFactory;
+import javax.net.ssl.TrustManager;
+import javax.net.ssl.X509TrustManager;
 
 /**
  * Ultra-lightweight native BDK1 + RFC 6455 WebSocket (ws:// and TLS 1.3 wss://) client for BloodDesk.
@@ -78,21 +84,34 @@ public final class BdkClient {
     public static final int QUALITY_4G = 2;
 
     public static final int MAX_WS_PAYLOAD = 16 * 1024 * 1024;
+    public static final int MAX_CLIPBOARD_BYTES = 1_048_544;
+    private static final int MAX_HTTP_LINE = 8192;
+    private static final int MAX_HTTP_HEADERS = 64;
+    private static final int MAX_DATA_QUEUE = 1024;
+    private static final int MAX_UNICODE_BURST = 512;
+    private static final long UDP_SILENCE_TIMEOUT_NS = 2_500_000_000L;
+    private static final long RX_INACTIVITY_TIMEOUT_NS = 10_000_000_000L;
     private static final String WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+    private static volatile SSLSocketFactory selfSignedSslFactory;
 
     private static final class TxItem {
         final int opcode;
         final int kind;
         final int flags;
         final byte[] payload;
-        TxItem(int opcode, int kind, int flags, byte[] payload) {
+        final boolean forceTcp;
+        TxItem(int opcode, int kind, int flags, byte[] payload, boolean forceTcp) {
             this.opcode = opcode;
             this.kind = kind;
             this.flags = flags;
             this.payload = payload;
+            this.forceTcp = forceTcp;
+        }
+        TxItem(int opcode, int kind, int flags, byte[] payload) {
+            this(opcode, kind, flags, payload, false);
         }
         TxItem(int opcode, int kind, byte[] payload) {
-            this(opcode, kind, 0, payload);
+            this(opcode, kind, 0, payload, false);
         }
     }
 
@@ -113,6 +132,7 @@ public final class BdkClient {
         void onDisconnected(String reason);
         default void onMonitorInfo(int count, int active) {}
         default void onAudioPcm(short[] samples, int count, int sampleRateHz) {}
+        default void onAudioUnavailable() {}
     }
 
     private static final int[] IMA_STEP = {
@@ -130,7 +150,9 @@ public final class BdkClient {
     private final byte[] tileRawBuf = new byte[64 * 64 * 4];
     private final int[] tileArgbBuf = new int[64 * 64];
     private final short[] audioPcmBuf = new short[4096];
-    private final LinkedBlockingQueue<TxItem> txQueue = new LinkedBlockingQueue<>(256);
+    private final Object txLock = new Object();
+    private final ArrayDeque<TxItem> txCtrlQueue = new ArrayDeque<>();
+    private final ArrayDeque<TxItem> txDataQueue = new ArrayDeque<>();
     // Pooled CSPRNG mask entropy + reusable TX frame buffer (eliminates 180+ SecureRandom/GC allocs/sec on Android).
     private final byte[] txMaskPool = new byte[4096];
     private int txMaskPos = 4096;
@@ -159,7 +181,7 @@ public final class BdkClient {
     private int fbW;
     private int fbH;
     private volatile int lastRttMs;
-    private volatile TxItem pendingMove;
+    private final AtomicReference<TxItem> pendingMove = new AtomicReference<>(null);
     private volatile BdkCrypto.AesGcmSession e2eeSession;
     private BdkCrypto.AesGcmSession pendingE2eePin;
     private BdkCrypto.AesGcmSession pendingE2eePass;
@@ -213,8 +235,7 @@ public final class BdkClient {
         }
         userDisconnected = false;
         running = true;
-        txQueue.clear();
-        pendingMove = null;
+        clearTxQueues();
         rxThread = new Thread(() -> runLoop(host, port, pin, tls), "blooddesk-rx");
         rxThread.setPriority(Thread.MAX_PRIORITY);
         rxThread.start();
@@ -256,8 +277,17 @@ public final class BdkClient {
         cleanName = cleanName.replace('/', '_').replace('\\', '_');
         String encName = URLEncoder.encode(cleanName, "UTF-8").replace("+", "%20");
         String encTok = URLEncoder.encode(tok, "UTF-8");
-        String hostPort = ((tls && port == 443) || (!tls && port == 80)) ? host : (host + ":" + port);
+        String bareHost = stripBrackets(host);
+        String urlHost = formatHostForUrl(host);
+        String hostPort = ((tls && port == 443) || (!tls && port == 80)) ? urlHost : (urlHost + ":" + port);
         String urlStr = (tls ? "https://" : "http://") + hostPort + "/api/upload?name=" + encName + "&token=" + encTok;
+
+        boolean allowSelfSigned = false;
+        if (tls) {
+            try {
+                allowSelfSigned = isPrivateOrTailscaleAddress(InetAddress.getByName(bareHost));
+            } catch (UnknownHostException ignored) {}
+        }
 
         byte[] bufferedFallback = null;
         long totalLen = contentLength;
@@ -277,6 +307,11 @@ public final class BdkClient {
 
         long t0 = System.nanoTime();
         HttpURLConnection conn = (HttpURLConnection) new URL(urlStr).openConnection();
+        if (allowSelfSigned && conn instanceof HttpsURLConnection) {
+            HttpsURLConnection hconn = (HttpsURLConnection) conn;
+            hconn.setSSLSocketFactory(getSelfSignedSslSocketFactory());
+            hconn.setHostnameVerifier((h, sess) -> true);
+        }
         try {
             conn.setRequestMethod("POST");
             conn.setDoOutput(true);
@@ -349,21 +384,30 @@ public final class BdkClient {
             System.arraycopy(cliPk, 0, pl, 0, 32);
             System.arraycopy(pinProof, 0, pl, 32, 32);
             System.arraycopy(passProof, 0, pl, 64, 32);
-            txQueue.offer(new TxItem(0x02, KIND_AUTH_PROOF, 2, pl));
+            enqueueCtrl(new TxItem(0x02, KIND_AUTH_PROOF, 2, pl));
         } catch (Exception ignored) {}
     }
 
     public void switchMonitor(int idx) {
-        enqueueBdk(KIND_SWITCH_MONITOR, new byte[] { (byte) idx });
+        enqueueCtrl(KIND_SWITCH_MONITOR, new byte[] { (byte) idx });
     }
 
     public void setAudioEnabled(boolean enable) {
-        enqueueBdk(KIND_SET_AUDIO, new byte[] { (byte) (enable ? 1 : 0) });
+        enqueueCtrl(KIND_SET_AUDIO, new byte[] { (byte) (enable ? 1 : 0) });
     }
 
     public void disconnect() {
         userDisconnected = true;
         closeTransport();
+    }
+
+    private void clearTxQueues() {
+        synchronized (txLock) {
+            txCtrlQueue.clear();
+            txDataQueue.clear();
+            pendingMove.set(null);
+            txLock.notifyAll();
+        }
     }
 
     private void closeTransport() {
@@ -375,8 +419,7 @@ public final class BdkClient {
         pendingE2eePass = null;
         lastChallengeNonce = null;
         lastHostX25519Pk = null;
-        txQueue.clear();
-        pendingMove = null;
+        clearTxQueues();
         DatagramSocket us = udpSocket;
         udpSocket = null;
         udpTarget = null;
@@ -409,93 +452,183 @@ public final class BdkClient {
         putU16LE(b, 6, h);
         // Coalesce mouse moves so high-rate 120Hz touch input never builds queue lag.
         TxItem move = new TxItem(0x02, KIND_MOUSE_MOVE, b);
-        boolean wake = (pendingMove == null);
-        pendingMove = move;
-        if (wake) txQueue.offer(new TxItem(-1, 0, null));
+        if (pendingMove.getAndSet(move) == null) {
+            synchronized (txLock) {
+                txLock.notify();
+            }
+        }
     }
 
     /** button: 0 = left, 1 = right, 2 = middle (matches platform_win32.c). */
     public void sendMouseButton(int button, boolean down) {
-        enqueueBdk(KIND_MOUSE_BUTTON, new byte[] { (byte) button, (byte) (down ? 1 : 0) });
+        enqueueData(KIND_MOUSE_BUTTON, new byte[] { (byte) button, (byte) (down ? 1 : 0) }, !down, false);
     }
 
     public void sendMouseWheel(int deltaY) {
         byte[] b = new byte[4];
         putU16LE(b, 0, 0);
         putU16LE(b, 2, deltaY & 0xFFFF);
-        enqueueBdk(KIND_MOUSE_WHEEL, b);
+        enqueueData(KIND_MOUSE_WHEEL, b, false, false);
     }
 
     public void sendKeyEvent(int vk, boolean down) {
+        sendKeyEvent(vk, down, false);
+    }
+
+    public void sendKeyEventTcp(int vk, boolean down) {
+        sendKeyEvent(vk, down, true);
+    }
+
+    private void sendKeyEvent(int vk, boolean down, boolean forceTcp) {
         byte[] b = new byte[6];
         putU16LE(b, 0, vk);
         putU16LE(b, 2, 0);
         b[4] = (byte) (down ? 1 : 0);
         b[5] = 0;
-        enqueueBdk(KIND_KEY_EVENT, b);
+        enqueueData(KIND_KEY_EVENT, b, !down, forceTcp);
+    }
+
+    private byte[] makeUnicodeKeyPayload(char ch, boolean down) {
+        byte[] b = new byte[6];
+        putU16LE(b, 0, ch);
+        putU16LE(b, 2, 0xFFFF);
+        b[4] = (byte) (down ? 1 : 0);
+        b[5] = 0;
+        return b;
     }
 
     /** Sends a UTF-16 character using Windows KEYEVENTF_UNICODE (`scan = 0xFFFF`). */
     public void sendUnicodeChar(char ch) {
-        for (int pass = 0; pass < 2; pass++) {
-            byte[] b = new byte[6];
-            putU16LE(b, 0, ch);
-            putU16LE(b, 2, 0xFFFF);
-            b[4] = (byte) (pass == 0 ? 1 : 0);
-            b[5] = 0;
-            enqueueBdk(KIND_KEY_EVENT, b);
+        sendUnicodeCodePoint(ch);
+    }
+
+    /** Sends a Unicode code point; emits surrogate pairs as (high down, low down, high up, low up). */
+    public boolean sendUnicodeCodePoint(int codePoint) {
+        if (!running || !Character.isValidCodePoint(codePoint)) return false;
+        if (Character.isBmpCodePoint(codePoint)) {
+            char ch = (char) codePoint;
+            if (Character.isSurrogate(ch)) return false;
+            if (!enqueueData(KIND_KEY_EVENT, makeUnicodeKeyPayload(ch, true), false, false)) return false;
+            enqueueData(KIND_KEY_EVENT, makeUnicodeKeyPayload(ch, false), true, false);
+            return true;
         }
+        char high = Character.highSurrogate(codePoint);
+        char low = Character.lowSurrogate(codePoint);
+        if (!enqueueDataPair(
+                new TxItem(0x02, KIND_KEY_EVENT, makeUnicodeKeyPayload(high, true)),
+                new TxItem(0x02, KIND_KEY_EVENT, makeUnicodeKeyPayload(low, true)))) {
+            return false;
+        }
+        enqueueData(KIND_KEY_EVENT, makeUnicodeKeyPayload(high, false), true, false);
+        enqueueData(KIND_KEY_EVENT, makeUnicodeKeyPayload(low, false), true, false);
+        return true;
     }
 
     public void sendUnicodeText(String text) {
-        if (text == null || text.isEmpty()) return;
-        for (int i = 0; i < text.length(); i++) {
-            char c = text.charAt(i);
-            if (c == '\n') {
+        if (!running || text == null || text.isEmpty()) return;
+        int sent = 0;
+        for (int i = 0; i < text.length() && sent < MAX_UNICODE_BURST; ) {
+            int cp = text.codePointAt(i);
+            i += Character.charCount(cp);
+            if (cp == '\r') continue;
+            if (cp == '\n') {
                 sendKeyEvent(0x0D, true);
                 sendKeyEvent(0x0D, false);
-            } else {
-                sendUnicodeChar(c);
+            } else if (cp == '\t') {
+                sendKeyEvent(0x09, true);
+                sendKeyEvent(0x09, false);
+            } else if (!sendUnicodeCodePoint(cp)) {
+                break;
             }
+            sent++;
         }
     }
 
-    public void sendClipboard(String text) {
-        if (text == null) return;
-        enqueueBdk(KIND_CLIPBOARD, text.getBytes(StandardCharsets.UTF_8));
+    /** Trims UTF-8 output on a Unicode code-point boundary to at most `maxBytes`. */
+    public static byte[] trimUtf8ToBytes(String text, int maxBytes) {
+        if (text == null || text.isEmpty() || maxBytes <= 0) return new byte[0];
+        int bytes = 0;
+        int end = 0;
+        int len = text.length();
+        while (end < len) {
+            int cp = text.codePointAt(end);
+            int cpBytes = (cp <= 0x7F) ? 1 : (cp <= 0x7FF) ? 2 : (cp <= 0xFFFF) ? 3 : 4;
+            if (bytes + cpBytes > maxBytes) break;
+            bytes += cpBytes;
+            end += Character.charCount(cp);
+        }
+        if (end == 0) return new byte[0];
+        return (end == len ? text : text.substring(0, end)).getBytes(StandardCharsets.UTF_8);
+    }
+
+    public boolean sendClipboard(String text) {
+        if (!running || text == null || text.isEmpty()) return false;
+        byte[] utf8 = trimUtf8ToBytes(text, MAX_CLIPBOARD_BYTES);
+        if (utf8.length == 0) return false;
+        return enqueueData(KIND_CLIPBOARD, utf8, false, true);
     }
 
     public void requestClipboard() {
-        enqueueBdk(KIND_CLIPBOARD_REQ, new byte[0]);
+        enqueueCtrl(KIND_CLIPBOARD_REQ, new byte[0]);
     }
 
     /** Switches host stream preset live: 0 = RAW Lossless, 1 = HD Balanced, 2 = Turbo 4G. */
     public void setQuality(int preset) {
         int clamped = Math.max(0, Math.min(2, preset));
-        enqueueBdk(KIND_SET_QUALITY, new byte[] { (byte) clamped });
+        enqueueCtrl(KIND_SET_QUALITY, new byte[] { (byte) clamped });
     }
 
     /** Requests an immediate IDR keyframe without resetting the encoder or congestion bitrate. */
     public void requestKeyframe() {
-        enqueueBdk(KIND_KEY_REQ, new byte[0]);
+        enqueueCtrl(KIND_KEY_REQ, new byte[0]);
     }
 
     public void sendFrameAck(int frameSeq) {
         byte[] b = new byte[4];
         putU32LE(b, 0, frameSeq);
-        enqueueBdk(KIND_FRAME_ACK, b);
+        enqueueCtrl(KIND_FRAME_ACK, b);
     }
 
     public void sendPing() {
         long now = System.nanoTime();
         byte[] b = new byte[8];
         for (int i = 0; i < 8; i++) b[i] = (byte) ((now >>> (i * 8)) & 0xFFL);
-        enqueueBdk(KIND_PING, b);
+        enqueueCtrl(KIND_PING, b);
     }
 
-    private void enqueueBdk(int kind, byte[] payload) {
+    private void enqueueCtrl(int kind, byte[] payload) {
+        enqueueCtrl(new TxItem(0x02, kind, payload));
+    }
+
+    private void enqueueCtrl(TxItem item) {
         if (!running) return;
-        txQueue.offer(new TxItem(0x02, kind, payload));
+        synchronized (txLock) {
+            if (!running) return;
+            txCtrlQueue.addLast(item);
+            txLock.notify();
+        }
+    }
+
+    private boolean enqueueData(int kind, byte[] payload, boolean critical, boolean forceTcp) {
+        if (!running) return false;
+        synchronized (txLock) {
+            if (!running) return false;
+            if (!critical && txDataQueue.size() >= MAX_DATA_QUEUE) return false;
+            txDataQueue.addLast(new TxItem(0x02, kind, 0, payload, forceTcp));
+            txLock.notify();
+            return true;
+        }
+    }
+
+    private boolean enqueueDataPair(TxItem a, TxItem b) {
+        if (!running) return false;
+        synchronized (txLock) {
+            if (!running || txDataQueue.size() + 2 > MAX_DATA_QUEUE) return false;
+            txDataQueue.addLast(a);
+            txDataQueue.addLast(b);
+            txLock.notify();
+            return true;
+        }
     }
 
     private byte[] encodeOutPacket(int kind, int flags, byte[] payload) {
@@ -548,30 +681,47 @@ public final class BdkClient {
         txThread = new Thread(() -> {
             try {
                 while (running) {
-                    TxItem item = txQueue.take();
-                    if (!running) break;
-                    // Flush latest coalesced mouse move before any button/key event so clicks land accurately!
-                    TxItem mv = pendingMove;
-                    if (mv != null) {
-                        pendingMove = null;
-                        if (!trySendUdpInput(KIND_MOUSE_MOVE, mv.payload)) {
+                    TxItem item;
+                    boolean flushOnlyMove = false;
+                    synchronized (txLock) {
+                        while (running && txCtrlQueue.isEmpty() && txDataQueue.isEmpty() && pendingMove.get() == null) {
+                            txLock.wait();
+                        }
+                        if (!running) break;
+                        if (!txCtrlQueue.isEmpty()) {
+                            item = txCtrlQueue.pollFirst();
+                        } else if (!txDataQueue.isEmpty()) {
+                            item = txDataQueue.pollFirst();
+                        } else {
+                            item = null;
+                            flushOnlyMove = true;
+                        }
+                    }
+
+                    // Flush latest coalesced mouse move before any button/key/wheel event so clicks land accurately!
+                    if (flushOnlyMove || (item != null && (item.kind == KIND_MOUSE_BUTTON
+                            || item.kind == KIND_KEY_EVENT || item.kind == KIND_MOUSE_WHEEL))) {
+                        TxItem mv = pendingMove.getAndSet(null);
+                        if (mv != null && !trySendUdpInput(KIND_MOUSE_MOVE, mv.payload)) {
                             byte[] mvPkt = encodeOutPacket(KIND_MOUSE_MOVE, 0, mv.payload);
                             writeMaskedWsFramePooled(os, 0x02, mvPkt);
                         }
                     }
-                    if (item.opcode >= 0) {
-                        if (item.opcode == 0x02 && trySendUdpInput(item.kind, item.payload)) {
-                            continue;
+                    if (item != null && item.opcode >= 0) {
+                        boolean sentUdp = (item.opcode == 0x02 && !item.forceTcp
+                                && trySendUdpInput(item.kind, item.payload));
+                        if (!sentUdp) {
+                            byte[] wire = (item.opcode == 0x02)
+                                    ? encodeOutPacket(item.kind, item.flags, item.payload)
+                                    : item.payload;
+                            writeMaskedWsFramePooled(os, item.opcode, wire);
                         }
-                        byte[] wire = (item.opcode == 0x02)
-                                ? encodeOutPacket(item.kind, item.flags, item.payload)
-                                : item.payload;
-                        writeMaskedWsFramePooled(os, item.opcode, wire);
                     }
-                    // Drain any immediately queued items before flushing TCP socket.
-                    if (txQueue.isEmpty() && pendingMove == null) {
-                        os.flush();
+                    boolean idle;
+                    synchronized (txLock) {
+                        idle = txCtrlQueue.isEmpty() && txDataQueue.isEmpty() && pendingMove.get() == null;
                     }
+                    if (idle) os.flush();
                 }
             } catch (InterruptedException ignored) {
             } catch (IOException e) {
@@ -590,9 +740,15 @@ public final class BdkClient {
      * the phone's 4G carrier DNS has a stale NXDOMAIN negative cache or slow Quick-Tunnel propagation.
      */
     public static String resolveViaDoh(String host) {
+        String encHost;
+        try {
+            encHost = URLEncoder.encode(host, "UTF-8");
+        } catch (Exception e) {
+            return null;
+        }
         String[] endpoints = new String[] {
-                "https://1.1.1.1/dns-query?name=" + host + "&type=A",
-                "https://8.8.8.8/resolve?name=" + host + "&type=A"
+                "https://1.1.1.1/dns-query?name=" + encHost + "&type=A",
+                "https://8.8.8.8/resolve?name=" + encHost + "&type=A"
         };
         for (String urlStr : endpoints) {
             HttpURLConnection conn = null;
@@ -638,17 +794,70 @@ public final class BdkClient {
         return null;
     }
 
+    private static SSLSocketFactory getSelfSignedSslSocketFactory() {
+        SSLSocketFactory f = selfSignedSslFactory;
+        if (f != null) return f;
+        synchronized (BdkClient.class) {
+            if (selfSignedSslFactory == null) {
+                try {
+                    TrustManager[] tm = new TrustManager[] {
+                        new X509TrustManager() {
+                            @Override public X509Certificate[] getAcceptedIssuers() { return new X509Certificate[0]; }
+                            @Override public void checkClientTrusted(X509Certificate[] c, String a) {}
+                            @Override public void checkServerTrusted(X509Certificate[] c, String a) {}
+                        }
+                    };
+                    SSLContext ctx = SSLContext.getInstance("TLS");
+                    ctx.init(null, tm, new SecureRandom());
+                    selfSignedSslFactory = ctx.getSocketFactory();
+                } catch (Exception e) {
+                    throw new IllegalStateException("Cannot init LAN/Tailscale SSL context", e);
+                }
+            }
+            return selfSignedSslFactory;
+        }
+    }
+
+    /** Returns true only for loopback, RFC 1918 LAN, link-local, or Tailscale CGNAT/ULA ranges. */
+    public static boolean isPrivateOrTailscaleAddress(InetAddress addr) {
+        if (addr == null) return false;
+        if (addr.isLoopbackAddress() || addr.isLinkLocalAddress()) return true;
+        byte[] b = addr.getAddress();
+        if (b.length == 4) {
+            int b0 = b[0] & 0xFF;
+            int b1 = b[1] & 0xFF;
+            if (b0 == 127 || b0 == 10) return true;
+            if (b0 == 172 && b1 >= 16 && b1 <= 31) return true;
+            if (b0 == 192 && b1 == 168) return true;
+            if (b0 == 100 && b1 >= 64 && b1 <= 127) return true; // Tailscale 100.64.0.0/10
+            if (b0 == 169 && b1 == 254) return true;
+            return false;
+        }
+        if (b.length == 16) {
+            int b0 = b[0] & 0xFF;
+            int b1 = b[1] & 0xFF;
+            if ((b0 & 0xFE) == 0xFC) return true; // fc00::/7 (includes Tailscale fd7a::)
+            if (b0 == 0xFE && (b1 & 0xC0) == 0x80) return true; // fe80::/10
+        }
+        return false;
+    }
+
     private Socket openConnectedSocket(String host, int port, boolean tls, boolean forceDoh) throws Exception {
+        String bareHost = stripBrackets(host);
+        String lowerHost = bareHost.toLowerCase(Locale.US);
+        boolean ipLit = isIpLiteral(bareHost);
+        boolean isQuickTunnel = lowerHost.endsWith(".trycloudflare.com");
+        boolean isMagicDns = lowerHost.endsWith(".ts.net");
         InetAddress addr;
-        if (forceDoh && tls && !isIpv4Literal(host)) {
-            String dohIp = resolveViaDoh(host);
-            addr = (dohIp != null) ? InetAddress.getByName(dohIp) : InetAddress.getByName(host);
+        if (forceDoh && tls && !ipLit && isQuickTunnel) {
+            String dohIp = resolveViaDoh(bareHost);
+            addr = (dohIp != null) ? InetAddress.getByName(dohIp) : InetAddress.getByName(bareHost);
         } else {
             try {
-                addr = InetAddress.getByName(host);
+                addr = InetAddress.getByName(bareHost);
             } catch (UnknownHostException dnsErr) {
-                if (!tls || isIpv4Literal(host)) throw dnsErr;
-                String dohIp = resolveViaDoh(host);
+                if (!tls || ipLit || isMagicDns) throw dnsErr;
+                String dohIp = resolveViaDoh(bareHost);
                 if (dohIp == null) throw dnsErr;
                 addr = InetAddress.getByName(dohIp);
             }
@@ -660,15 +869,20 @@ public final class BdkClient {
         raw.connect(new InetSocketAddress(addr, port), tls ? 10000 : 5000);
         if (!tls) return raw;
 
-        SSLSocketFactory sf = (SSLSocketFactory) SSLSocketFactory.getDefault();
-        SSLSocket ssl = (SSLSocket) sf.createSocket(raw, host, port, true);
+        boolean allowSelfSigned = isPrivateOrTailscaleAddress(addr);
+        SSLSocketFactory sf = allowSelfSigned
+                ? getSelfSignedSslSocketFactory()
+                : (SSLSocketFactory) SSLSocketFactory.getDefault();
+        SSLSocket ssl = (SSLSocket) sf.createSocket(raw, bareHost, port, true);
         ssl.setTcpNoDelay(true);
-        if (!isIpv4Literal(host)) {
-            SSLParameters params = ssl.getSSLParameters();
-            params.setServerNames(Collections.singletonList(new SNIHostName(host)));
-            params.setEndpointIdentificationAlgorithm("HTTPS");
-            ssl.setSSLParameters(params);
+        SSLParameters params = ssl.getSSLParameters();
+        if (!ipLit) {
+            params.setServerNames(Collections.singletonList(new SNIHostName(bareHost)));
         }
+        if (!allowSelfSigned) {
+            params.setEndpointIdentificationAlgorithm("HTTPS");
+        }
+        ssl.setSSLParameters(params);
         ssl.startHandshake();
         return ssl;
     }
@@ -721,6 +935,9 @@ public final class BdkClient {
             int lastDecodeUs = 0;
             long statStart = System.nanoTime();
             long lastPing = 0;
+            long lastRxNs = System.nanoTime();
+            ByteArrayOutputStream fragBuf = null;
+            int fragOpcode = 0;
 
             while (running) {
                 int b0;
@@ -728,6 +945,10 @@ public final class BdkClient {
                     b0 = in.readUnsignedByte();
                 } catch (SocketTimeoutException idleTick) {
                     long nowIdle = System.nanoTime();
+                    if (nowIdle - lastRxNs > RX_INACTIVITY_TIMEOUT_NS) {
+                        reason = "Connection timed out";
+                        break;
+                    }
                     if (lastPing > 0 && nowIdle - lastPing >= 2_000_000_000L) {
                         lastPing = nowIdle;
                         sendPing();
@@ -744,6 +965,7 @@ public final class BdkClient {
                     continue;
                 }
                 int b1 = in.readUnsignedByte();
+                boolean fin = (b0 & 0x80) != 0;
                 int opcode = b0 & 0x0F;
                 boolean masked = (b1 & 0x80) != 0;
                 long len = b1 & 0x7F;
@@ -762,14 +984,41 @@ public final class BdkClient {
                         for (int i = 0; i < data.length; i++) data[i] ^= mask[i & 3];
                     }
                 }
+                lastRxNs = System.nanoTime();
 
                 if (opcode == 0x08) {
                     reason = "Host closed connection";
                     break;
                 } else if (opcode == 0x09) {
-                    txQueue.offer(new TxItem(0x0A, 0, data));
+                    enqueueCtrl(new TxItem(0x0A, 0, data));
                     continue;
-                } else if (opcode != 0x02 || data.length < 16) {
+                } else if (opcode == 0x0A) {
+                    continue;
+                }
+
+                if (opcode == 0x00) {
+                    if (fragBuf == null) continue;
+                    if (fragBuf.size() + data.length > MAX_WS_PAYLOAD) {
+                        throw new IOException("WS fragmented message too large");
+                    }
+                    fragBuf.write(data);
+                    if (!fin) continue;
+                    data = fragBuf.toByteArray();
+                    opcode = fragOpcode;
+                    fragBuf = null;
+                    fragOpcode = 0;
+                } else if (!fin) {
+                    if (opcode != 0x01 && opcode != 0x02) continue;
+                    fragOpcode = opcode;
+                    fragBuf = new ByteArrayOutputStream(Math.max(data.length, 4096));
+                    fragBuf.write(data);
+                    continue;
+                } else if (fragBuf != null) {
+                    fragBuf = null;
+                    fragOpcode = 0;
+                }
+
+                if (opcode != 0x02 || data.length < 16) {
                     continue;
                 }
 
@@ -836,6 +1085,7 @@ public final class BdkClient {
                     // When flags==1 (E2EE), host immediately follows AuthOk with encrypted MonitorInfo;
                     // we decrypt it above to disambiguate PIN vs Unattended Password key and fire onAuthOk()!
                 } else if (kind == KIND_AUTH_REJECT) {
+                    userDisconnected = true;
                     String msg = plen > 0 ? new String(data, 16, plen, StandardCharsets.UTF_8) : "";
                     if (listener != null) {
                         String reasonMsg;
@@ -845,6 +1095,7 @@ public final class BdkClient {
                         else reasonMsg = "Invalid session PIN";
                         listener.onAuthReject(reasonMsg);
                     }
+                    break;
                 } else if (kind == KIND_MONITOR_INFO && plen >= 2) {
                     if (listener != null) listener.onMonitorInfo(data[16] & 0xFF, data[17] & 0xFF);
                 } else if (kind == KIND_UDP_INFO && plen >= 6 && !disableUdp && !tls) {
@@ -853,8 +1104,12 @@ public final class BdkClient {
                     if (uport > 0 && utoken != 0) {
                         startUdpReceiver(host, uport, utoken);
                     }
-                } else if (kind == KIND_AUDIO_FRAME && plen >= 5) {
-                    decodeAdpcmFrame(data, 16, plen);
+                } else if (kind == KIND_AUDIO_FRAME) {
+                    if (plen == 0) {
+                        if (listener != null) listener.onAudioUnavailable();
+                    } else if (plen >= 5) {
+                        decodeAdpcmFrame(data, 16, plen);
+                    }
                 } else if (kind == KIND_CLIPBOARD) {
                     String clip = plen > 0 ? new String(data, 16, plen, StandardCharsets.UTF_8) : "";
                     if (listener != null) listener.onClipboardReceived(clip);
@@ -864,10 +1119,10 @@ public final class BdkClient {
                     long rttNs = Math.max(0L, System.nanoTime() - sentNs);
                     lastRttMs = (int) Math.max(1L, Math.round(rttNs / 1_000_000.0));
                 } else if (kind == KIND_H264_FRAME) {
-                    sendFrameAck(pktSeq);
                     long t0 = System.nanoTime();
                     boolean ok = decodeH264Frame(data, 16, plen, listener);
                     int decodeUs = (int) ((System.nanoTime() - t0) / 1000L);
+                    sendFrameAck(pktSeq);
                     if (ok) {
                         frames++;
                         lastDirty = 1;
@@ -914,6 +1169,10 @@ public final class BdkClient {
                 }
 
                 long now = System.nanoTime();
+                if (now - lastRxNs > RX_INACTIVITY_TIMEOUT_NS) {
+                    reason = "Connection timed out";
+                    break;
+                }
                 if (lastPing > 0 && now - lastPing >= 2_000_000_000L) {
                     lastPing = now;
                     sendPing();
@@ -980,14 +1239,14 @@ public final class BdkClient {
                 ds = new DatagramSocket();
                 ds.setReceiveBufferSize(2 * 1024 * 1024);
                 ds.setSendBufferSize(512 * 1024);
-                int curSoTimeout = 20;
+                int curSoTimeout = 25;
                 ds.setSoTimeout(curSoTimeout);
                 udpSocket = ds;
 
                 UdpEndpointHook hook = udpEndpointHook;
                 InetSocketAddress target = (hook != null)
                         ? hook.resolve(host, hostUdpPort)
-                        : new InetSocketAddress(host, hostUdpPort);
+                        : new InetSocketAddress(stripBrackets(host), hostUdpPort);
                 udpTarget = target;
                 udpTokenVal = token;
 
@@ -998,6 +1257,7 @@ public final class BdkClient {
                 DatagramPacket helloPkt = new DatagramPacket(hello, hello.length, target);
                 ds.send(helloPkt);
                 long lastHelloNs = System.nanoTime();
+                long lastUdpRxNs = 0L;
 
                 byte[] ackBuf = new byte[16];
                 ackBuf[0] = 'B'; ackBuf[1] = 'D'; ackBuf[2] = 'U'; ackBuf[3] = '1';
@@ -1016,7 +1276,7 @@ public final class BdkClient {
                 long lastKeyReqNs = 0L;
 
                 while (running) {
-                    int wantTimeout = window.isEmpty() ? 8 : 2;
+                    int wantTimeout = window.isEmpty() ? 25 : 2;
                     if (wantTimeout != curSoTimeout) {
                         ds.setSoTimeout(wantTimeout);
                         curSoTimeout = wantTimeout;
@@ -1034,6 +1294,7 @@ public final class BdkClient {
                             int kind = rx[8] & 0xFF;
                             if (tok == token && kind == 1) {
                                 udpActive = true;
+                                lastUdpRxNs = System.nanoTime();
                                 udpBytesStat.addAndGet(n);
                                 int flags = rx[9] & 0xFF;
                                 int k = rx[10] & 0xFF;
@@ -1045,24 +1306,32 @@ public final class BdkClient {
                                 int slen = getU16LE(rx, 26);
 
                                 if (frameId > lastDeliveredId && k > 0 && k <= 96 && m <= 32
-                                        && sidx < k + m && slen > 0 && 28 + slen <= n) {
+                                        && sidx < k + m && slen > 0 && slen <= 1200
+                                        && totalLen > 0 && totalLen <= MAX_WS_PAYLOAD
+                                        && 28 + slen <= n) {
                                     UdpFrameSlot slot = window.get(frameId);
                                     if (slot == null) {
-                                        slot = new UdpFrameSlot(frameId, k, m, aeadSeq, totalLen, slen, (flags & 1) != 0, System.nanoTime());
-                                        window.put(frameId, slot);
+                                        if ((long) k * (long) slen >= (long) totalLen) {
+                                            slot = new UdpFrameSlot(frameId, k, m, aeadSeq, totalLen, slen, (flags & 1) != 0, System.nanoTime());
+                                            window.put(frameId, slot);
+                                        }
                                     }
-                                    if (slot.shards[sidx] == null) {
-                                        byte[] copy = (slen <= 1200 && !shardPool.isEmpty()) ? shardPool.pollLast() : new byte[Math.max(1200, slen)];
+                                    if (slot != null && slen <= slot.shardLen && slot.shards[sidx] == null) {
+                                        byte[] copy = !shardPool.isEmpty() ? shardPool.pollLast() : new byte[1200];
                                         System.arraycopy(rx, 28, copy, 0, slen);
+                                        if (slen < slot.shardLen) {
+                                            Arrays.fill(copy, slen, slot.shardLen, (byte) 0);
+                                        }
                                         slot.shards[sidx] = copy;
                                         slot.received++;
                                         if (sidx < k) slot.dataReceived++;
                                         udpShardsRecv.incrementAndGet();
                                     }
-                                    if (!slot.decoded && slot.received >= slot.k) {
+                                    if (slot != null && !slot.decoded && slot.received >= slot.k) {
                                         boolean usedFec = (slot.dataReceived < slot.k);
                                         byte[] ct = BdkFec.reconstruct(slot.shards, slot.k, slot.m, slot.shardLen, slot.totalLen);
                                         BdkCrypto.AesGcmSession ch = e2eeSession;
+                                        boolean dropFailedSlot = false;
                                         if (ct != null && ch != null) {
                                             try {
                                                 byte[] plain = ch.open(slot.aeadSeq & 0xFFFFFFFFL, ct, 0, ct.length);
@@ -1074,16 +1343,19 @@ public final class BdkClient {
                                                     putU16LE(ackBuf, 10, lossPermille);
                                                     putU32LE(ackBuf, 12, frameId);
                                                     ds.send(new DatagramPacket(ackBuf, ackBuf.length, target));
+                                                } else {
+                                                    dropFailedSlot = true;
                                                 }
-                                            } catch (Exception ignored) {}
-                                        }
-                                        // Recycle shards immediately once decoded (frees buffers before frame even flushes!).
-                                        for (int si = 0; si < slot.shards.length; si++) {
-                                            byte[] sb = slot.shards[si];
-                                            if (sb != null) {
-                                                slot.shards[si] = null;
-                                                if (sb.length == 1200 && shardPool.size() < 192) shardPool.addLast(sb);
+                                            } catch (Exception ignored) {
+                                                // Never kill the TCP session on stale/replayed/corrupt UDP video shards.
+                                                dropFailedSlot = true;
                                             }
+                                        }
+                                        if (slot.decoded) {
+                                            recycleSlotShards(slot, shardPool);
+                                        } else if (dropFailedSlot) {
+                                            window.remove(frameId);
+                                            recycleSlotShards(slot, shardPool);
                                         }
                                     }
                                 }
@@ -1092,14 +1364,21 @@ public final class BdkClient {
                     } catch (SocketTimeoutException ignored) {
                     }
 
-                    // Flush ready frames in strict order (28 ms reorder grace balances Wi-Fi jitter vs tail lag).
                     long flushNow = System.nanoTime();
+                    if (udpActive && lastUdpRxNs > 0L && (flushNow - lastUdpRxNs) > UDP_SILENCE_TIMEOUT_NS) {
+                        udpActive = false;
+                        lastUdpRxNs = 0L;
+                        lastHelloNs = 0L;
+                    }
+                    long baseAgedMs = Math.max(45L, Math.min(120L, Math.round(lastRttMs * 1.2)));
+                    // Flush ready frames in strict order (RTT-scaled reorder grace balances jitter vs tail lag).
                     while (!window.isEmpty()) {
                         Map.Entry<Integer, UdpFrameSlot> first = window.firstEntry();
                         UdpFrameSlot s = first.getValue();
                         boolean inOrder = (lastDeliveredId == 0) || (s.frameId == lastDeliveredId + 1);
                         boolean ready = s.decoded && s.h264Bdk != null;
-                        boolean agedOut = (flushNow - s.firstSeenNs) > 20_000_000L;
+                        long maxAgeNs = (s.isKey ? Math.min(250L, baseAgedMs * 2L) : baseAgedMs) * 1_000_000L;
+                        boolean agedOut = (flushNow - s.firstSeenNs) > maxAgeNs;
 
                         if (ready && (inOrder || s.isKey || agedOut)) {
                             window.remove(first.getKey());
@@ -1150,7 +1429,7 @@ public final class BdkClient {
                                 putU32LE(kreq, 4, token);
                                 kreq[8] = 3; // UDP_KIND_KEY_REQ
                                 ds.send(new DatagramPacket(kreq, kreq.length, target));
-                                enqueueBdk(KIND_KEY_REQ, new byte[0]);
+                                enqueueCtrl(KIND_KEY_REQ, new byte[0]);
                             }
                         } else {
                             break;
@@ -1172,6 +1451,7 @@ public final class BdkClient {
                 }
                 udpSocket = null;
                 udpActive = false;
+                if (udpThread == Thread.currentThread()) udpThread = null;
             }
         }, "blooddesk-udp-rx");
         udpThread.setPriority(Thread.MAX_PRIORITY);
@@ -1182,7 +1462,8 @@ public final class BdkClient {
         byte[] nonce = new byte[16];
         rng.nextBytes(nonce);
         String key = base64Encode(nonce);
-        String hostHdr = ((tls && port == 443) || (!tls && port == 80)) ? host : (host + ":" + port);
+        String urlHost = formatHostForUrl(host);
+        String hostHdr = ((tls && port == 443) || (!tls && port == 80)) ? urlHost : (urlHost + ":" + port);
         String origin = (tls ? "https://" : "http://") + hostHdr;
         String req = "GET /ws HTTP/1.1\r\n"
                 + "Host: " + hostHdr + "\r\n"
@@ -1201,9 +1482,13 @@ public final class BdkClient {
         }
         String expectedAccept = computeWsAccept(key);
         String gotAccept = null;
+        int headers = 0;
         while (true) {
             String line = readHttpLine(in);
             if (line == null || line.isEmpty()) break;
+            if (++headers > MAX_HTTP_HEADERS) {
+                throw new IOException("Too many HTTP headers");
+            }
             int idx = line.indexOf(':');
             if (idx > 0 && line.substring(0, idx).trim().equalsIgnoreCase("Sec-WebSocket-Accept")) {
                 gotAccept = line.substring(idx + 1).trim();
@@ -1442,6 +1727,9 @@ public final class BdkClient {
             frame[p + i] = (byte) (payload[i] ^ mk);
         }
         out.write(frame, 0, total);
+        if (txWsBuf.length > 256 * 1024) {
+            txWsBuf = new byte[2048];
+        }
     }
 
     public static void writeMaskedWsFrame(OutputStream out, int opcode, byte[] payload, SecureRandom rng) throws IOException {
@@ -1506,6 +1794,9 @@ public final class BdkClient {
                 if (prev == '\r' && sb.length() > 0) sb.setLength(sb.length() - 1);
                 return sb.toString();
             }
+            if (sb.length() >= MAX_HTTP_LINE) {
+                throw new IOException("HTTP header line too long");
+            }
             sb.append((char) c);
             prev = c;
         }
@@ -1527,12 +1818,58 @@ public final class BdkClient {
         b[o + 1] = (byte) ((v >>> 8) & 0xFF);
     }
 
+    static String stripBrackets(String h) {
+        if (h == null) return "";
+        if (h.length() >= 2 && h.charAt(0) == '[' && h.charAt(h.length() - 1) == ']') {
+            return h.substring(1, h.length() - 1);
+        }
+        return h;
+    }
+
+    static String formatHostForUrl(String h) {
+        String bare = stripBrackets(h);
+        return bare.indexOf(':') >= 0 ? ("[" + bare + "]") : bare;
+    }
+
+    static boolean isIpLiteral(String h) {
+        String bare = stripBrackets(h);
+        if (bare.isEmpty()) return false;
+        return isIpv4Literal(bare) || isIpv6Literal(bare);
+    }
+
+    private static boolean isIpv6Literal(String h) {
+        int colon = h.indexOf(':');
+        if (colon < 0) return false;
+        int pct = h.indexOf('%');
+        String core = (pct >= 0) ? h.substring(0, pct) : h;
+        if (core.isEmpty() || core.indexOf(':') < 0) return false;
+        for (int i = 0; i < core.length(); i++) {
+            char c = core.charAt(i);
+            boolean hex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+            if (!hex && c != ':' && c != '.') return false;
+        }
+        return true;
+    }
+
     private static boolean isIpv4Literal(String h) {
+        if (h == null || h.isEmpty()) return false;
+        int parts = 0;
+        int val = 0;
+        int digits = 0;
         for (int i = 0; i < h.length(); i++) {
             char c = h.charAt(i);
-            if ((c < '0' || c > '9') && c != '.') return false;
+            if (c >= '0' && c <= '9') {
+                val = val * 10 + (c - '0');
+                if (++digits > 3 || val > 255) return false;
+            } else if (c == '.') {
+                if (digits == 0 || ++parts > 3) return false;
+                val = 0;
+                digits = 0;
+            } else {
+                return false;
+            }
         }
-        return !h.isEmpty();
+        return parts == 3 && digits > 0;
     }
 
     private static void putU32LE(byte[] b, int o, int v) {

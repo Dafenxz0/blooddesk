@@ -359,14 +359,20 @@ public final class QrScanActivity extends Activity implements TextureView.Surfac
             Image.Plane yPlane = img.getPlanes()[0];
             ByteBuffer yBuf = yPlane.getBuffer();
             int rowStride = yPlane.getRowStride();
+            if (w <= 0 || h <= 0 || rowStride < w) return;
 
             int need = w * h;
             if (yScratch == null || yScratch.length != need) yScratch = new byte[need];
             if (rowStride == w) {
+                yBuf.rewind();
+                if (yBuf.remaining() < need) return;
                 yBuf.get(yScratch, 0, need);
             } else {
+                int limit = yBuf.limit();
                 for (int r = 0; r < h; r++) {
-                    yBuf.position(r * rowStride);
+                    int pos = r * rowStride;
+                    if (pos < 0 || pos + w > limit) return;
+                    yBuf.position(pos);
                     yBuf.get(yScratch, r * w, w);
                 }
             }

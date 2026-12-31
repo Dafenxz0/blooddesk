@@ -26,6 +26,8 @@ pub enum PacketKind {
     AuthProof
     AuthOk
     AuthReject
+    ApprovalPending
+    ApprovalDecision
     KeyFrame
     TileDelta
     JpegFrame
@@ -51,6 +53,10 @@ pub enum PacketKind {
     FileOffer
     FileChunk
     FileAck
+    ShellOpen
+    ShellData
+    ShellResize
+    ShellClose
     Ping
     Pong
     RendezvousRegister
@@ -141,6 +147,8 @@ pub fn PacketKind.to_u8(k: PacketKind) -> u8 {
         .AuthProof => 4
         .AuthOk => 5
         .AuthReject => 6
+        .ApprovalPending => 7
+        .ApprovalDecision => 8
         .KeyFrame => 10
         .TileDelta => 11
         .JpegFrame => 12
@@ -166,6 +174,10 @@ pub fn PacketKind.to_u8(k: PacketKind) -> u8 {
         .FileOffer => 30
         .FileChunk => 31
         .FileAck => 32
+        .ShellOpen => 35
+        .ShellData => 36
+        .ShellResize => 37
+        .ShellClose => 38
         .Ping => 40
         .Pong => 41
         .RendezvousRegister => 50
@@ -187,6 +199,8 @@ pub fn PacketKind.from_u8(raw: u8) -> PacketKind fails { ProtoError } {
         4 => .AuthProof
         5 => .AuthOk
         6 => .AuthReject
+        7 => .ApprovalPending
+        8 => .ApprovalDecision
         10 => .KeyFrame
         11 => .TileDelta
         12 => .JpegFrame
@@ -212,6 +226,10 @@ pub fn PacketKind.from_u8(raw: u8) -> PacketKind fails { ProtoError } {
         30 => .FileOffer
         31 => .FileChunk
         32 => .FileAck
+        35 => .ShellOpen
+        36 => .ShellData
+        37 => .ShellResize
+        38 => .ShellClose
         40 => .Ping
         41 => .Pong
         50 => .RendezvousRegister

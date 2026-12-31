@@ -188,6 +188,8 @@ test "GET /api/status requires bearer token instead of Host loopback header" {
             no_clipboard: false
             no_files: true
             no_takeover: false
+            no_shell: false
+            ask_approval: false
         }
 
         let (cli1, srv1) = std.sim.SimNet.pair()?
@@ -306,6 +308,8 @@ test "parse_upload_content_length and try_start_active_upload enforce bounds and
             no_clipboard: false
             no_files: false
             no_takeover: false
+            no_shell: false
+            ask_approval: false
         }
 
         // Missing token -> 403
@@ -384,4 +388,23 @@ test "push_json_escaped escapes control bytes and preserves leading spaces (#99)
     let out = std.bytes.Bytes.with_capacity(64)
     push_json_escaped(mut out, raw.to_str()?)
     assert out.to_str()? == "\"  \\\"\\\\\\u0000\\u0001\\u0008\\t\\n\\u000c\\r\\u001b\\u001fok\""
+}
+
+test "RendezvousPunch echo, loss-aware bitrate adaptation, and shell target parsing" {
+    let dir = blooddesk.session.RendezvousDirectory.new()
+    let reply = std.bytes.Bytes.with_capacity(64)
+    let hdr_p = blooddesk.proto.FrameHeader { kind: .RendezvousPunch, flags: 0, seq: 9, payload_len: 5 }
+    let kp = handle_rendezvous_message(mut dir, hdr_p, std.bytes.of_str("probe").view_of(), 1000, mut reply)?
+    assert kp is .RendezvousPunch
+    assert reply.to_str()? == "probe"
+
+    // Loss-aware adaptation: >5% backs off 25%, 1.5-5% holds flat, clean link delegates to queueing delay.
+    assert adapt_h264_bitrate_with_loss(4_000_000, 0, 80, 1_000_000, 8_000_000) == 3_000_000
+    assert adapt_h264_bitrate_with_loss(4_000_000, 0, 25, 1_000_000, 8_000_000) == 4_000_000
+    assert adapt_h264_bitrate_with_loss(4_000_000, 5, 0, 1_000_000, 8_000_000) == 4_250_000
+
+    let code = blooddesk.qr.encode_pairing_code(192, 168, 1, 42, 21118, 482917)
+    assert resolve_shell_target(code, "") is .Some(("192.168.1.42:21118", "482917"))
+    assert resolve_shell_target("HTTPS://10.0.0.5:22222/", "123456") is .Some(("10.0.0.5:22222", "123456"))
+    assert resolve_shell_target("10.0.0.5", "654321") is .Some(("10.0.0.5:21118", "654321"))
 }

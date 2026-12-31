@@ -12,6 +12,7 @@
 #include <fcntl.h>
 #include <pthread.h>
 #include <signal.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -23,7 +24,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
-#define BD_LINUX_CUR_VER "3.4.13"
+#define BD_LINUX_CUR_VER "3.5.0"
 #define BD_LINUX_REPO    "Dafenxz0/blooddesk"
 
 typedef unsigned long XID;
@@ -172,37 +173,45 @@ static int linux_semver_gt(const char *latest, const char *cur) {
     return lpat > cpat;
 }
 
+typedef struct {
+    _Atomic int ref;
+    _Atomic int avail;
+    char tag[32];
+} UpdateCheckCtx;
+
 static void *check_update_linux_thread(void *arg) {
-    GuiState *st = (GuiState *)arg;
+    UpdateCheckCtx *uctx = (UpdateCheckCtx *)arg;
     FILE *p = popen("curl -fsSL --max-time 6 -H 'User-Agent: BloodDesk/3.1.0' https://api.github.com/repos/Dafenxz0/blooddesk/releases/latest 2>/dev/null", "r");
-    if (!p) return NULL;
-    char buf[8192];
-    size_t n = fread(buf, 1, sizeof(buf) - 1, p);
-    pclose(p);
-    buf[n] = '\0';
-    const char *k = strstr(buf, "\"tag_name\"");
-    if (k) {
-        const char *q1 = strchr(k + 10, '"');
-        if (q1) {
-            q1++;
-            const char *q2 = strchr(q1, '"');
-            if (q2 && q2 > q1 && (size_t)(q2 - q1) < sizeof(st->update_tag)) {
-                char tag[32];
-                size_t tl = (size_t)(q2 - q1);
-                memcpy(tag, q1, tl);
-                tag[tl] = '\0';
-                int safe = 1;
-                for (size_t i = 0; i < tl; i++) {
-                    char c = tag[i];
-                    if (!((c >= '0' && c <= '9') || c == '.' || c == 'v' || c == 'V')) { safe = 0; break; }
-                }
-                if (safe && linux_semver_gt(tag, BD_LINUX_CUR_VER)) {
-                    snprintf(st->update_tag, sizeof(st->update_tag), "%s", tag);
-                    st->update_avail = 1;
+    if (p) {
+        char buf[8192];
+        size_t n = fread(buf, 1, sizeof(buf) - 1, p);
+        pclose(p);
+        buf[n] = '\0';
+        const char *k = strstr(buf, "\"tag_name\"");
+        if (k) {
+            const char *q1 = strchr(k + 10, '"');
+            if (q1) {
+                q1++;
+                const char *q2 = strchr(q1, '"');
+                if (q2 && q2 > q1 && (size_t)(q2 - q1) < sizeof(uctx->tag)) {
+                    char tag[32];
+                    size_t tl = (size_t)(q2 - q1);
+                    memcpy(tag, q1, tl);
+                    tag[tl] = '\0';
+                    int safe = 1;
+                    for (size_t i = 0; i < tl; i++) {
+                        char c = tag[i];
+                        if (!((c >= '0' && c <= '9') || c == '.' || c == 'v' || c == 'V')) { safe = 0; break; }
+                    }
+                    if (safe && linux_semver_gt(tag, BD_LINUX_CUR_VER)) {
+                        snprintf(uctx->tag, sizeof(uctx->tag), "%s", tag);
+                        atomic_store_explicit(&uctx->avail, 1, memory_order_release);
+                    }
                 }
             }
         }
     }
+    if (atomic_fetch_sub_explicit(&uctx->ref, 1, memory_order_acq_rel) == 1) free(uctx);
     return NULL;
 }
 
@@ -223,12 +232,32 @@ static int apply_update_linux_now(GuiState *st, char *self_path, size_t self_cap
     }
     self_path[n] = '\0';
     char tmp[520];
-    snprintf(tmp, sizeof(tmp), "%s.new", self_path);
-    char cmd[1024];
-    snprintf(cmd, sizeof(cmd),
-        "curl -fsSL --max-time 60 -o '%s' 'https://github.com/%s/releases/download/%s/blooddesk-linux-x86_64' >/dev/null 2>&1",
-        tmp, BD_LINUX_REPO, st->update_tag);
-    int rc = system(cmd);
+    int tn = snprintf(tmp, sizeof(tmp), "%s.new", self_path);
+    char url[256];
+    int un = snprintf(url, sizeof(url),
+        "https://github.com/%s/releases/download/%s/blooddesk-linux-x86_64",
+        BD_LINUX_REPO, st->update_tag);
+    int rc = -1;
+    if (tn > 0 && (size_t)tn < sizeof(tmp) && un > 0 && (size_t)un < sizeof(url)) {
+        pid_t pid = fork();
+        if (pid == 0) {
+            int dn = open("/dev/null", O_RDWR);
+            if (dn >= 0) {
+                dup2(dn, STDIN_FILENO);
+                dup2(dn, STDOUT_FILENO);
+                dup2(dn, STDERR_FILENO);
+                close(dn);
+            }
+            char *argv[] = { "curl", "-fsSL", "--max-time", "60", "-o", tmp, url, NULL };
+            execvp("curl", argv);
+            _exit(127);
+        } else if (pid > 0) {
+            int status = 0;
+            pid_t wr;
+            do { wr = waitpid(pid, &status, 0); } while (wr < 0 && errno == EINTR);
+            if (wr == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0) rc = 0;
+        }
+    }
     int ok = 0;
     if (rc == 0) {
         FILE *f = fopen(tmp, "rb");
@@ -303,7 +332,12 @@ static int start_host_child(GuiState *st) {
         close(fds[1]);
         char exe[512] = {0};
         ssize_t n = readlink("/proc/self/exe", exe, sizeof(exe) - 1);
-        if (n <= 0) strcpy(exe, "blooddesk");
+        if (n <= 0 || (size_t)n >= sizeof(exe) - 1) {
+            char *argv[] = { "blooddesk", "host", "--gui-ipc", "--fps", "60", NULL };
+            execvp("blooddesk", argv);
+            _exit(127);
+        }
+        exe[n] = '\0';
         char *argv[] = { exe, "host", "--gui-ipc", "--fps", "60", NULL };
         execv(exe, argv);
         _exit(127);
@@ -347,18 +381,16 @@ static void update_last_err(const char *line, char *out, size_t cap) {
 
 static void drain_host_pipe(GuiState *st) {
     if (st->pipe_fd < 0) return;
-    char tmp[512];
     for (;;) {
-        ssize_t n = read(st->pipe_fd, tmp, sizeof(tmp));
+        if (st->ipc_len >= sizeof(st->ipc_buf) - 1) {
+            st->ipc_buf[st->ipc_len] = '\0';
+            update_last_err(st->ipc_buf, st->last_err, sizeof(st->last_err));
+            st->ipc_len = 0;
+        }
+        size_t space = sizeof(st->ipc_buf) - 1 - st->ipc_len;
+        ssize_t n = read(st->pipe_fd, st->ipc_buf + st->ipc_len, space);
         if (n > 0) {
-            size_t cp = (size_t)n;
-            if (st->ipc_len + cp >= sizeof(st->ipc_buf)) {
-                st->ipc_buf[st->ipc_len] = '\0';
-                update_last_err(st->ipc_buf, st->last_err, sizeof(st->last_err));
-                st->ipc_len = 0;
-            }
-            memcpy(st->ipc_buf + st->ipc_len, tmp, cp);
-            st->ipc_len += cp;
+            st->ipc_len += (size_t)n;
             st->ipc_buf[st->ipc_len] = '\0';
             while (st->ipc_len > 0) {
                 char *nl = (char *)memchr(st->ipc_buf, '\n', st->ipc_len);
@@ -436,26 +468,44 @@ static void open_browser_url(const char *url) {
     if (!url || !url[0]) return;
     pid_t pid = fork();
     if (pid == 0) {
-        int devnull = open("/dev/null", O_RDWR);
-        if (devnull >= 0) {
-            dup2(devnull, STDIN_FILENO);
-            dup2(devnull, STDOUT_FILENO);
-            dup2(devnull, STDERR_FILENO);
-            close(devnull);
+        // Double-fork so xdg-open is reaped immediately without altering global SIGCHLD.
+        pid_t gp = fork();
+        if (gp == 0) {
+            int devnull = open("/dev/null", O_RDWR);
+            if (devnull >= 0) {
+                dup2(devnull, STDIN_FILENO);
+                dup2(devnull, STDOUT_FILENO);
+                dup2(devnull, STDERR_FILENO);
+                close(devnull);
+            }
+            char *argv[] = { "xdg-open", (char *)url, NULL };
+            execvp("xdg-open", argv);
+            _exit(127);
         }
-        char *argv[] = { "xdg-open", (char *)url, NULL };
-        execvp("xdg-open", argv);
-        _exit(127);
+        _exit(0);
+    } else if (pid > 0) {
+        int status = 0;
+        while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
     }
 }
 
-static void copy_text_linux(const char *txt) {
-    if (!txt || !txt[0]) return;
-    FILE *p = popen("wl-copy 2>/dev/null || xclip -i -selection clipboard 2>/dev/null || xsel -bi 2>/dev/null", "w");
-    if (p) {
-        fwrite(txt, 1, strlen(txt), p);
-        pclose(p);
+static int copy_text_linux(const char *txt) {
+    if (!txt || !txt[0]) return -1;
+    size_t len = strlen(txt);
+    static const char *const cmds[3] = {
+        "wl-copy >/dev/null 2>&1",
+        "xclip -i -selection clipboard >/dev/null 2>&1",
+        "xsel -bi >/dev/null 2>&1",
+    };
+    for (int i = 0; i < 3; i++) {
+        FILE *p = popen(cmds[i], "w");
+        if (!p) continue;
+        size_t w = fwrite(txt, 1, len, p);
+        int fc = fflush(p);
+        int rc = pclose(p);
+        if (w == len && fc == 0 && rc != -1 && WIFEXITED(rc) && WEXITSTATUS(rc) == 0) return 0;
     }
+    return -1;
 }
 
 int32_t bd_linux_gui_run(int32_t auto_wan) {
@@ -487,7 +537,13 @@ int32_t bd_linux_gui_run(int32_t auto_wan) {
     pXLoadQueryFont fLoadQueryFont = (pXLoadQueryFont)dlsym(lib, "XLoadQueryFont");
     pXSetFont fSetFont = (pXSetFont)dlsym(lib, "XSetFont");
 
-    if (!fOpen || !fCreateWin || !fCreateGC || !fFillRect || !fDrawStr) return -1;
+    if (!fOpen || !fClose || !fDefScr || !fRoot || !fConn || !fCreateWin ||
+        !fStoreName || !fChangeProp || !fSelectInput || !fMapWin || !fFlush ||
+        !fPending || !fNextEv || !fCreateGC || !fFreeGC || !fSetFg ||
+        !fFillRect || !fDrawRect || !fDrawStr) {
+        dlclose(lib);
+        return -1;
+    }
 
     Display *dpy = fOpen(NULL);
     if (!dpy) return -1;
@@ -523,13 +579,22 @@ int32_t bd_linux_gui_run(int32_t auto_wan) {
     strcpy(st.pair_code, "Click Start Hosting");
     strcpy(st.url, "http://127.0.0.1:21118");
 
+    UpdateCheckCtx *uctx = NULL;
     const char *autotest = getenv("BLOODDESK_GUI_AUTOTEST");
     int is_autotest = (autotest && autotest[0] == '1');
     if (!is_autotest) {
         start_host_child(&st);
-        pthread_t utid;
-        if (pthread_create(&utid, NULL, check_update_linux_thread, &st) == 0) {
-            pthread_detach(utid);
+        uctx = (UpdateCheckCtx *)calloc(1, sizeof(*uctx));
+        if (uctx) {
+            atomic_init(&uctx->ref, 2);
+            atomic_init(&uctx->avail, 0);
+            pthread_t utid;
+            if (pthread_create(&utid, NULL, check_update_linux_thread, uctx) == 0) {
+                pthread_detach(utid);
+            } else {
+                free(uctx);
+                uctx = NULL;
+            }
         }
     }
 
@@ -546,6 +611,10 @@ int32_t bd_linux_gui_run(int32_t auto_wan) {
 
     while (alive) {
         poll_host_ipc(&st);
+        if (!st.update_avail && uctx && atomic_load_explicit(&uctx->avail, memory_order_acquire)) {
+            snprintf(st.update_tag, sizeof(st.update_tag), "%s", uctx->tag);
+            st.update_avail = 1;
+        }
         if (st.copied_ticks > 0) st.copied_ticks--;
 
         // Draw Obsidian Darkroom UI
@@ -608,15 +677,20 @@ int32_t bd_linux_gui_run(int32_t auto_wan) {
             if (elen > 46) elen = 46;
             fSetFg(dpy, gc, 0xFF6B81ul); fDrawStr(dpy, win, gc, 44, 320, st.last_err, (int)elen);
         } else {
-            fSetFg(dpy, gc, 0xF5F6FAul); fDrawStr(dpy, win, gc, 44, 296, st.pair_code, (int)strlen(st.pair_code));
-            fSetFg(dpy, gc, 0x9CA3AFul); fDrawStr(dpy, win, gc, 44, 320, st.url, (int)strlen(st.url));
+            size_t pclen = strlen(st.pair_code);
+            if (pclen > 46) pclen = 46;
+            fSetFg(dpy, gc, 0xF5F6FAul); fDrawStr(dpy, win, gc, 44, 296, st.pair_code, (int)pclen);
+            size_t ulen = strlen(st.url);
+            if (ulen > 46) ulen = 46;
+            fSetFg(dpy, gc, 0x9CA3AFul); fDrawStr(dpy, win, gc, 44, 320, st.url, (int)ulen);
         }
 
         // Right QR Card
         fSetFg(dpy, gc, 0x121216ul); fFillRect(dpy, win, gc, 496, 78, 216, 256);
         fSetFg(dpy, gc, 0x24242Cul); fDrawRect(dpy, win, gc, 496, 78, 216, 256);
         fSetFg(dpy, gc, 0xF4F4F6ul); fFillRect(dpy, win, gc, 514, 96, 180, 180);
-        if (st.running && st.qr_size >= 21 && st.qr_bits[0]) {
+        if (st.running && st.qr_size >= 21 && st.qr_size <= 49 &&
+            strlen(st.qr_bits) >= (size_t)(st.qr_size * st.qr_size)) {
             int qn = st.qr_size;
             int cell = 160 / qn;
             if (cell < 3) cell = 3;
@@ -699,15 +773,15 @@ int32_t bd_linux_gui_run(int32_t auto_wan) {
                     else start_host_child(&st);
                 } else if (pt_in(btn_open, px, py) && st.running) {
                     open_browser_url(st.url);
-                } else if (pt_in(btn_copy, px, py)) {
-                    copy_text_linux(st.url);
-                    st.copied_ticks = 18;
+                } else if (pt_in(btn_copy, px, py) && st.running && st.url[0]) {
+                    if (copy_text_linux(st.url) == 0) st.copied_ticks = 18;
                 }
             }
         }
     }
 
     stop_host_graceful(&st);
+    if (uctx && atomic_fetch_sub_explicit(&uctx->ref, 1, memory_order_acq_rel) == 1) free(uctx);
     if (fFreeGC) fFreeGC(dpy, gc);
     if (fClose) fClose(dpy);
     return 0;

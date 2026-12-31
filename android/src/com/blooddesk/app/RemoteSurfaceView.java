@@ -105,6 +105,7 @@ public final class RemoteSurfaceView extends FrameLayout implements TextureView.
     private volatile boolean scrollRailEnabled = true;
     private volatile boolean localCursorEnabled = true;
     private volatile boolean hapticsEnabled = true;
+    private volatile boolean imeOpen = false;
     private volatile float pointerGain = 1.0f;
 
     // Logical cursor coordinates in remote pixels (optional zero-RTT local arrow in trackpad mode)
@@ -313,6 +314,7 @@ public final class RemoteSurfaceView extends FrameLayout implements TextureView.
     public boolean isTouchMode() { return touchMode; }
     public float getZoom() { return zoom; }
     public boolean isH264Active() { return h264Mode; }
+    public void setImeOpen(boolean open) { this.imeOpen = open; }
 
     public void setDragLocked(boolean locked) {
         if (this.dragLocked != locked) {
@@ -352,6 +354,7 @@ public final class RemoteSurfaceView extends FrameLayout implements TextureView.
 
         boolean switchedToH264 = !h264Mode;
         h264Mode = true;
+        boolean needKeyReq = false;
 
         synchronized (codecLock) {
             if (videoSurface == null) {
@@ -363,24 +366,43 @@ public final class RemoteSurfaceView extends FrameLayout implements TextureView.
                 return;
             }
             if (h264Codec == null || decW != w || decH != h) {
-                if (!isKey) return; // Wait for clean SPS+PPS+IDR on resolution switch
-                if (!startCodecLocked(w, h, data, off, len)) {
+                if (!isKey) {
+                    needKeyReq = allowKeyReqLocked();
+                } else if (!startCodecLocked(w, h, data, off, len)) {
                     h264Mode = false;
                     sink.onH264FallbackRequested();
                     return;
+                } else {
+                    switchedToH264 = true;
                 }
-                switchedToH264 = true;
             }
-            if (decWaitingKey) {
-                if (!isKey) return;
-                decWaitingKey = false;
+            if (!needKeyReq && h264Codec != null) {
+                if (decWaitingKey) {
+                    if (!isKey) {
+                        needKeyReq = allowKeyReqLocked();
+                    } else {
+                        decWaitingKey = false;
+                        needKeyReq = feedCodecLocked(data, off, len, true);
+                    }
+                } else {
+                    needKeyReq = feedCodecLocked(data, off, len, isKey);
+                }
             }
-            feedCodecLocked(data, off, len, isKey);
         }
 
+        if (needKeyReq) sink.onRequestKeyframe();
         if (switchedToH264) {
             requestRender();
         }
+    }
+
+    private boolean allowKeyReqLocked() {
+        long nowMs = System.currentTimeMillis();
+        if (nowMs - lastKeyReqMs > 600L) {
+            lastKeyReqMs = nowMs;
+            return true;
+        }
+        return false;
     }
 
     private static void extractAndSetCsd(MediaFormat fmt, byte[] data, int off, int len) {
@@ -453,9 +475,9 @@ public final class RemoteSurfaceView extends FrameLayout implements TextureView.
         return false;
     }
 
-    private void feedCodecLocked(byte[] data, int off, int len, boolean isKey) {
+    private boolean feedCodecLocked(byte[] data, int off, int len, boolean isKey) {
         MediaCodec codec = h264Codec;
-        if (codec == null) return;
+        if (codec == null) return allowKeyReqLocked();
         try {
             // Never drop IDR keyframes due to brief decoder contention; keep P-frames ultra-snappy (4 ms max wait).
             int inIdx = codec.dequeueInputBuffer(isKey ? 25_000L : 4_000L);
@@ -467,20 +489,20 @@ public final class RemoteSurfaceView extends FrameLayout implements TextureView.
                     decPtsUs += 16_667L;
                     int flags = isKey ? MediaCodec.BUFFER_FLAG_KEY_FRAME : 0;
                     codec.queueInputBuffer(inIdx, 0, len, decPtsUs, flags);
+                    return false;
                 } else {
                     codec.queueInputBuffer(inIdx, 0, 0, 0L, 0);
+                    decWaitingKey = true;
+                    return allowKeyReqLocked();
                 }
             } else {
-                long nowMs = System.currentTimeMillis();
-                if (nowMs - lastKeyReqMs > 600L) {
-                    lastKeyReqMs = nowMs;
-                    decWaitingKey = true;
-                    sink.onRequestKeyframe();
-                }
+                decWaitingKey = true;
+                return allowKeyReqLocked();
             }
         } catch (Throwable t) {
             releaseCodecLocked();
             decWaitingKey = true;
+            return allowKeyReqLocked();
         }
     }
 
@@ -502,6 +524,20 @@ public final class RemoteSurfaceView extends FrameLayout implements TextureView.
                         codec.releaseOutputBuffer(latestIdx, System.nanoTime());
                     }
                 } catch (Throwable ignored) {
+                    boolean needKeyReq = false;
+                    boolean released = false;
+                    if (drainRunning) {
+                        synchronized (codecLock) {
+                            if (codec == h264Codec) {
+                                releaseCodecLocked();
+                                released = true;
+                                needKeyReq = allowKeyReqLocked();
+                            }
+                        }
+                    }
+                    if (released && needKeyReq) {
+                        sink.onRequestKeyframe();
+                    }
                     break;
                 }
             }
@@ -514,7 +550,7 @@ public final class RemoteSurfaceView extends FrameLayout implements TextureView.
         drainRunning = false;
         Thread dt = drainThread;
         drainThread = null;
-        if (dt != null) {
+        if (dt != null && dt != Thread.currentThread()) {
             dt.interrupt();
             try { dt.join(30L); } catch (InterruptedException ignored) {}
         }
@@ -1033,7 +1069,7 @@ public final class RemoteSurfaceView extends FrameLayout implements TextureView.
     @Override
     protected void onSizeChanged(int w, int h, int oldw, int oldh) {
         super.onSizeChanged(w, h, oldw, oldh);
-        if (w > h && zoom > 1.05f) {
+        if (!imeOpen && w > h && zoom > 1.05f) {
             zoom = 1.0f; targetZoom = 1.0f; panX = 0f; panY = 0f; targetPanX = 0f; targetPanY = 0f;
             sink.onZoomChanged(1.0f);
         }
@@ -1051,13 +1087,13 @@ public final class RemoteSurfaceView extends FrameLayout implements TextureView.
                 pendingKeyData = null;
                 if (startCodecLocked(kw, kh, k, 0, k.length)) {
                     decWaitingKey = false;
-                    feedCodecLocked(k, 0, k.length, true);
+                    needKeyRequest = feedCodecLocked(k, 0, k.length, true);
                 } else {
                     h264Mode = false;
                     sink.onH264FallbackRequested();
                 }
             } else if (h264Mode && h264Codec == null) {
-                needKeyRequest = true;
+                needKeyRequest = allowKeyReqLocked();
             }
         }
         if (needKeyRequest) sink.onRequestKeyframe();

@@ -19,6 +19,8 @@
 #include <sys/stat.h>
 #include <sys/socket.h>
 #include <sys/select.h>
+#include <sys/wait.h>
+#include <signal.h>
 #include <netinet/in.h>
 #include <netdb.h>
 #include <dlfcn.h>
@@ -2467,4 +2469,84 @@ int32_t bd_resolve_ipv4(const uint8_t *host, size_t host_len, uint8_t *out_ip4) 
     memcpy(out_ip4, &sin->sin_addr, 4u);
     freeaddrinfo(res);
     return 0;
+}
+
+// Headless POSIX stub for --ask approval (fails closed instead of blocking on missing GUI).
+int32_t bd_ask_approval(const uint8_t *label, size_t label_len) {
+    fprintf(stderr, "[blooddesk] --ask approval denied (headless POSIX host, peer='%.*s')\n",
+        (int)(label && label_len > 0 ? (label_len < 128u ? label_len : 128u) : 0),
+        (const char *)(label ? label : (const uint8_t *)""));
+    return 0;
+}
+
+static pid_t g_sh_pid = -1;
+static int   g_sh_in_fd = -1;
+static int   g_sh_out_fd = -1;
+
+void bd_shell_close(void) {
+    if (g_sh_in_fd >= 0)  { close(g_sh_in_fd);  g_sh_in_fd = -1; }
+    if (g_sh_out_fd >= 0) { close(g_sh_out_fd); g_sh_out_fd = -1; }
+    if (g_sh_pid > 0) {
+        int st = 0;
+        kill(g_sh_pid, SIGTERM);
+        if (waitpid(g_sh_pid, &st, WNOHANG) == 0) {
+            usleep(50000u);
+            if (waitpid(g_sh_pid, &st, WNOHANG) == 0) {
+                kill(g_sh_pid, SIGKILL);
+                (void)waitpid(g_sh_pid, &st, 0);
+            }
+        }
+        g_sh_pid = -1;
+    }
+}
+
+int32_t bd_shell_open(uint16_t cols, uint16_t rows) {
+    (void)cols; (void)rows;
+    bd_shell_close();
+    int in_p[2] = {-1, -1}, out_p[2] = {-1, -1};
+    if (pipe(in_p) != 0) return -1;
+    if (pipe(out_p) != 0) { close(in_p[0]); close(in_p[1]); return -2; }
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(in_p[0]); close(in_p[1]); close(out_p[0]); close(out_p[1]);
+        return -3;
+    }
+    if (pid == 0) {
+        dup2(in_p[0], STDIN_FILENO);
+        dup2(out_p[1], STDOUT_FILENO);
+        dup2(out_p[1], STDERR_FILENO);
+        close(in_p[0]); close(in_p[1]); close(out_p[0]); close(out_p[1]);
+        char *argv[] = { (char *)"/bin/sh", (char *)"-i", NULL };
+        execvp(argv[0], argv);
+        _exit(127);
+    }
+    close(in_p[0]);
+    close(out_p[1]);
+    int fl = fcntl(out_p[0], F_GETFL, 0);
+    if (fl >= 0) (void)fcntl(out_p[0], F_SETFL, fl | O_NONBLOCK);
+    g_sh_pid = pid;
+    g_sh_in_fd = in_p[1];
+    g_sh_out_fd = out_p[0];
+    return 0;
+}
+
+int32_t bd_shell_read(uint8_t *dst, size_t dst_cap) {
+    if (g_sh_out_fd < 0 || !dst || dst_cap == 0) return -1;
+    size_t want = dst_cap > 8192u ? 8192u : dst_cap;
+    ssize_t n = read(g_sh_out_fd, dst, want);
+    if (n > 0) return (int32_t)n;
+    if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) {
+        if (g_sh_pid > 0) {
+            int st = 0;
+            if (waitpid(g_sh_pid, &st, WNOHANG) == g_sh_pid) { g_sh_pid = -1; return -1; }
+        }
+        return 0;
+    }
+    return -1;
+}
+
+int32_t bd_shell_write(const uint8_t *src, size_t len) {
+    if (g_sh_in_fd < 0 || !src || len == 0) return -1;
+    ssize_t n = write(g_sh_in_fd, src, len > 65536u ? 65536u : len);
+    return n >= 0 ? (int32_t)n : -1;
 }

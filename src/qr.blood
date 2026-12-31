@@ -187,16 +187,26 @@ priv fn decode_b32_char(c: u8) -> i32 {
     -1
 }
 
-/// Strips URL scheme (`https://`, `wss://`, `http://`, `ws://`) and any path suffix from a public host.
+priv fn starts_with_ci(s: str, prefix_lower: str) -> bool {
+    if s.len() < prefix_lower.len() { return false }
+    for i in 0..prefix_lower.len() {
+        let c = s.byte(i)
+        let lc = if c >= 'A' && c <= 'Z' { c + 32 } else { c }
+        if lc != prefix_lower.byte(i) { return false }
+    }
+    true
+}
+
+/// Strips URL scheme (`https://`, `wss://`, `http://`, `ws://`, case-insensitive) and any path suffix from a public host.
 pub fn clean_public_host(raw: str) -> str {
     let s = raw.trim()
-    let start: u64 = if s.starts_with("https://") {
+    let start: u64 = if starts_with_ci(s, "https://") {
         8
-    } else if s.starts_with("http://") {
+    } else if starts_with_ci(s, "http://") {
         7
-    } else if s.starts_with("wss://") {
+    } else if starts_with_ci(s, "wss://") {
         6
-    } else if s.starts_with("ws://") {
+    } else if starts_with_ci(s, "ws://") {
         5
     } else {
         0

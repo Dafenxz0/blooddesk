@@ -153,16 +153,21 @@ public final class BdkCrypto {
         return new byte[][] { c2h, h2c };
     }
 
-    /** Hardware-accelerated AES-256-GCM transport session with 64-bit sliding anti-replay window (RFC 6479). */
+    /** Hardware-accelerated AES-256-GCM transport session with 1024-bit sliding anti-replay window. */
     public static final class AesGcmSession {
+        private static final int REPLAY_WORDS = 16;
+        private static final int REPLAY_WINDOW = REPLAY_WORDS * 64;
+
         private final SecretKeySpec txKey;
         private final SecretKeySpec rxKey;
         private final int txDir;
         private final int rxDir;
+        private final long[] rxWindow = new long[REPLAY_WORDS];
+        private Cipher txCipher;
+        private Cipher rxCipher;
         private long txSeq = 1L;
         private long udpTxSeq = 1L;
         private long rxHighest = 0L;
-        private long rxBitmap = 0L;
 
         public AesGcmSession(byte[] c2hKey, byte[] h2cKey, boolean isClient) {
             this.txKey = new SecretKeySpec(isClient ? c2hKey : h2cKey, "AES");
@@ -182,23 +187,55 @@ public final class BdkCrypto {
             return txSeq;
         }
 
+        private Cipher txCipherInstance() throws GeneralSecurityException {
+            if (txCipher == null) txCipher = Cipher.getInstance("AES/GCM/NoPadding");
+            return txCipher;
+        }
+
+        private Cipher rxCipherInstance() throws GeneralSecurityException {
+            if (rxCipher == null) rxCipher = Cipher.getInstance("AES/GCM/NoPadding");
+            return rxCipher;
+        }
+
+        private boolean isSeen(long seq) {
+            int pos = (int) (seq & (REPLAY_WINDOW - 1));
+            return ((rxWindow[pos >>> 6] >>> (pos & 63)) & 1L) != 0L;
+        }
+
+        private void setSeen(long seq, boolean seen) {
+            int pos = (int) (seq & (REPLAY_WINDOW - 1));
+            long bit = 1L << (pos & 63);
+            if (seen) rxWindow[pos >>> 6] |= bit;
+            else rxWindow[pos >>> 6] &= ~bit;
+        }
+
         public synchronized byte[] seal(byte[] plaintext, long[] outSeq) throws GeneralSecurityException {
             long seq = txSeq++;
             if (outSeq != null && outSeq.length > 0) outSeq[0] = seq;
-            Cipher c = Cipher.getInstance("AES/GCM/NoPadding");
-            c.init(Cipher.ENCRYPT_MODE, txKey, new GCMParameterSpec(128, makeNonce(txDir, seq)));
-            c.updateAAD(AAD_BDK2);
-            return c.doFinal(plaintext);
+            try {
+                Cipher c = txCipherInstance();
+                c.init(Cipher.ENCRYPT_MODE, txKey, new GCMParameterSpec(128, makeNonce(txDir, seq)));
+                c.updateAAD(AAD_BDK2);
+                return c.doFinal(plaintext);
+            } catch (GeneralSecurityException e) {
+                txCipher = null;
+                throw e;
+            }
         }
 
         /** Seals a low-latency UDP input datagram with disjoint direction (`txDir | 0x80`) and AAD `"BDU-IN"`. */
         public synchronized byte[] sealUdp(byte[] plaintext, long[] outSeq) throws GeneralSecurityException {
             long seq = udpTxSeq++;
             if (outSeq != null && outSeq.length > 0) outSeq[0] = seq;
-            Cipher c = Cipher.getInstance("AES/GCM/NoPadding");
-            c.init(Cipher.ENCRYPT_MODE, txKey, new GCMParameterSpec(128, makeNonce(txDir | 0x80, seq)));
-            c.updateAAD(AAD_BDU_IN);
-            return c.doFinal(plaintext);
+            try {
+                Cipher c = txCipherInstance();
+                c.init(Cipher.ENCRYPT_MODE, txKey, new GCMParameterSpec(128, makeNonce(txDir | 0x80, seq)));
+                c.updateAAD(AAD_BDU_IN);
+                return c.doFinal(plaintext);
+            } catch (GeneralSecurityException e) {
+                txCipher = null;
+                throw e;
+            }
         }
 
         public synchronized byte[] open(long seq, byte[] sealed, int off, int len) throws GeneralSecurityException {
@@ -207,20 +244,31 @@ public final class BdkCrypto {
             }
             if (seq <= rxHighest) {
                 long diff = rxHighest - seq;
-                if (diff >= 64L || ((rxBitmap >>> diff) & 1L) != 0L) {
+                if (diff >= REPLAY_WINDOW || isSeen(seq)) {
                     throw new GeneralSecurityException("Replay detected: seq=" + seq + " highest=" + rxHighest);
                 }
             }
-            Cipher c = Cipher.getInstance("AES/GCM/NoPadding");
-            c.init(Cipher.DECRYPT_MODE, rxKey, new GCMParameterSpec(128, makeNonce(rxDir, seq)));
-            c.updateAAD(AAD_BDK2);
-            byte[] plain = c.doFinal(sealed, off, len);
+            byte[] plain;
+            try {
+                Cipher c = rxCipherInstance();
+                c.init(Cipher.DECRYPT_MODE, rxKey, new GCMParameterSpec(128, makeNonce(rxDir, seq)));
+                c.updateAAD(AAD_BDK2);
+                plain = c.doFinal(sealed, off, len);
+            } catch (GeneralSecurityException e) {
+                rxCipher = null;
+                throw e;
+            }
             if (seq > rxHighest) {
                 long shift = seq - rxHighest;
-                rxBitmap = (shift >= 64L) ? 1L : ((rxBitmap << shift) | 1L);
+                if (shift >= REPLAY_WINDOW) {
+                    Arrays.fill(rxWindow, 0L);
+                } else {
+                    for (long s = rxHighest + 1L; s < seq; s++) setSeen(s, false);
+                }
+                setSeen(seq, true);
                 rxHighest = seq;
             } else {
-                rxBitmap |= (1L << (rxHighest - seq));
+                setSeen(seq, true);
             }
             return plain;
         }

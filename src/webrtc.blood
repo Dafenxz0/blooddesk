@@ -710,6 +710,7 @@ pub struct WebRtcSession {
     priv dtls_tx_seq1: u64
     priv dtls_hs_seq: u16
     priv flight1_pkts: Vec<Vec<u8>>
+    priv cached_flight2: Vec<u8>
     priv last_flight_ns: u64
 
     // Fragmented ClientHello reassembly buffer
@@ -736,6 +737,9 @@ pub struct WebRtcSession {
     priv fec_roc: u32
     priv fec_seq_init: bool
     priv srtcp_idx: u32
+    priv srtcp_replay_init: bool
+    priv srtcp_replay_max: u32
+    priv srtcp_replay_mask: u64
     priv last_sr_ns: u64
     priv pkts_sent: u32
     priv octets_sent: u32
@@ -810,6 +814,7 @@ pub fn WebRtcSession.new_inactive() -> WebRtcSession {
         dtls_tx_seq1: 0
         dtls_hs_seq: 0
         flight1_pkts: []
+        cached_flight2: []
         last_flight_ns: 0
         ch_buf: []
         ch_got: []
@@ -832,6 +837,9 @@ pub fn WebRtcSession.new_inactive() -> WebRtcSession {
         fec_roc: 0
         fec_seq_init: false
         srtcp_idx: 0
+        srtcp_replay_init: false
+        srtcp_replay_max: 0
+        srtcp_replay_mask: 0
         last_sr_ns: 0
         pkts_sent: 0
         octets_sent: 0
@@ -931,6 +939,7 @@ pub fn WebRtcSession.init_from_offer(
     s.dtls_tx_seq1 = 0
     s.dtls_hs_seq = 0
     s.flight1_pkts = []
+    s.cached_flight2 = []
     s.last_flight_ns = 0
     s.ch_buf = []
     s.ch_got = []
@@ -950,6 +959,9 @@ pub fn WebRtcSession.init_from_offer(
     s.fec_roc = 0
     s.fec_seq_init = false
     s.srtcp_idx = 0
+    s.srtcp_replay_init = false
+    s.srtcp_replay_max = 0
+    s.srtcp_replay_mask = 0
     s.pkts_sent = 0
     s.octets_sent = 0
     s.t0_ns = std.perf.now_ns()
@@ -977,20 +989,27 @@ pub fn WebRtcSession.on_udp_packet(
     if !s.active || pkt.len < 4 { return }
     let b0 = pkt[0]
     if b0 <= 3 {
-        // STUN (RFC 5389)
+        // STUN (RFC 5389) — lock peer endpoint once DTLS reaches stage 3.
+        if s.dtls_stage >= 3 && (peer_ip != s.peer_ip || peer_port != s.peer_port) { return }
         let resp = std.bytes.Bytes.with_capacity(80)
         if build_stun_binding_response(pkt, peer_ip, peer_port, s.ice_pwd, mut resp) {
-            s.peer_ip = peer_ip
-            s.peer_port = peer_port
+            if s.dtls_stage < 3 {
+                s.peer_ip = peer_ip
+                s.peer_port = peer_port
+            }
             let _ = blooddesk.platform.DeskPlatform.udp_send(peer_ip, peer_port, resp.view_of())
         }
     } else if b0 >= 20 && b0 <= 63 {
-        // DTLS 1.2 (RFC 6347)
-        s.peer_ip = peer_ip
-        s.peer_port = peer_port
+        // DTLS 1.2 (RFC 6347) — lock peer endpoint once DTLS reaches stage 3.
+        if s.dtls_stage >= 3 && (peer_ip != s.peer_ip || peer_port != s.peer_port) { return }
+        if s.dtls_stage < 3 {
+            s.peer_ip = peer_ip
+            s.peer_port = peer_port
+        }
         handle_dtls_datagram(mut s, pkt)
     } else if b0 >= 128 && b0 <= 191 && s.ready {
         // SRTCP (NACK / PLI / FIR / RR)
+        if peer_ip != s.peer_ip || peer_port != s.peer_port { return }
         handle_srtcp_packet(mut s, pkt)
     }
 }
@@ -1123,9 +1142,18 @@ priv fn handle_dtls_datagram(mut s: WebRtcSession, dgram: [u8]) needs { blooddes
             }
         } else if ctype == 20 {
             // ChangeCipherSpec -> client switches to epoch 1 next
-        } else if ctype == 22 && epoch == 1 && s.dtls_stage == 2 {
-            // Encrypted client Finished!
-            process_client_finished(mut s, epoch, rseq, rec_body)
+        } else if ctype == 22 && epoch == 1 {
+            if s.dtls_stage == 2 {
+                // Encrypted client Finished!
+                process_client_finished(mut s, epoch, rseq, rec_body)
+            } else if s.dtls_stage == 3 && s.cached_flight2.len() > 0 {
+                // Resend cached Server CCS + Finished if peer retransmitted Client Finished.
+                let now_f2 = std.perf.now_ns()
+                if now_f2 >= s.last_flight_ns + 150_000_000 {
+                    s.last_flight_ns = now_f2
+                    let _ = blooddesk.platform.DeskPlatform.udp_send(s.peer_ip, s.peer_port, s.cached_flight2.view_of())
+                }
+            }
         }
     }
 }
@@ -1192,7 +1220,13 @@ priv fn process_client_hello(mut s: WebRtcSession, ch_hs: [u8], _mseq: u16) need
         return
     }
     s.use_ems = has_ems
-    s.srtp_profile = if has_srtp_256 { 0x0008 } else if has_srtp_128 { 0x0007 } else { 0x0007 }
+    s.srtp_profile = if has_srtp_256 {
+        0x0008
+    } else if has_srtp_128 {
+        0x0007
+    } else {
+        return
+    }
 
     // Transcript starts with ClientHello (unfragmented 12B hs header + body)
     s.transcript.clear()
@@ -1494,7 +1528,12 @@ priv fn process_client_finished(mut s: WebRtcSession, epoch: u16, rseq: u64, rec
     let out = std.bytes.Bytes.with_capacity(ccs_rec.len() + fin_rec.len())
     out.push_bytes(ccs_rec.view_of())
     out.push_bytes(fin_rec.view_of())
-    let _ = blooddesk.platform.DeskPlatform.udp_send(s.peer_ip, s.peer_port, out.view_of())
+    let f2v = out.view_of()
+    let f2vec: Vec<u8> = Vec.filled<u8>(f2v.len, 0)
+    for i in 0..f2v.len { f2vec[i] = f2v[i] }
+    s.cached_flight2 = move f2vec
+    s.last_flight_ns = std.perf.now_ns()
+    let _ = blooddesk.platform.DeskPlatform.udp_send(s.peer_ip, s.peer_port, s.cached_flight2.view_of())
 
     s.dtls_stage = 3
     s.ready = true
@@ -2000,6 +2039,22 @@ priv fn send_rtcp_sr(mut s: WebRtcSession, now_ns: u64) needs { blooddesk.platfo
     }
 }
 
+/// 64-bit sliding SRTCP replay window check (returns `(accepted, next_max, next_mask)`).
+pub fn srtcp_replay_check_and_update(init: bool, max_idx: u32, mask: u64, idx: u32) -> (bool, u32, u64) {
+    if !init { return (true, idx, 1u64) }
+    if idx > max_idx {
+        let diff = (idx - max_idx).to_u64()
+        let next_mask: u64 = if diff >= 64 { 1u64 } else { (mask << diff.to_u32()) | 1u64 }
+        (true, idx, next_mask)
+    } else {
+        let diff = (max_idx - idx).to_u64()
+        if diff >= 64 { return (false, max_idx, mask) }
+        let bit: u64 = 1u64 << diff.to_u32()
+        if (mask & bit) != 0 { return (false, max_idx, mask) }
+        (true, max_idx, mask | bit)
+    }
+}
+
 priv fn handle_srtcp_packet(mut s: WebRtcSession, pkt: [u8]) needs { blooddesk.platform.DeskPlatform } {
     // RFC 7714 §9: 8B header + encrypted payload + 16B GCM tag + 4B (E | srtcp_index)
     if pkt.len < 28 { return }
@@ -2021,14 +2076,13 @@ priv fn handle_srtcp_packet(mut s: WebRtcSession, pkt: [u8]) needs { blooddesk.p
     iv[10] = iv[10] ^ ((idx >> 8) & 0xff).to_u8()
     iv[11] = iv[11] ^ (idx & 0xff).to_u8()
 
-    let aad = std.bytes.Bytes.with_capacity(12)
-    aad.push_bytes(pkt[0..8])
-    push_u32_be(mut aad, idx_e)
-
     let plain = std.bytes.Bytes.with_capacity(pkt.len)
     plain.push_bytes(pkt[0..8])
     let ok = false
     if is_enc {
+        let aad = std.bytes.Bytes.with_capacity(12)
+        aad.push_bytes(pkt[0..8])
+        push_u32_be(mut aad, idx_e)
         let ct = pkt[8..(pkt.len - 4)]
         match move s.rx_rtcp_key {
             .Some(k) => {
@@ -2038,13 +2092,36 @@ priv fn handle_srtcp_packet(mut s: WebRtcSession, pkt: [u8]) needs { blooddesk.p
             .None => { s.rx_rtcp_key = .None }
         }
     } else {
-        plain.push_bytes(pkt[8..(pkt.len - 20)])
-        ok = true
+        // RFC 7714 §9.2: verify the 16B GCM authentication tag over unencrypted SRTCP (header + payload + E|idx).
+        let tag_start = pkt.len - 20
+        let aad = std.bytes.Bytes.with_capacity(tag_start + 4)
+        aad.push_bytes(pkt[0..tag_start])
+        push_u32_be(mut aad, idx_e)
+        let tag16 = pkt[tag_start..(pkt.len - 4)]
+        let dummy = std.bytes.Bytes.with_capacity(0)
+        match move s.rx_rtcp_key {
+            .Some(k) => {
+                if (try k.open(iv, aad.view_of(), tag16, mut dummy)) is .Ok(_) {
+                    plain.push_bytes(pkt[8..tag_start])
+                    ok = true
+                }
+                s.rx_rtcp_key = .Some(move k)
+            }
+            .None => { s.rx_rtcp_key = .None }
+        }
     }
     if !ok {
         s.stat_rtcp_fail += 1
         return
     }
+    let (rep_ok, nmax, nmask) = srtcp_replay_check_and_update(s.srtcp_replay_init, s.srtcp_replay_max, s.srtcp_replay_mask, idx)
+    if !rep_ok {
+        s.stat_rtcp_fail += 1
+        return
+    }
+    s.srtcp_replay_init = true
+    s.srtcp_replay_max = nmax
+    s.srtcp_replay_mask = nmask
     s.stat_rtcp_ok += 1
 
     // Walk compound RTCP packets to handle PLI (206/fmt=1), FIR (206/fmt=4), and NACK (205/fmt=1)
@@ -2070,6 +2147,9 @@ priv fn handle_srtcp_packet(mut s: WebRtcSession, pkt: [u8]) needs { blooddesk.p
                 if lost > 0 && s.nack_seen == 0 {
                     // Instantly arm 2D Matrix FlexFEC-03 on the first TWCC-detected loss!
                     s.nack_seen = 1
+                } else if lost == 0 && s.twcc_loss_permille < 5 && s.nack_seen > 0 {
+                    // Stand down 2D Matrix FlexFEC once link loss clears.
+                    s.nack_seen = if s.nack_seen > 1 { s.nack_seen / 2 } else { 0 }
                 }
             }
         } else if rpt == 205 && fmt == 1 && next >= off + 16 {

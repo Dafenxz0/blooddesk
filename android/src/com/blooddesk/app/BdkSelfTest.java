@@ -197,6 +197,78 @@ public final class BdkSelfTest {
         assertTrue(BdkClient.parseDohIpv4("{\"Status\":3,\"Authority\":[{\"data\":\"kevin.ns.cloudflare.com.\"}]}") == null,
                 "DoH NXDOMAIN returns null");
 
+        // 7c. 1024-bit AEAD anti-replay window + Cipher reuse across seal/sealUdp/open + tamper recovery
+        BdkCrypto.AesGcmSession winHost = new BdkCrypto.AesGcmSession(keys[0], keys[1], false);
+        BdkCrypto.AesGcmSession winCli = new BdkCrypto.AesGcmSession(keys[0], keys[1], true);
+        long[] ws1 = new long[1];
+        byte[] wct1 = winHost.seal("first".getBytes(StandardCharsets.UTF_8), ws1);
+        byte[] lastCt = null;
+        long[] lastSeq = new long[1];
+        for (int i = 2; i <= 1024; i++) {
+            lastCt = winHost.seal(("m" + i).getBytes(StandardCharsets.UTF_8), lastSeq);
+        }
+        assertEq("m1024", new String(winCli.open(lastSeq[0], lastCt, 0, lastCt.length), StandardCharsets.UTF_8), "window head 1024");
+        assertEq("first", new String(winCli.open(ws1[0], wct1, 0, wct1.length), StandardCharsets.UTF_8), "window tail seq 1 allowed");
+        boolean tailReplay = false;
+        try { winCli.open(ws1[0], wct1, 0, wct1.length); } catch (Exception expected) { tailReplay = true; }
+        assertTrue(tailReplay, "window tail replay rejected");
+        long[] ws1025 = new long[1];
+        byte[] wct1025 = winHost.seal("m1025".getBytes(StandardCharsets.UTF_8), ws1025);
+        assertEq("m1025", new String(winCli.open(ws1025[0], wct1025, 0, wct1025.length), StandardCharsets.UTF_8), "window advance 1025");
+        long[] wsUdp = new long[1];
+        assertTrue(winHost.sealUdp("u1".getBytes(StandardCharsets.UTF_8), wsUdp).length > 16, "reused txCipher sealUdp");
+        long[] wsAfterUdp = new long[1];
+        byte[] wctAfterUdp = winHost.seal("after-udp".getBytes(StandardCharsets.UTF_8), wsAfterUdp);
+        assertEq("after-udp", new String(winCli.open(wsAfterUdp[0], wctAfterUdp, 0, wctAfterUdp.length), StandardCharsets.UTF_8), "reused txCipher seal after sealUdp");
+
+        // 7d. PairingCodec IPv6, MagicDNS dotless URL, case-insensitive p/, noise stripping, pin slash, URL-decode, port 0
+        PairingCodec.Parsed v6a = PairingCodec.parseAny("https://[::1]:8443#654321/\r\n\u00A0");
+        assertTrue(v6a != null && "::1".equals(v6a.host) && v6a.port == 8443 && "654321".equals(v6a.pin), "bracketed IPv6 URL");
+        PairingCodec.Parsed v6b = PairingCodec.parseAny("https://fd7a:115c:a1e0::1#112233");
+        assertTrue(v6b != null && "fd7a:115c:a1e0::1".equals(v6b.host) && v6b.port == 443 && "112233".equals(v6b.pin), "bare IPv6 URL");
+        PairingCodec.Parsed magic = PairingCodec.parseAny("https://my-pc#445566");
+        assertTrue(magic != null && "my-pc".equals(magic.host) && "445566".equals(magic.pin), "dotless MagicDNS kept");
+        PairingCodec.Parsed encId = PairingCodec.parseAny("blooddesk://w/host.ts.net/778899/?id=123%20456%20789");
+        assertTrue(encId != null && "host.ts.net".equals(encId.host) && "778899".equals(encId.pin)
+                && "123 456 789".equals(encId.deviceId), "URL-decoded query & pin slash");
+        PairingCodec.Parsed upperP = PairingCodec.parseAny("blooddesk://P/R2M0 339A VD23");
+        assertTrue(upperP != null && "192.168.1.141".equals(upperP.host), "case-insensitive p/");
+        byte[] zeroPortRaw = new byte[12];
+        zeroPortRaw[0] = 10; zeroPortRaw[1] = 0; zeroPortRaw[2] = 0; zeroPortRaw[3] = 1;
+        zeroPortRaw[4] = 0; zeroPortRaw[5] = 0;
+        zeroPortRaw[9] = 1;
+        int zcrc = PairingCodec.crc16Ccitt(zeroPortRaw, 0, 10);
+        zeroPortRaw[10] = (byte) ((zcrc >>> 8) & 0xFF); zeroPortRaw[11] = (byte) (zcrc & 0xFF);
+        String b32 = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+        StringBuilder zCode = new StringBuilder(20);
+        int zacc = 0, zbits = 0, zi = 0;
+        for (int i = 0; i < 20; i++) {
+            while (zbits < 5) { zacc = (zacc << 8) | (zi < 12 ? (zeroPortRaw[zi++] & 0xFF) : 0); zbits += 8; }
+            zbits -= 5;
+            zCode.append(b32.charAt((zacc >>> zbits) & 31));
+        }
+        assertTrue(PairingCodec.parseAny(zCode.toString()) == null, "20-char port 0 rejected");
+
+        // 7e. TLS private/Tailscale allowlist, IP literal check, IPv6 URL bracketing, UTF-8 clipboard trim
+        assertTrue(BdkClient.isPrivateOrTailscaleAddress(InetAddress.getByName("127.0.0.1")), "loopback v4");
+        assertTrue(BdkClient.isPrivateOrTailscaleAddress(InetAddress.getByName("10.1.2.3")), "RFC1918 10/8");
+        assertTrue(BdkClient.isPrivateOrTailscaleAddress(InetAddress.getByName("172.16.0.5")), "RFC1918 172.16/12");
+        assertTrue(!BdkClient.isPrivateOrTailscaleAddress(InetAddress.getByName("172.32.0.1")), "public 172.32");
+        assertTrue(BdkClient.isPrivateOrTailscaleAddress(InetAddress.getByName("192.168.1.9")), "RFC1918 192.168/16");
+        assertTrue(BdkClient.isPrivateOrTailscaleAddress(InetAddress.getByName("100.64.0.1")), "Tailscale CGNAT");
+        assertTrue(BdkClient.isPrivateOrTailscaleAddress(InetAddress.getByName("100.127.255.254")), "Tailscale CGNAT hi");
+        assertTrue(!BdkClient.isPrivateOrTailscaleAddress(InetAddress.getByName("100.128.0.1")), "public 100.128");
+        assertTrue(BdkClient.isPrivateOrTailscaleAddress(InetAddress.getByName("169.254.1.2")), "link-local v4");
+        assertTrue(BdkClient.isPrivateOrTailscaleAddress(InetAddress.getByName("::1")), "loopback v6");
+        assertTrue(BdkClient.isPrivateOrTailscaleAddress(InetAddress.getByName("fd7a:115c:a1e0::1")), "Tailscale ULA");
+        assertTrue(BdkClient.isPrivateOrTailscaleAddress(InetAddress.getByName("fe80::1")), "link-local v6");
+        assertTrue(!BdkClient.isPrivateOrTailscaleAddress(InetAddress.getByName("1.1.1.1")), "public 1.1.1.1");
+        assertTrue(BdkClient.isIpLiteral("192.168.1.1") && BdkClient.isIpLiteral("[::1]")
+                && BdkClient.isIpLiteral("fe80::1%eth0") && !BdkClient.isIpLiteral("my-pc.ts.net"), "IP literal check");
+        assertEq("[fd7a::1]", BdkClient.formatHostForUrl("fd7a::1"), "IPv6 URL bracketing");
+        assertEq("a", new String(BdkClient.trimUtf8ToBytes("a\uD83D\uDE00b", 4), StandardCharsets.UTF_8), "UTF-8 trim keeps code-point boundary");
+        assertEq("a\uD83D\uDE00", new String(BdkClient.trimUtf8ToBytes("a\uD83D\uDE00b", 5), StandardCharsets.UTF_8), "UTF-8 trim fits emoji");
+
         System.out.println("PASS: Offline self-tests (RFC 7748 X25519 + AES-256-GCM + 8-lang I18n + BDK1 + PairingCodec + AppUpdater)");
 
         // 7. Optional live E2EE v2 + H.264 + multi-monitor + lockout verification against running blooddesk host

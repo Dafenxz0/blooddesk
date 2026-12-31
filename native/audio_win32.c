@@ -32,6 +32,7 @@ static IAudioCaptureClient *g_cap  = NULL;
 static int                  g_aud_running = 0;
 static uint32_t             g_src_rate = 48000;
 static uint16_t             g_src_ch   = 2;
+static uint16_t             g_src_bits = 16;
 static int                  g_src_float = 1;
 static int                  g_adpcm_pred = 0;
 static int                  g_adpcm_idx  = 0;
@@ -181,6 +182,7 @@ int32_t bd_audio_start(void) {
 
     g_src_rate = wfx->nSamplesPerSec > 0 ? wfx->nSamplesPerSec : 48000u;
     g_src_ch   = wfx->nChannels > 0 ? wfx->nChannels : 2u;
+    g_src_bits = wfx->wBitsPerSample > 0 ? wfx->wBitsPerSample : 16u;
     g_src_float = (wfx->wFormatTag == WAVE_FORMAT_IEEE_FLOAT);
     if (wfx->wFormatTag == WAVE_FORMAT_EXTENSIBLE && wfx->cbSize >= 22) {
         const WAVEFORMATEXTENSIBLE *ex = (const WAVEFORMATEXTENSIBLE *)wfx;
@@ -189,9 +191,9 @@ int32_t bd_audio_start(void) {
 
     if (rs_init(g_src_rate) != 0) { CoTaskMemFree(wfx); bd_audio_stop(); return -8; }
 
-    // 40 ms ring buffer in loopback mode (zero microphone permissions needed — system audio only!).
+    // 150 ms ring buffer in loopback mode (system audio only, resilient to scheduling hiccups).
     hr = IAudioClient_Initialize(g_ac, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK,
-        400000LL, 0, wfx, NULL);
+        1500000LL, 0, wfx, NULL);
     CoTaskMemFree(wfx);
     if (FAILED(hr)) { bd_audio_stop(); return -5; }
 
@@ -219,11 +221,15 @@ int32_t bd_audio_read_adpcm(uint8_t *out, size_t out_cap) {
     if (g_pcm_left_n) { pcm24[pcm_n++] = g_pcm_left; g_pcm_left_n = 0; }
 
     UINT32 pkt_len = 0;
-    while (SUCCEEDED(IAudioCaptureClient_GetNextPacketSize(g_cap, &pkt_len)) && pkt_len > 0) {
+    for (;;) {
+        HRESULT phr = IAudioCaptureClient_GetNextPacketSize(g_cap, &pkt_len);
+        if (phr == AUDCLNT_E_DEVICE_INVALIDATED) { bd_audio_stop(); return -2; }
+        if (FAILED(phr) || pkt_len == 0) break;
         BYTE *data = NULL;
         UINT32 frames = 0;
         DWORD flags = 0;
         HRESULT hr = IAudioCaptureClient_GetBuffer(g_cap, &data, &frames, &flags, NULL, NULL);
+        if (hr == AUDCLNT_E_DEVICE_INVALIDATED) { bd_audio_stop(); return -2; }
         if (FAILED(hr)) break;
 
         if (!(flags & AUDCLNT_BUFFERFLAGS_SILENT) && data && frames > 0) {
@@ -233,6 +239,17 @@ int32_t bd_audio_read_adpcm(uint8_t *out, size_t out_cap) {
                 if (g_src_float) {
                     const float *fp = (const float *)data + (size_t)si * g_src_ch;
                     for (uint16_t c = 0; c < g_src_ch; c++) mono += fp[c];
+                    mono /= (float)g_src_ch;
+                } else if (g_src_bits == 32u) {
+                    const int32_t *ip = (const int32_t *)data + (size_t)si * g_src_ch;
+                    for (uint16_t c = 0; c < g_src_ch; c++) mono += (float)ip[c] / 2147483648.0f;
+                    mono /= (float)g_src_ch;
+                } else if (g_src_bits == 24u) {
+                    const uint8_t *bp = (const uint8_t *)data + (size_t)si * g_src_ch * 3u;
+                    for (uint16_t c = 0; c < g_src_ch; c++) {
+                        int32_t v = ((int32_t)bp[c * 3u]) | ((int32_t)bp[c * 3u + 1u] << 8) | ((int32_t)(int8_t)bp[c * 3u + 2u] << 16);
+                        mono += (float)v / 8388608.0f;
+                    }
                     mono /= (float)g_src_ch;
                 } else {
                     const int16_t *sp = (const int16_t *)data + (size_t)si * g_src_ch;

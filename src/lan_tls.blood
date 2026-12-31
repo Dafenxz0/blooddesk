@@ -6,8 +6,249 @@ namespace blooddesk.lan_tls
 
 priv const TLS_RECORD_CHUNK: u64 = 16_384
 
-/// Builds an ephemeral self-signed P-256 TLS 1.3 server with an IP SAN matching `lan_ip`.
-pub fn create_lan_tls_server(lan_ip: str) -> Option<tls.TlsServer> needs {
+priv fn der_push_len(mut out: std.bytes.Bytes, n: u64) {
+    if n < 128 {
+        out.push_byte(n.to_u8())
+    } else if n < 256 {
+        out.push_byte(0x81)
+        out.push_byte(n.to_u8())
+    } else {
+        out.push_byte(0x82)
+        out.push_byte(((n >> 8) & 0xff).to_u8())
+        out.push_byte((n & 0xff).to_u8())
+    }
+}
+
+priv fn der_push_tlv(mut out: std.bytes.Bytes, tag: u8, body: [u8]) {
+    out.push_byte(tag)
+    der_push_len(mut out, body.len)
+    if body.len > 0 { out.push_bytes(body) }
+}
+
+priv fn push_two_digits(mut buf: [u8; 15], at: u64, v: i64) {
+    buf[at] = ('0' + ((v / 10) % 10).to_u8())
+    buf[at + 1] = ('0' + (v % 10).to_u8())
+}
+
+// Howard Hinnant civil-from-days UTC/GeneralizedTime DER encoder (RFC 5280 §4.1.2.5).
+priv fn der_push_time(mut out: std.bytes.Bytes, ts: std.time.Timestamp) {
+    let secs = ts.ns / 1_000_000_000
+    let days = if secs >= 0 { secs / 86_400 } else { (secs - 86_399) / 86_400 }
+    let sod = secs - days * 86_400
+    let z = days + 719_468
+    let era = (if z >= 0 { z } else { z - 146_096 }) / 146_097
+    let doe = z - era * 146_097
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365
+    let y = yoe + era * 400
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let d = doy - (153 * mp + 2) / 5 + 1
+    let m = mp + (if mp < 10 { 3 } else { -9 })
+    let year = y + (if m <= 2 { 1 } else { 0 })
+    let hour = sod / 3600
+    let min = (sod % 3600) / 60
+    let sec = sod % 60
+    let utc = year >= 1950 && year < 2050
+    let buf: [u8; 15] = [0; 15]
+    let p: u64 = 0
+    if !utc {
+        push_two_digits(mut buf, 0, year / 100)
+        p = 2
+    }
+    push_two_digits(mut buf, p, year % 100)
+    push_two_digits(mut buf, p + 2, m)
+    push_two_digits(mut buf, p + 4, d)
+    push_two_digits(mut buf, p + 6, hour)
+    push_two_digits(mut buf, p + 8, min)
+    push_two_digits(mut buf, p + 10, sec)
+    buf[p + 12] = 'Z'
+    der_push_tlv(mut out, if utc { 0x17 } else { 0x18 }, buf[0..(p + 13)])
+}
+
+priv fn parse_ipv4_octets(s: str) -> Option<[u8; 4]> {
+    let parts = s.trim().split(".")
+    if parts.len() != 4 { return .None }
+    let out: [u8; 4] = [0; 4]
+    for i in 0..4 {
+        let p = parts[i]
+        if p.is_empty() || p.len() > 3 { return .None }
+        let v: u32 = 0
+        for j in 0..p.len() {
+            let c = p.byte(j)
+            if c < '0' || c > '9' { return .None }
+            v = v * 10 + (c - '0').to_u32()
+        }
+        if v > 255 { return .None }
+        out[i] = v.to_u8()
+    }
+    .Some(out)
+}
+
+priv fn push_unique_ip(mut list: Vec<[u8; 4]>, ip: [u8; 4]) {
+    for i in 0..list.len() {
+        let cur = list[i]
+        if cur[0] == ip[0] && cur[1] == ip[1] && cur[2] == ip[2] && cur[3] == ip[3] { return }
+    }
+    list.push(ip)
+}
+
+priv fn der_read_len(src: [u8], pos: u64) -> Option<(u64, u64)> {
+    if pos >= src.len { return .None }
+    let b0 = src[pos]
+    if b0 < 0x80 { return .Some((b0.to_u64(), pos + 1)) }
+    let nbytes = (b0 & 0x7f).to_u64()
+    if nbytes == 0 || nbytes > 4 || pos + 1 + nbytes > src.len { return .None }
+    let val: u64 = 0
+    for i in 0..nbytes {
+        val = (val << 8) | src[pos + 1 + i].to_u64()
+    }
+    .Some((val, pos + 1 + nbytes))
+}
+
+priv fn der_skip_elem(src: [u8], pos: u64) -> Option<u64> {
+    let (l, body_at) = der_read_len(src, pos + 1)?
+    if body_at + l > src.len { return .None }
+    .Some(body_at + l)
+}
+
+priv fn extract_ca_subject_and_ski(ca_der: [u8]) -> Option<(Vec<u8>, Vec<u8>)> {
+    let (_, cert_body) = der_read_len(ca_der, 1)?
+    let (tbs_len, tbs_body) = der_read_len(ca_der, cert_body + 1)?
+    let tbs_end = tbs_body + tbs_len
+    if tbs_end > ca_der.len { return .None }
+    let p = tbs_body
+    if p < tbs_end && ca_der[p] == 0xa0 { p = der_skip_elem(ca_der, p)? }
+    // Skip serial, sigAlg, issuer, validity -> reach subject (index 4).
+    for _ in 0..4 { p = der_skip_elem(ca_der, p)? }
+    let subj_end = der_skip_elem(ca_der, p)?
+    let subj_out: Vec<u8> = Vec.with_capacity<u8>(subj_end - p)
+    subj_out.push_bytes(ca_der[p..subj_end])
+    p = subj_end
+    // Skip SPKI to reach optional extensions [3].
+    p = der_skip_elem(ca_der, p)?
+    let ski_out: Vec<u8> = []
+    if p < tbs_end && ca_der[p] == 0xa3 {
+        let (_, wrap_b) = der_read_len(ca_der, p + 1)?
+        let (list_l, list_b) = der_read_len(ca_der, wrap_b + 1)?
+        let ep = list_b
+        let list_end = list_b + list_l
+        while ep < list_end && ep < tbs_end {
+            let (el, eb) = der_read_len(ca_der, ep + 1)?
+            let e_end = eb + el
+            let (ol, ob) = der_read_len(ca_der, eb + 1)?
+            let is_ski = ol == 3 && ca_der[ob] == 0x55 && ca_der[ob + 1] == 0x1d && ca_der[ob + 2] == 0x0e
+            if is_ski {
+                let fp = ob + ol
+                if fp < e_end && ca_der[fp] == 0x01 { fp = der_skip_elem(ca_der, fp)? }
+                let (_, oct_b) = der_read_len(ca_der, fp + 1)?
+                let (kid_l, kid_b) = der_read_len(ca_der, oct_b + 1)?
+                if kid_b + kid_l <= e_end {
+                    ski_out.push_bytes(ca_der[kid_b..(kid_b + kid_l)])
+                }
+                break
+            }
+            ep = e_end
+        }
+    }
+    .Some((move subj_out, move ski_out))
+}
+
+/// Builds an RFC 5280 P-256 leaf cert whose critical SAN lists every IPv4 in `ips` (signed by `ca_key`).
+pub fn build_multi_ip_leaf_p256(
+    ips: Vec<[u8; 4]>,
+    validity: tls.CertValidity,
+    ca_der: [u8],
+    ca_key: [u8; 32],
+    leaf_key: [u8; 32],
+    serial: [u8; 16],
+) -> Option<Vec<u8>> {
+    if ips.len() == 0 { return .None }
+    let (issuer_tlv, ca_ski) = extract_ca_subject_and_ski(ca_der)?
+
+    let sig_alg: [u8; 12] = [0x30, 0x0a, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02]
+    let ec_spki_hdr: [u8; 21] = [
+        0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01,
+        0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07,
+    ]
+    let pub_b = std.bytes.Bytes.with_capacity(65)
+    tls.p256_public(leaf_key, mut pub_b)
+    if pub_b.len() != 65 { return .None }
+
+    let val_b = std.bytes.Bytes.with_capacity(48)
+    der_push_time(mut val_b, validity.not_before)
+    der_push_time(mut val_b, validity.not_after)
+
+    let spki_inner = std.bytes.Bytes.with_capacity(96)
+    spki_inner.push_bytes(ec_spki_hdr)
+    let bit_pub = std.bytes.Bytes.with_capacity(66)
+    bit_pub.push_byte(0)
+    bit_pub.push_bytes(pub_b.view_of())
+    der_push_tlv(mut spki_inner, 0x03, bit_pub.view_of())
+
+    let exts = std.bytes.Bytes.with_capacity(160)
+    if ca_ski.len() > 0 {
+        let aki_seq = std.bytes.Bytes.with_capacity(ca_ski.len() + 4)
+        der_push_tlv(mut aki_seq, 0x80, ca_ski.view_of())
+        let aki_oct = std.bytes.Bytes.with_capacity(aki_seq.len() + 4)
+        der_push_tlv(mut aki_oct, 0x30, aki_seq.view_of())
+        let aki_ext = std.bytes.Bytes.with_capacity(aki_oct.len() + 12)
+        der_push_tlv(mut aki_ext, 0x06, [0x55, 0x1d, 0x23])
+        der_push_tlv(mut aki_ext, 0x04, aki_oct.view_of())
+        der_push_tlv(mut exts, 0x30, aki_ext.view_of())
+    }
+    // basicConstraints (critical, CA=FALSE)
+    exts.push_bytes([0x30, 0x0c, 0x06, 0x03, 0x55, 0x1d, 0x13, 0x01, 0x01, 0xff, 0x04, 0x02, 0x30, 0x00])
+    // keyUsage (critical, digitalSignature)
+    exts.push_bytes([0x30, 0x0e, 0x06, 0x03, 0x55, 0x1d, 0x0f, 0x01, 0x01, 0xff, 0x04, 0x04, 0x03, 0x02, 0x07, 0x80])
+    // extendedKeyUsage (serverAuth)
+    exts.push_bytes([0x30, 0x13, 0x06, 0x03, 0x55, 0x1d, 0x25, 0x04, 0x0c, 0x30, 0x0a, 0x06, 0x08, 0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01])
+    // Critical subjectAltName listing ALL IPv4 addresses (RFC 5280 iPAddress tag 0x87).
+    let san_seq = std.bytes.Bytes.with_capacity(ips.len() * 6)
+    for i in 0..ips.len() {
+        der_push_tlv(mut san_seq, 0x87, ips[i])
+    }
+    let san_oct = std.bytes.Bytes.with_capacity(san_seq.len() + 4)
+    der_push_tlv(mut san_oct, 0x30, san_seq.view_of())
+    let san_ext = std.bytes.Bytes.with_capacity(san_oct.len() + 16)
+    der_push_tlv(mut san_ext, 0x06, [0x55, 0x1d, 0x11])
+    san_ext.push_bytes([0x01, 0x01, 0xff])
+    der_push_tlv(mut san_ext, 0x04, san_oct.view_of())
+    der_push_tlv(mut exts, 0x30, san_ext.view_of())
+
+    let ext_seq = std.bytes.Bytes.with_capacity(exts.len() + 4)
+    der_push_tlv(mut ext_seq, 0x30, exts.view_of())
+
+    let tbs_body = std.bytes.Bytes.with_capacity(384 + ips.len() * 6)
+    tbs_body.push_bytes([0xa0, 0x03, 0x02, 0x01, 0x02]) // v3
+    der_push_tlv(mut tbs_body, 0x02, serial)
+    tbs_body.push_bytes(sig_alg)
+    tbs_body.push_bytes(issuer_tlv.view_of())
+    der_push_tlv(mut tbs_body, 0x30, val_b.view_of())
+    tbs_body.push_bytes([0x30, 0x00]) // empty subject -> critical SAN
+    der_push_tlv(mut tbs_body, 0x30, spki_inner.view_of())
+    der_push_tlv(mut tbs_body, 0xa3, ext_seq.view_of())
+
+    let tbs_der = std.bytes.Bytes.with_capacity(tbs_body.len() + 4)
+    der_push_tlv(mut tbs_der, 0x30, tbs_body.view_of())
+    let digest = std.crypto.sha256(tbs_der.view_of())
+    let sig_der = tls.ecdsa_p256_sign(ca_key, digest)
+
+    let sig_bits = std.bytes.Bytes.with_capacity(sig_der.len() + 1)
+    sig_bits.push_byte(0)
+    sig_bits.push_bytes(sig_der.view_of())
+
+    let cert_body = std.bytes.Bytes.with_capacity(tbs_der.len() + 12 + sig_bits.len() + 4)
+    cert_body.push_bytes(tbs_der.view_of())
+    cert_body.push_bytes(sig_alg)
+    der_push_tlv(mut cert_body, 0x03, sig_bits.view_of())
+
+    let cert_der = std.bytes.Bytes.with_capacity(cert_body.len() + 4)
+    der_push_tlv(mut cert_der, 0x30, cert_body.view_of())
+    .Some(cert_der.into_vec())
+}
+
+/// Builds an ephemeral self-signed P-256 TLS 1.3 server with IP SANs for every IPv4 in `san_ips` plus `127.0.0.1`.
+pub fn create_lan_tls_server_multi(san_ips: Vec<str>) -> Option<tls.TlsServer> needs {
     std.sys.Random,
     std.sys.Clock,
 } {
@@ -47,10 +288,17 @@ pub fn create_lan_tls_server(lan_ip: str) -> Option<tls.TlsServer> needs {
         .Err(_) => return .None
     }
 
-    let host_san = if lan_ip.is_empty() { "127.0.0.1" } else { lan_ip }
-    let leaf_der = match try tls.cert_leaf_p256(host_san, validity, ca_der.view_of(), ca_key, leaf_key, leaf_ser) {
-        .Ok(der) => move der
-        .Err(_) => return .None
+    let ip_list: Vec<[u8; 4]> = []
+    for i in 0..san_ips.len() {
+        if parse_ipv4_octets(san_ips[i]) is .Some(oct) {
+            push_unique_ip(mut ip_list, oct)
+        }
+    }
+    push_unique_ip(mut ip_list, [127, 0, 0, 1])
+
+    let leaf_der = match build_multi_ip_leaf_p256(ip_list, validity, ca_der.view_of(), ca_key, leaf_key, leaf_ser) {
+        .Some(der) => move der
+        .None => return .None
     }
     let srv_key = match try tls.ServerKey.p256(leaf_key) {
         .Ok(k) => move k
@@ -82,6 +330,16 @@ pub fn create_lan_tls_server(lan_ip: str) -> Option<tls.TlsServer> needs {
         .Ok(srv) => .Some(move srv)
         .Err(_) => .None
     }
+}
+
+/// Builds an ephemeral self-signed P-256 TLS 1.3 server with IP SANs matching `lan_ip` and `127.0.0.1`.
+pub fn create_lan_tls_server(lan_ip: str) -> Option<tls.TlsServer> needs {
+    std.sys.Random,
+    std.sys.Clock,
+} {
+    let ips: Vec<str> = []
+    if !lan_ip.is_empty() { ips.push(lan_ip.clone()) }
+    create_lan_tls_server_multi(ips)
 }
 
 /// Unified client connection supporting both plain TCP and pure-Blood TLS 1.3 on the same listener port.
@@ -446,6 +704,7 @@ priv fn step_http_stage(
     move conn: Conn,
     move req_buf: std.bytes.Bytes,
     deadline_ns: u64,
+    mut scratch: std.bytes.Bytes,
 ) -> PendingStep needs { std.sys.Net, std.sys.Clock } {
     if conn.tx_raw.len() > 0 {
         if !flush_nonblocking_tx(conn.fd, mut conn.tx_raw) {
@@ -454,15 +713,15 @@ priv fn step_http_stage(
         }
     }
     if find_hdr_end(req_buf.view_of()) is .None && req_buf.len() < 8192 {
-        let tmp = std.bytes.Bytes.with_capacity(4096)
+        scratch.clear()
         let rem = 8192 - req_buf.len()
         let want = if rem > 4096 { 4096 } else { rem }
-        match try conn.recv_upto(mut tmp, want) {
+        match try conn.recv_upto(mut scratch, want) {
             .Ok(0) => {
                 conn.close()
                 return .Closed
             }
-            .Ok(_) => { req_buf.push_bytes(tmp.view_of()) }
+            .Ok(_) => { req_buf.push_bytes(scratch.view_of()) }
             .Err(err) => {
                 if !(err.kind is .WouldBlock) {
                     conn.close()
@@ -473,6 +732,9 @@ priv fn step_http_stage(
     }
     match find_hdr_end(req_buf.view_of()) {
         .Some(hdr_len) => {
+            if conn.tx_raw.len() > 0 {
+                return .Wait { pending: .Http { conn: move conn, req_buf: move req_buf, deadline_ns } }
+            }
             let hdr_b = std.bytes.Bytes.with_capacity(hdr_len)
             hdr_b.push_bytes(req_buf.view_of()[0..hdr_len])
             let txt_opt: Option<str> = try { .Some(hdr_b.to_str()?) } catch { std.Malformed { .. } => .None }
@@ -497,20 +759,21 @@ priv fn step_tls_stage(
     move rx_raw: std.bytes.Bytes,
     move tx_raw: std.bytes.Bytes,
     deadline_ns: u64,
+    mut scratch: std.bytes.Bytes,
 ) -> PendingStep needs { std.sys.Net, std.sys.Clock } {
     if !flush_nonblocking_tx(fd, mut tx_raw) {
         let _ = hs.abort()
         std.sys.Net.close_quiet(move fd)
         return .Closed
     }
-    let tmp = std.bytes.Bytes.with_capacity(4096)
-    match try std.sys.Net.recv_upto(fd, mut tmp, 4096) {
+    scratch.clear()
+    match try std.sys.Net.recv_upto(fd, mut scratch, 4096) {
         .Ok(0) => {
             let _ = hs.abort()
             std.sys.Net.close_quiet(move fd)
             return .Closed
         }
-        .Ok(_) => { rx_raw.push_bytes(tmp.view_of()) }
+        .Ok(_) => { rx_raw.push_bytes(scratch.view_of()) }
         .Err(err) => {
             if !(err.kind is .WouldBlock) {
                 let _ = hs.abort()
@@ -542,7 +805,7 @@ priv fn step_tls_stage(
                 tx_raw: move tx_raw
                 peer_eof: false
             }
-            step_http_stage(move tls_conn, std.bytes.Bytes.with_capacity(4096), deadline_ns)
+            step_http_stage(move tls_conn, std.bytes.Bytes.with_capacity(4096), deadline_ns, mut scratch)
         }
         .Ok(.NeedMore { hs: next_hs }) => {
             if !flush_nonblocking_tx(fd, mut tx_raw) {
@@ -565,6 +828,7 @@ pub fn PendingConn.step_tls(
     move p: PendingConn,
     srv: tls.TlsServer,
     now_ns: u64,
+    mut scratch: std.bytes.Bytes,
 ) -> PendingStep needs { std.sys.Net, std.sys.Clock, std.sys.Random } {
     match move p {
         .Detect { fd, deadline_ns } => {
@@ -572,13 +836,15 @@ pub fn PendingConn.step_tls(
                 std.sys.Net.close_quiet(move fd)
                 return .Closed
             }
-            let first = std.bytes.Bytes.with_capacity(4096)
-            match try std.sys.Net.recv_upto(fd, mut first, 4096) {
+            scratch.clear()
+            match try std.sys.Net.recv_upto(fd, mut scratch, 4096) {
                 .Ok(0) => {
                     std.sys.Net.close_quiet(move fd)
                     .Closed
                 }
                 .Ok(_) => {
+                    let first = std.bytes.Bytes.with_capacity(scratch.len())
+                    first.push_bytes(scratch.view_of())
                     if first.byte(0) == 0x16 {
                         let rnd = std.sys.Random.bytes(32) catch {
                             std.os.Errno { .. } => {
@@ -589,9 +855,9 @@ pub fn PendingConn.step_tls(
                         let seed: [u8; 32] = [0; 32]
                         for i in 0..32 { seed[i] = rnd[i] }
                         let hs = srv.handshake(seed)
-                        step_tls_stage(move fd, move hs, move first, std.bytes.Bytes.with_capacity(4096), deadline_ns)
+                        step_tls_stage(move fd, move hs, move first, std.bytes.Bytes.with_capacity(4096), deadline_ns, mut scratch)
                     } else {
-                        step_http_stage(Conn.plain(move fd), move first, deadline_ns)
+                        step_http_stage(Conn.plain(move fd), move first, deadline_ns, mut scratch)
                     }
                 }
                 .Err(err) => {
@@ -610,14 +876,14 @@ pub fn PendingConn.step_tls(
                 std.sys.Net.close_quiet(move fd)
                 return .Closed
             }
-            step_tls_stage(move fd, move hs, move rx_raw, move tx_raw, deadline_ns)
+            step_tls_stage(move fd, move hs, move rx_raw, move tx_raw, deadline_ns, mut scratch)
         }
         .Http { conn, req_buf, deadline_ns } => {
             if now_ns >= deadline_ns {
                 conn.close()
                 return .Closed
             }
-            step_http_stage(move conn, move req_buf, deadline_ns)
+            step_http_stage(move conn, move req_buf, deadline_ns, mut scratch)
         }
     }
 }
@@ -626,6 +892,7 @@ pub fn PendingConn.step_tls(
 pub fn PendingConn.step_plain(
     move p: PendingConn,
     now_ns: u64,
+    mut scratch: std.bytes.Bytes,
 ) -> PendingStep needs { std.sys.Net, std.sys.Clock } {
     match move p {
         .Detect { fd, deadline_ns } => {
@@ -633,13 +900,17 @@ pub fn PendingConn.step_plain(
                 std.sys.Net.close_quiet(move fd)
                 return .Closed
             }
-            let first = std.bytes.Bytes.with_capacity(4096)
-            match try std.sys.Net.recv_upto(fd, mut first, 4096) {
+            scratch.clear()
+            match try std.sys.Net.recv_upto(fd, mut scratch, 4096) {
                 .Ok(0) => {
                     std.sys.Net.close_quiet(move fd)
                     .Closed
                 }
-                .Ok(_) => step_http_stage(Conn.plain(move fd), move first, deadline_ns)
+                .Ok(_) => {
+                    let first = std.bytes.Bytes.with_capacity(scratch.len())
+                    first.push_bytes(scratch.view_of())
+                    step_http_stage(Conn.plain(move fd), move first, deadline_ns, mut scratch)
+                }
                 .Err(err) => {
                     if err.kind is .WouldBlock {
                         .Wait { pending: .Detect { fd: move fd, deadline_ns } }
@@ -660,7 +931,7 @@ pub fn PendingConn.step_plain(
                 conn.close()
                 return .Closed
             }
-            step_http_stage(move conn, move req_buf, deadline_ns)
+            step_http_stage(move conn, move req_buf, deadline_ns, mut scratch)
         }
     }
 }
