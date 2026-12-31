@@ -2372,6 +2372,9 @@ int32_t bd_service_manage(int32_t action) {
     return -1;
 }
 
+// 1 when this host is a Mac: its shortcuts use Command where Windows and Linux use Ctrl.
+int32_t bd_host_is_mac(void) { return 0; }
+
 // Enables UTF-8 + 24-bit ANSI VT100 styling & sets custom terminal window title when attached to a real console TTY.
 // Returns 1 on interactive TTY, 0 when redirected/piped (keeps --json & scripts 100% clean plain text).
 int32_t bd_term_init(void) {

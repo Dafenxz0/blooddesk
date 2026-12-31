@@ -2168,6 +2168,9 @@ int32_t bd_service_manage(int32_t action) {
 int32_t bd_service_run(void) { return -1; }
 int32_t bd_send_sas(void) { return -1; }
 
+// 1 when this host is a Mac: its shortcuts use Command where Windows and Linux use Ctrl.
+int32_t bd_host_is_mac(void) { return 0; }
+
 int32_t bd_term_init(void) {
     if (!isatty(STDOUT_FILENO)) return 0;
     if (getenv("NO_COLOR") != NULL) return 0;

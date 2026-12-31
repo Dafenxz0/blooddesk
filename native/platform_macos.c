@@ -1556,6 +1556,9 @@ void bd_win_trim_memory(void) {}
 int32_t bd_service_manage(int32_t action) { (void)action; return -1; }
 int32_t bd_service_run(void) { return -1; }
 int32_t bd_send_sas(void) { return -1; }
+// 1 when this host is a Mac: its shortcuts use Command where Windows and Linux use Ctrl.
+int32_t bd_host_is_mac(void) { return 1; }
+
 int32_t bd_term_init(void) {
     bd_mac_watch_parent();
     if (!isatty(STDOUT_FILENO)) return 0;
