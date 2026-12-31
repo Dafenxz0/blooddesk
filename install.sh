@@ -72,6 +72,11 @@ else
   URL="$REPO/releases/latest/download/$ASSET"
 fi
 
+# The suggested PATH must still work after changing directory.
+case "$INSTALL_DIR" in
+  /*) ;;
+  *) INSTALL_DIR="$PWD/$INSTALL_DIR" ;;
+esac
 mkdir -p "$INSTALL_DIR"
 TMP="$INSTALL_DIR/.$ASSET.tmp.$$"
 trap 'rm -f "$TMP"' EXIT
