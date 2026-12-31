@@ -273,7 +273,7 @@ public final class RadialMenuView extends View {
         cy = h * 0.5f;
         float minDim = Math.min(w, h);
         float d = getResources().getDisplayMetrics().density;
-        outerR = Math.min(minDim * 0.44f, 178f * d);
+        outerR = Math.min(Math.min(minDim * 0.44f, Math.max(96f * d, (h - 76f * d) * 0.5f)), 178f * d);
         innerR = outerR * 0.29f;
         numRingR = innerR + (outerR - innerR) * 0.24f;
         outerOval.set(cx - outerR, cy - outerR, cx + outerR, cy + outerR);
@@ -458,7 +458,7 @@ public final class RadialMenuView extends View {
             float tw = pillTextPaint.measureText(header);
             float pw = tw + 26f * d, ph = 26f * d;
             float py = cy - outerR - 36f * d;
-            if (py < 12f * d) py = 12f * d;
+            if (py < 6f * d) py = 6f * d;
             tmpRect.set(cx - pw * 0.5f, py, cx + pw * 0.5f, py + ph);
             c.drawRoundRect(tmpRect, ph * 0.5f, ph * 0.5f, pillBgPaint);
             c.drawRoundRect(tmpRect, ph * 0.5f, ph * 0.5f, pillStrokePaint);

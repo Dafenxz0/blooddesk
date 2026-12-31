@@ -10,6 +10,7 @@ import android.content.Intent;
 import android.content.pm.ActivityInfo;
 import android.content.pm.PackageManager;
 import android.content.res.ColorStateList;
+import android.content.res.Configuration;
 import android.database.Cursor;
 import android.graphics.Color;
 import android.graphics.Typeface;
@@ -31,6 +32,7 @@ import android.text.Editable;
 import android.text.InputType;
 import android.text.TextWatcher;
 import android.util.TypedValue;
+import android.view.DisplayCutout;
 import android.view.Gravity;
 import android.view.HapticFeedbackConstants;
 import android.view.KeyEvent;
@@ -153,9 +155,11 @@ public final class MainActivity extends Activity implements BdkClient.Listener,
     private String availApkUrl = "";
     private boolean updatingApk = false;
 
-    // Safe system bar insets cached for 9:16 portrait notch + gesture pill clearance
+    // Safe system bar / display cutout insets updated on rotation & immersive transitions
     private int insetTopPx = 0;
     private int insetBottomPx = 0;
+    private int insetLeftPx = 0;
+    private int insetRightPx = 0;
 
     // Immersive Remote Session views (100% fullscreen, CS:GO Radial Wheel + WoW GamePad)
     private RemoteSurfaceView surfaceView;
@@ -216,8 +220,21 @@ public final class MainActivity extends Activity implements BdkClient.Listener,
             int bot = insets.getSystemWindowInsetBottom();
             int left = insets.getSystemWindowInsetLeft();
             int right = insets.getSystemWindowInsetRight();
-            if (top > 0) insetTopPx = top;
-            if (bot > 0 && bot < dp(100)) insetBottomPx = bot;
+            int cutTop = 0, cutBot = 0, cutLeft = 0, cutRight = 0;
+            if (Build.VERSION.SDK_INT >= 28) {
+                DisplayCutout dc = insets.getDisplayCutout();
+                if (dc != null) {
+                    cutTop = dc.getSafeInsetTop();
+                    cutBot = dc.getSafeInsetBottom();
+                    cutLeft = dc.getSafeInsetLeft();
+                    cutRight = dc.getSafeInsetRight();
+                }
+            }
+            // Refresh all edges (incl. 0 in landscape) so portrait notch insets never stay stale.
+            insetTopPx = Math.max(top, cutTop);
+            insetBottomPx = (bot > 0 && bot < dp(100)) ? Math.max(bot, cutBot) : cutBot;
+            insetLeftPx = Math.max(left, cutLeft);
+            insetRightPx = Math.max(right, cutRight);
 
             boolean inSession = sessionScreen != null && sessionScreen.getVisibility() == View.VISIBLE;
             if (inSession) {
@@ -326,10 +343,16 @@ public final class MainActivity extends Activity implements BdkClient.Listener,
         if (telemetryPill != null) {
             FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) telemetryPill.getLayoutParams();
             int safeTop = Math.max(dp(10), insetTopPx + dp(4));
-            if (lp.topMargin != safeTop) {
+            int safeRight = Math.max(dp(12), insetRightPx + dp(6));
+            if (lp.topMargin != safeTop || lp.rightMargin != safeRight) {
                 lp.topMargin = safeTop;
+                lp.rightMargin = safeRight;
                 telemetryPill.setLayoutParams(lp);
             }
+        }
+        if (bloodOrb != null) {
+            // Re-clamp on inset-only changes too (e.g. 180-deg landscape flip moving the cutout side).
+            bloodOrb.post(() -> moveOrbTo(bloodOrb.getTranslationX(), bloodOrb.getTranslationY()));
         }
     }
 
@@ -840,7 +863,12 @@ public final class MainActivity extends Activity implements BdkClient.Listener,
         root.addView(bloodOrb, orbLp);
         // Rotation and split screen keep the dragged distance but change the size around it.
         root.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> {
-            if (r - l != or - ol || b - t != ob - ot) v.post(() -> moveOrbTo(bloodOrb.getTranslationX(), bloodOrb.getTranslationY()));
+            if (r - l != or - ol || b - t != ob - ot) {
+                v.post(() -> {
+                    moveOrbTo(bloodOrb.getTranslationX(), bloodOrb.getTranslationY());
+                    wakeBloodOrb();
+                });
+            }
         });
 
         // 7. CS:GO-Style 6-Wedge Radial Command Wheel (full-screen overlay when active)
@@ -859,14 +887,17 @@ public final class MainActivity extends Activity implements BdkClient.Listener,
         uiHandler.postDelayed(dimOrbTask, 2600L);
     }
 
-    /** Moves the menu button by a distance from its normal place, keeping all of it inside its parent. */
+    /** Moves the menu button by a distance from its normal place, keeping all of it inside safe bounds. */
     private void moveOrbTo(float tx, float ty) {
         View parent = (View) bloodOrb.getParent();
-        if (parent == null || parent.getWidth() == 0 || bloodOrb.getWidth() == 0) return;
-        float maxX = Math.max(0, parent.getWidth() - bloodOrb.getWidth());
-        float maxY = Math.max(0, parent.getHeight() - bloodOrb.getHeight());
-        bloodOrb.setTranslationX(Math.max(0f, Math.min(maxX, bloodOrb.getLeft() + tx)) - bloodOrb.getLeft());
-        bloodOrb.setTranslationY(Math.max(0f, Math.min(maxY, bloodOrb.getTop() + ty)) - bloodOrb.getTop());
+        if (parent == null || parent.getWidth() == 0 || parent.getHeight() == 0
+                || bloodOrb.getWidth() == 0 || bloodOrb.getHeight() == 0) return;
+        float minX = Math.min(insetLeftPx, Math.max(0, parent.getWidth() - bloodOrb.getWidth()));
+        float minY = Math.min(insetTopPx, Math.max(0, parent.getHeight() - bloodOrb.getHeight()));
+        float maxX = Math.max(minX, parent.getWidth() - insetRightPx - bloodOrb.getWidth());
+        float maxY = Math.max(minY, parent.getHeight() - insetBottomPx - bloodOrb.getHeight());
+        bloodOrb.setTranslationX(Math.max(minX, Math.min(maxX, bloodOrb.getLeft() + tx)) - bloodOrb.getLeft());
+        bloodOrb.setTranslationY(Math.max(minY, Math.min(maxY, bloodOrb.getTop() + ty)) - bloodOrb.getTop());
     }
 
     private void installOrbTouchHandler(final View orb) {
@@ -1030,6 +1061,7 @@ public final class MainActivity extends Activity implements BdkClient.Listener,
             announce(prefs.touchMode ? I18n.t("Táctil", "Touch") : I18n.t("Ratón", "Mouse"));
         } else if ("ROTATE".equals(id)) {
             toggleOrientation();
+            wakeBloodOrb();
         } else if ("TOGGLE_AUDIO".equals(id)) {
             audioEnabled = !audioEnabled;
             if (!audioEnabled) stopAudioTrack();
@@ -1779,8 +1811,8 @@ public final class MainActivity extends Activity implements BdkClient.Listener,
     }
 
     private void toggleOrientation() {
-        int cur = getRequestedOrientation();
-        setRequestedOrientation(cur == ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
+        boolean isLand = getResources().getConfiguration().orientation == Configuration.ORIENTATION_LANDSCAPE;
+        setRequestedOrientation(isLand
                 ? ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
                 : ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE);
     }
