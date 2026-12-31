@@ -10,6 +10,8 @@
 #include <stdint.h>
 #include <stddef.h>
 #include <string.h>
+#include <stdlib.h>
+#include <math.h>
 
 static const GUID BD_CLSID_MMDeviceEnumerator =
     { 0xBCDE0395, 0xE52F, 0x467C, { 0x8E, 0x3D, 0xC4, 0x57, 0x92, 0x91, 0x69, 0x2E } };
@@ -33,6 +35,87 @@ static uint16_t             g_src_ch   = 2;
 static int                  g_src_float = 1;
 static int                  g_adpcm_pred = 0;
 static int                  g_adpcm_idx  = 0;
+static int16_t              g_pcm_left   = 0; // sample left over when a packet would end on half a byte
+static int                  g_pcm_left_n = 0;
+
+// Reduces the captured rate to 24 kHz. A low-pass FIR (Hann-windowed sinc, about 10.8 kHz) removes what 24 kHz
+// cannot carry, which would otherwise come back as false lower tones. The history and position carry over
+// between WASAPI buffers, so their joins are inaudible and no sample is dropped at 44.1 kHz.
+#define RS_OUT_RATE   24000u
+#define RS_MAX_HALF   160u
+#define RS_MAX_PHASES 160u
+#define RS_MAX_TAPS   (2u * RS_MAX_HALF + 1u)
+
+static float   *g_rs_fir    = NULL; // phases x taps, newest source sample first
+static uint32_t g_rs_rate   = 0;
+static uint32_t g_rs_taps   = 0;
+static uint32_t g_rs_phases = 0;
+static uint32_t g_rs_acc    = 0;    // progress towards the next output sample, 0..rate
+static uint32_t g_rs_pos    = 0;
+static float    g_rs_hist[2u * RS_MAX_TAPS]; // each sample is stored twice, so a full window is always contiguous
+
+static void rs_free(void) {
+    free(g_rs_fir);
+    g_rs_fir = NULL;
+}
+
+static int rs_init(uint32_t rate) {
+    rs_free();
+    if (rate == 0) return -1;
+    uint32_t a = rate, b = RS_OUT_RATE;
+    while (b) { uint32_t t = a % b; a = b; b = t; }
+    uint32_t phases = RS_OUT_RATE / a;
+    if (phases > RS_MAX_PHASES) phases = RS_MAX_PHASES;
+    double ratio = rate > RS_OUT_RATE ? (double)rate / (double)RS_OUT_RATE : 1.0;
+    uint32_t half = (uint32_t)(16.0 * ratio + 0.5);
+    if (half > RS_MAX_HALF) half = RS_MAX_HALF;
+    uint32_t taps = 2u * half + 1u;
+    g_rs_fir = (float *)malloc((size_t)phases * taps * sizeof(float));
+    if (!g_rs_fir) return -1;
+
+    const double pi = 3.14159265358979323846;
+    double cut = 0.9 / ratio; // relative to half the source rate
+    for (uint32_t p = 0; p < phases; p++) {
+        double sum = 0.0;
+        float *h = g_rs_fir + (size_t)p * taps;
+        for (uint32_t k = 0; k < taps; k++) {
+            double t = (double)k - (double)half - (double)p / (double)phases;
+            double x = pi * cut * t;
+            double w = cos(pi * t / (2.0 * ((double)half + 1.0)));
+            double v = (fabs(x) < 1e-9 ? 1.0 : sin(x) / x) * w * w;
+            h[k] = (float)v;
+            sum += v;
+        }
+        for (uint32_t k = 0; k < taps; k++) h[k] = (float)((double)h[k] / sum);
+    }
+    g_rs_rate = rate;
+    g_rs_taps = taps;
+    g_rs_phases = phases;
+    g_rs_acc = 0;
+    g_rs_pos = 0;
+    memset(g_rs_hist, 0, sizeof(g_rs_hist));
+    return 0;
+}
+
+// Feeds one mono source sample; writes the 24 kHz samples it completes to `out` and returns how many (at most `cap`).
+static size_t rs_push(float mono, float *out, size_t cap) {
+    g_rs_pos = (g_rs_pos == 0 ? g_rs_taps : g_rs_pos) - 1u;
+    g_rs_hist[g_rs_pos] = mono;
+    g_rs_hist[g_rs_pos + g_rs_taps] = mono;
+    size_t n = 0;
+    g_rs_acc += RS_OUT_RATE;
+    while (g_rs_acc >= g_rs_rate) {
+        g_rs_acc -= g_rs_rate;
+        // The output falls acc/24000 of a source sample before the newest one.
+        uint32_t p = (uint32_t)(((uint64_t)g_rs_acc * g_rs_phases) / RS_OUT_RATE) % g_rs_phases;
+        const float *h = g_rs_fir + (size_t)p * g_rs_taps;
+        const float *x = g_rs_hist + g_rs_pos;
+        float acc = 0.0f;
+        for (uint32_t k = 0; k < g_rs_taps; k++) acc += h[k] * x[k];
+        if (n < cap) out[n++] = acc;
+    }
+    return n;
+}
 
 static const int IMA_STEP[89] = {
     7,8,9,10,11,12,13,14,16,17,19,21,23,25,28,31,34,37,41,45,50,55,60,66,73,80,88,97,107,118,
@@ -71,7 +154,9 @@ void bd_audio_stop(void) {
     if (g_ac)   { IAudioClient_Release(g_ac); g_ac = NULL; }
     if (g_dev)  { IMMDevice_Release(g_dev); g_dev = NULL; }
     if (g_enum) { IMMDeviceEnumerator_Release(g_enum); g_enum = NULL; }
+    rs_free();
     g_aud_running = 0;
+    g_pcm_left_n = 0;
     g_adpcm_pred = 0;
     g_adpcm_idx = 0;
 }
@@ -102,6 +187,8 @@ int32_t bd_audio_start(void) {
         g_src_float = (memcmp(&ex->SubFormat, &BD_KSDATAFORMAT_SUBTYPE_IEEE_FLOAT, sizeof(GUID)) == 0);
     }
 
+    if (rs_init(g_src_rate) != 0) { CoTaskMemFree(wfx); bd_audio_stop(); return -8; }
+
     // 40 ms ring buffer in loopback mode (zero microphone permissions needed — system audio only!).
     hr = IAudioClient_Initialize(g_ac, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK,
         400000LL, 0, wfx, NULL);
@@ -129,6 +216,7 @@ int32_t bd_audio_read_adpcm(uint8_t *out, size_t out_cap) {
     int16_t pcm24[2048];
     size_t pcm_n = 0;
     int non_silent = 0;
+    if (g_pcm_left_n) { pcm24[pcm_n++] = g_pcm_left; g_pcm_left_n = 0; }
 
     UINT32 pkt_len = 0;
     while (SUCCEEDED(IAudioCaptureClient_GetNextPacketSize(g_cap, &pkt_len)) && pkt_len > 0) {
@@ -139,11 +227,8 @@ int32_t bd_audio_read_adpcm(uint8_t *out, size_t out_cap) {
         if (FAILED(hr)) break;
 
         if (!(flags & AUDCLNT_BUFFERFLAGS_SILENT) && data && frames > 0) {
-            // Resample from g_src_rate (typically 48 kHz -> 2:1) down to 24 kHz mono.
-            uint32_t out_frames = (uint32_t)(((uint64_t)frames * 24000ull) / (uint64_t)g_src_rate);
-            for (uint32_t i = 0; i < out_frames && pcm_n < 2048u; i++) {
-                uint32_t si = (uint32_t)(((uint64_t)i * (uint64_t)g_src_rate) / 24000ull);
-                if (si >= frames) si = frames - 1u;
+            // Mix to mono and resample from g_src_rate (typically 48 kHz) down to 24 kHz.
+            for (uint32_t si = 0; si < frames; si++) {
                 float mono = 0.0f;
                 if (g_src_float) {
                     const float *fp = (const float *)data + (size_t)si * g_src_ch;
@@ -154,17 +239,24 @@ int32_t bd_audio_read_adpcm(uint8_t *out, size_t out_cap) {
                     for (uint16_t c = 0; c < g_src_ch; c++) mono += (float)sp[c] / 32768.0f;
                     mono /= (float)g_src_ch;
                 }
-                if (mono > 0.999f) mono = 0.999f;
-                if (mono < -0.999f) mono = -0.999f;
-                int16_t s16 = (int16_t)(mono * 32767.0f);
-                if (s16 > 40 || s16 < -40) non_silent = 1;
-                pcm24[pcm_n++] = s16;
+                float low[8];
+                size_t low_n = rs_push(mono, low, 8u);
+                for (size_t k = 0; k < low_n && pcm_n < 2048u; k++) {
+                    float v = low[k];
+                    if (v > 0.999f) v = 0.999f;
+                    if (v < -0.999f) v = -0.999f;
+                    int16_t s16 = (int16_t)(v * 32767.0f);
+                    if (s16 > 40 || s16 < -40) non_silent = 1;
+                    pcm24[pcm_n++] = s16;
+                }
             }
         }
         IAudioCaptureClient_ReleaseBuffer(g_cap, frames);
         if (pcm_n >= 960u) break; // ~40 ms max per packet
     }
 
+    // Viewers play both halves of every byte, so an odd last sample waits for the next packet.
+    if (pcm_n & 1u) { g_pcm_left = pcm24[--pcm_n]; g_pcm_left_n = 1; }
     if (pcm_n < 4u || !non_silent) return 0;
 
     size_t nib_bytes = (pcm_n + 1u) / 2u;
