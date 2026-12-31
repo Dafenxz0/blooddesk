@@ -1577,11 +1577,12 @@ static uint16_t bdk_crc16_ccitt(const uint8_t *data, size_t len) {
 
 static int decode_lan20_code(const char *compact, char *out_host, size_t host_cap, uint16_t *out_port, uint32_t *out_pin) {
     uint8_t raw[12] = {0};
-    int acc = 0, bits = 0, out_i = 0;
+    uint32_t acc = 0;
+    int bits = 0, out_i = 0;
     for (int i = 0; i < 20; i++) {
         int v = b32_val(compact[i]);
         if (v < 0) return 0;
-        acc = (acc << 5) | v;
+        acc = (acc << 5) | (uint32_t)v;
         bits += 5;
         if (bits >= 8 && out_i < 12) {
             bits -= 8;
@@ -1592,9 +1593,45 @@ static int decode_lan20_code(const char *compact, char *out_host, size_t host_ca
     if (bdk_crc16_ccitt(raw, 10) != want) return 0;
     uint16_t port = (uint16_t)(((uint16_t)raw[4] << 8) | raw[5]);
     uint32_t pin = ((uint32_t)raw[6] << 24) | ((uint32_t)raw[7] << 16) | ((uint32_t)raw[8] << 8) | raw[9];
-    if (port == 0 || pin > 999999u) return 0;
+    if (port == 0 || pin > 999999999u) return 0; // older hosts accept PINs of up to 9 digits
     snprintf(out_host, host_cap, "%u.%u.%u.%u", raw[0], raw[1], raw[2], raw[3]);
     *out_port = port;
+    *out_pin = pin;
+    return 1;
+}
+
+// Decodes a WAN pairing code ("W..."): mode bit, 6-bit length, 20-bit PIN, host name, 10-bit CRC (see
+// format_wan_pair_code in src/qr.blood). Returns 0 for anything else, such as a computer name starting with W.
+static int decode_wan_code(const char *compact, int cn, char *out_host, size_t host_cap, uint32_t *out_pin) {
+    if (cn <= 8 || compact[0] != 'W') return 0;
+    uint8_t bits[640] = {0};
+    int nb = 0;
+    for (int i = 1; i < cn && nb + 5 <= 640; i++) {
+        int v = b32_val(compact[i]);
+        if (v < 0) return 0;
+        for (int b = 4; b >= 0; b--) bits[nb++] = (uint8_t)((v >> b) & 1);
+    }
+    if (nb < 37) return 0;
+    int mode = bits[0], tlen = 0;
+    for (int i = 0; i < 6; i++) tlen = (tlen << 1) | bits[1 + i];
+    uint32_t pin = 0;
+    for (int i = 0; i < 20; i++) pin = (pin << 1) | bits[7 + i];
+    int width = mode ? 8 : 5, pos = 27, end = pos + tlen * width;
+    if (tlen <= 0 || pin > 999999u || end + 10 > nb) return 0;
+    uint8_t packed[80] = {0};
+    for (int i = 0; i < end; i++) packed[i >> 3] |= (uint8_t)(bits[i] << (7 - (i & 7)));
+    uint32_t got = 0;
+    for (int i = 0; i < 10; i++) got = (got << 1) | bits[end + i];
+    if (got != (bdk_crc16_ccitt(packed, (size_t)(end + 7) / 8u) & 0x03FFu)) return 0;
+    char name[64] = {0};
+    for (int i = 0; i < tlen; i++) {
+        int v = 0;
+        for (int b = 0; b < width; b++) v = (v << 1) | bits[pos++];
+        if (mode ? (v <= 0x20 || v >= 0x7F) : (v > 26)) return 0;
+        name[i] = mode ? (char)v : (v == 26 ? '-' : (char)('a' + v));
+    }
+    // The code leaves out ".trycloudflare.com"; a name without a dot gets it back.
+    snprintf(out_host, host_cap, "%s%s", name, strchr(name, '.') || strchr(name, ':') ? "" : ".trycloudflare.com");
     *out_pin = pin;
     return 1;
 }
@@ -1614,13 +1651,14 @@ static void open_remote_target(const char *raw_in) {
         _strnicmp(p, "blooddesk://", 12) == 0) {
         snprintf(url, sizeof(url), "%s", p);
     } else if (_strnicmp(p, "bdk@", 4) == 0) {
-        char *hash = strchr(p + 4, '#');
-        if (hash) {
-            *hash = '\0';
-            const char *host = p + 4, *pin = hash + 1;
-            if (strchr(host, '.')) snprintf(url, sizeof(url), "https://%s/#pin=%s", host, pin);
-            else snprintf(url, sizeof(url), "https://%s.trycloudflare.com/#pin=%s", host, pin);
-        }
+        // Copy the name out: `p` goes to the recent list below and must keep its PIN.
+        // Entries saved by older versions have lost it; those still open and only miss the PIN.
+        const char *hash = strchr(p + 4, '#');
+        char host[256];
+        int hlen = hash ? (int)(hash - (p + 4)) : (int)strlen(p + 4);
+        snprintf(host, sizeof(host), "%.*s", hlen, p + 4);
+        snprintf(url, sizeof(url), "https://%s%s/%s%s", host, strchr(host, '.') ? "" : ".trycloudflare.com",
+            hash ? "#pin=" : "", hash ? hash + 1 : "");
     } else {
         char clean[128];
         int cn = 0;
@@ -1628,19 +1666,22 @@ static void open_remote_target(const char *raw_in) {
             if (p[i] != ' ' && p[i] != '-') clean[cn++] = (p[i] >= 'a' && p[i] <= 'z') ? (char)(p[i] - 32) : p[i];
         }
         clean[cn] = '\0';
-        if (cn == 12 && !strchr(p, '.') && !strchr(p, ':')) {
+        const char *c12 = (cn == 15 && strncmp(clean, "BDK", 3) == 0) ? (clean + 3) : clean;
+        if ((cn == 12 || c12 != clean) && !strchr(p, '.') && !strchr(p, ':')) {
             uint64_t v60 = 0;
             int ok = 1;
             for (int i = 0; i < 12; i++) {
-                int v = b32_val(clean[i]);
+                int v = b32_val(c12[i]);
                 if (v < 0) { ok = 0; break; }
                 v60 = (v60 << 5) | (uint64_t)v;
             }
-            if (ok) {
+            uint32_t pin12 = (uint32_t)((v60 >> 8) & 0xFFFFFu);
+            uint8_t chk[7] = { (uint8_t)(v60 >> 52), (uint8_t)(v60 >> 44), (uint8_t)(v60 >> 36), (uint8_t)(v60 >> 28),
+                               (uint8_t)(pin12 >> 16), (uint8_t)(pin12 >> 8), (uint8_t)pin12 };
+            // The CRC-8 and PIN range tell a code from a 12-letter computer name such as "workstation1".
+            if (ok && pin12 <= 999999u && (bdk_crc16_ccitt(chk, 7) & 0xFFu) == (uint32_t)(v60 & 0xFFu)) {
                 snprintf(url, sizeof(url), "http://%u.%u.%u.%u:21118/#pin=%06u",
-                    (uint32_t)((v60 >> 52) & 0xFFu), (uint32_t)((v60 >> 44) & 0xFFu),
-                    (uint32_t)((v60 >> 36) & 0xFFu), (uint32_t)((v60 >> 28) & 0xFFu),
-                    (uint32_t)((v60 >> 8) & 0xFFFFFu));
+                    (unsigned)chk[0], (unsigned)chk[1], (unsigned)chk[2], (unsigned)chk[3], (unsigned)pin12);
             }
         } else if ((cn == 20 || (cn == 23 && strncmp(clean, "BDK", 3) == 0)) && !strchr(p, '.') && !strchr(p, ':')) {
             const char *c20 = (cn == 23) ? (clean + 3) : clean;
@@ -1648,37 +1689,12 @@ static void open_remote_target(const char *raw_in) {
             if (decode_lan20_code(c20, h20, sizeof(h20), &p20, &pin20)) {
                 snprintf(url, sizeof(url), "http://%s:%u/#pin=%06u", h20, (unsigned)p20, pin20);
             }
-        } else if (cn > 8 && clean[0] == 'W' && !strchr(p, '.') && !strchr(p, ':')) {
-            uint8_t bits[640];
-            int nb = 0, ok = 1;
-            for (int i = 1; i < cn && nb + 5 <= 640; i++) {
-                int v = b32_val(clean[i]);
-                if (v < 0) { ok = 0; break; }
-                for (int b = 4; b >= 0; b--) bits[nb++] = (uint8_t)((v >> b) & 1);
-            }
-            if (ok && nb >= 37) {
-                int mode = bits[0], tlen = 0;
-                for (int i = 0; i < 6; i++) tlen = (tlen << 1) | bits[1 + i];
-                uint32_t pin = 0;
-                for (int i = 0; i < 20; i++) pin = (pin << 1) | bits[7 + i];
-                int pos = 27;
-                char host[96] = {0};
-                if (mode == 0 && pos + tlen * 5 <= nb && tlen < 80) {
-                    for (int i = 0; i < tlen; i++) {
-                        int v = 0;
-                        for (int b = 0; b < 5; b++) v = (v << 1) | bits[pos++];
-                        host[i] = (v == 26) ? '-' : (char)('a' + v);
-                    }
-                    snprintf(url, sizeof(url), "https://%s.trycloudflare.com/#pin=%06u", host, pin);
-                } else if (mode == 1 && pos + tlen * 8 <= nb && tlen < 80) {
-                    for (int i = 0; i < tlen; i++) {
-                        int v = 0;
-                        for (int b = 0; b < 8; b++) v = (v << 1) | bits[pos++];
-                        host[i] = (char)v;
-                    }
-                    snprintf(url, sizeof(url), "https://%s/#pin=%06u", host, pin);
-                }
-            }
+        }
+        // A WAN code can also be 12 or 20 characters long, so it is tried whenever the LAN readers did not match.
+        char wan_host[96]; uint32_t wan_pin = 0;
+        if (!url[0] && !strchr(p, '.') && !strchr(p, ':') &&
+            decode_wan_code(clean, cn, wan_host, sizeof(wan_host), &wan_pin)) {
+            snprintf(url, sizeof(url), "https://%s/#pin=%06u", wan_host, (unsigned)wan_pin);
         }
         if (!url[0]) {
             if (strchr(p, ':')) snprintf(url, sizeof(url), "http://%s", p);
