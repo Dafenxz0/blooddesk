@@ -834,7 +834,8 @@ public final class RemoteSurfaceView extends FrameLayout implements TextureView.
                     mainHandler.removeCallbacks(longPressTask);
                     if (!touchMode) {
                         snapCursorIntoViewIfOffscreen();
-                    } else if (sink.isControlEnabled()) {
+                    } else if (!longPressed && sink.isControlEnabled()) {
+                        // After a long press the finger only moves the pointer: a left drag would close the menu it opened.
                         touchDirectDragging = true;
                         sink.onMouseButton(0, true);
                     }
