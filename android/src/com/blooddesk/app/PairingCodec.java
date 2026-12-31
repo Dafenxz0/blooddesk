@@ -75,7 +75,8 @@ public final class PairingCodec {
             if (slash <= 0 || slash >= path.length() - 1) return null;
             String hostPort = path.substring(0, slash).trim();
             String pin = path.substring(slash + 1).trim();
-            return buildWanParsed(hostPort, pin, deviceId, s, false);
+            // The host omits .trycloudflare.com in compact WAN QR links only for bare slugs.
+            return buildWanParsed(hostPort, pin, deviceId, s, hostPort.indexOf(':') < 0);
         }
 
         // 3. Direct HTTPS / WSS URL with #PIN or ?pin=PIN

@@ -177,6 +177,11 @@ public final class BdkSelfTest {
         PairingCodec.Parsed wan1 = PairingCodec.parseAny("BDK@swift-crimson-tile#534242");
         assertTrue(wan1 != null && wan1.tls && wan1.port == 443
                 && "swift-crimson-tile.trycloudflare.com".equals(wan1.host) && "534242".equals(wan1.pin), "WAN short code");
+        PairingCodec.Parsed quick = PairingCodec.parseAny("blooddesk://w/rapid-crimson-tile/534242");
+        assertTrue(quick != null && quick.tls && quick.port == 443 && "534242".equals(quick.pin)
+                && "rapid-crimson-tile.trycloudflare.com".equals(quick.host), "compact WAN QR slug");
+        PairingCodec.Parsed local = PairingCodec.parseAny("blooddesk://w/desk:8443/534242");
+        assertTrue(local != null && "desk".equals(local.host) && local.port == 8443, "explicit WAN port");
         PairingCodec.Parsed wan2 = PairingCodec.parseAny("blooddesk://w/desk.example.com:8443/987654?id=618286199");
         assertTrue(wan2 != null && wan2.tls && wan2.port == 8443
                 && "desk.example.com".equals(wan2.host) && "987654".equals(wan2.pin)
