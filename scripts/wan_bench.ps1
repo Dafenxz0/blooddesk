@@ -28,8 +28,21 @@ $srcRoot = Join-Path $root "android\src\com\blooddesk\app"
 & $javac -encoding UTF-8 --release 11 -d $clsDir "$srcRoot\BdkCrypto.java" "$srcRoot\BdkFec.java" "$srcRoot\BdkClient.java" "$srcRoot\PairingCodec.java" "$srcRoot\I18n.java" "$srcRoot\BdkSelfTest.java"
 if ($LASTEXITCODE -ne 0) { throw "javac failed" }
 
-Get-Process blooddesk -ErrorAction SilentlyContinue | Stop-Process -Force
-Start-Sleep -Milliseconds 300
+# IDs of a process started by this script and of everything it started, so other sessions and tunnels are left alone.
+# Windows reuses IDs, so a child must not be older than the script's own process. Works after that process has ended too.
+function Get-ProcessTree($Proc) {
+    $since = $Proc.StartTime.AddSeconds(-1)
+    $all = @(Get-CimInstance Win32_Process -Property ProcessId, ParentProcessId, CreationDate | Where-Object { $_.CreationDate -ge $since })
+    $ids = @([int]$Proc.Id)
+    for ($i = 0; $i -lt $ids.Count; $i++) {
+        $ids += @($all | Where-Object { $_.ParentProcessId -eq $ids[$i] -and $ids -notcontains $_.ProcessId } | ForEach-Object { [int]$_.ProcessId })
+    }
+    $ids
+}
+
+if (Get-Process blooddesk -ErrorAction SilentlyContinue) {
+    throw "BloodDesk is already running. Close it first: this benchmark measures its own copy and does not stop yours."
+}
 
 $pin = "749281"
 $env:BDK_PIN = $pin
@@ -73,14 +86,14 @@ try {
 }
 
 $guiProc = Start-Process -FilePath $exe -ArgumentList "ui" -PassThru
+$null = $guiProc.Handle # keeps the ID from being reused
 try {
     Start-Sleep -Seconds 3
-    $guiAll = Get-Process blooddesk -ErrorAction SilentlyContinue
+    $guiAll = Get-Process -Id (Get-ProcessTree $guiProc) -ErrorAction SilentlyContinue | Where-Object { $_.ProcessName -eq "blooddesk" }
     foreach ($gp in $guiAll) {
         $role = if ($gp.Id -eq $guiProc.Id) { "gui" } else { "host_child" }
         Write-Host ([string]::Format($inv, "RAM_UI|role={0}|rss_mb={1:F2}|priv_mb={2:F2}", $role, ($gp.WorkingSet64 / 1MB), ($gp.PrivateMemorySize64 / 1MB)))
     }
 } finally {
-    Get-Process blooddesk -ErrorAction SilentlyContinue | Stop-Process -Force
-    Get-Process cloudflared -ErrorAction SilentlyContinue | Stop-Process -Force
+    Get-ProcessTree $guiProc | ForEach-Object { Stop-Process -Id $_ -Force -ErrorAction SilentlyContinue }
 }
