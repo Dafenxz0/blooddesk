@@ -1739,6 +1739,7 @@ int64_t bd_win_file_size(const uint8_t *name, size_t name_len) {
 }
 
 // Lists regular non-.part files in %USERPROFILE%\Downloads\BloodDesk\ as "name|size\n" lines.
+// Returns the byte count of the full list; when it is larger than `cap`, call again with a buffer of that size.
 int32_t bd_win_file_list(uint8_t *dst, size_t cap) {
     if (!dst || cap < 2u) return 0;
     wchar_t home[MAX_PATH], pat[MAX_PATH];
@@ -1759,8 +1760,12 @@ int32_t bd_win_file_list(uint8_t *dst, size_t cap) {
         if (nlen >= 5 && strcmp(utf8 + nlen - 5, ".part") == 0) continue;
         if (strchr(utf8, '|') || strchr(utf8, '\n') || strchr(utf8, '\r')) continue;
         uint64_t fsz = ((uint64_t)fd.nFileSizeHigh << 32) | (uint64_t)fd.nFileSizeLow;
-        int wrote = snprintf((char *)dst + pos, cap - pos, "%s|%llu\n", utf8, (unsigned long long)fsz);
-        if (wrote <= 0 || pos + (size_t)wrote >= cap) break;
+        char line[1100];
+        int wrote = snprintf(line, sizeof(line), "%s|%llu\n", utf8, (unsigned long long)fsz);
+        if (wrote <= 0 || (size_t)wrote >= sizeof(line)) continue;
+        if (pos + (size_t)wrote > (size_t)INT32_MAX) break;
+        // Keep counting past `cap` so the caller learns the size it needs.
+        if (pos + (size_t)wrote <= cap) memcpy(dst + pos, line, (size_t)wrote);
         pos += (size_t)wrote;
     } while (FindNextFileW(h, &fd));
     FindClose(h);

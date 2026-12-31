@@ -357,6 +357,8 @@ int64_t bd_win_file_size(const uint8_t *name, size_t name_len) {
     return (int64_t)st.st_size;
 }
 
+// Lists regular non-.part files in ~/Downloads/BloodDesk as "name|size\n" lines.
+// Returns the byte count of the full list; when it is larger than `cap`, call again with a buffer of that size.
 int32_t bd_win_file_list(uint8_t *dst, size_t cap) {
     if (!dst || cap < 2u) return 0;
     const char *home = getenv("HOME");
@@ -376,8 +378,12 @@ int32_t bd_win_file_list(uint8_t *dst, size_t cap) {
         snprintf(full, sizeof(full), "%s/%s", dir, nm);
         struct stat st;
         if (lstat(full, &st) != 0 || !S_ISREG(st.st_mode)) continue;
-        int wrote = snprintf((char *)dst + pos, cap - pos, "%s|%llu\n", nm, (unsigned long long)st.st_size);
-        if (wrote <= 0 || pos + (size_t)wrote >= cap) break;
+        char line[1100];
+        int wrote = snprintf(line, sizeof(line), "%s|%llu\n", nm, (unsigned long long)st.st_size);
+        if (wrote <= 0 || (size_t)wrote >= sizeof(line)) continue;
+        if (pos + (size_t)wrote > (size_t)INT32_MAX) break;
+        // Keep counting past `cap` so the caller learns the size it needs.
+        if (pos + (size_t)wrote <= cap) memcpy(dst + pos, line, (size_t)wrote);
         pos += (size_t)wrote;
     }
     closedir(dp);
