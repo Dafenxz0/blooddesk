@@ -30,7 +30,7 @@ irm https://raw.githubusercontent.com/Dafenxz0/blooddesk/main/install.ps1 | iex
 ```
 
 ```bash
-# Linux (x86_64) — installs `blooddesk` & `blooddesk-cli` into ~/.local/bin
+# Linux (x86_64 or aarch64) — installs `blooddesk` & `blooddesk-cli` into ~/.local/bin
 curl -fsSL https://raw.githubusercontent.com/Dafenxz0/blooddesk/main/install.sh | sh
 ```
 

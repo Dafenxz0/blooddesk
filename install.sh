@@ -46,17 +46,26 @@ if [ "$OS" != "Linux" ]; then
   echo "[blooddesk] Unsupported OS '$OS'. On Windows use: irm https://raw.githubusercontent.com/Dafenxz0/blooddesk/main/install.ps1 | iex" >&2
   exit 1
 fi
-if [ "$ARCH" != "x86_64" ] && [ "$ARCH" != "amd64" ]; then
-  echo "[blooddesk] Prebuilt Linux binaries currently target x86_64 (detected: $ARCH)." >&2
+case "$ARCH" in
+  x86_64|amd64) ARCH="x86_64" ;;
+  aarch64|arm64) ARCH="aarch64" ;;
+  *)
+    echo "[blooddesk] Prebuilt Linux binaries currently target x86_64 and aarch64 (detected: $ARCH)." >&2
+    exit 1
+    ;;
+esac
+# A 32-bit userland on a 64-bit kernel (Raspberry Pi OS 32-bit) cannot run the aarch64 binary.
+if [ "$ARCH" = "aarch64" ] && [ "$(getconf LONG_BIT 2>/dev/null || echo 64)" = "32" ]; then
+  echo "[blooddesk] This system is 32-bit; the aarch64 binary needs a 64-bit one." >&2
   exit 1
 fi
 
 if [ "$EDITION" = "full" ]; then
-  ASSET="blooddesk-linux-x86_64"
+  ASSET="blooddesk-linux-$ARCH"
   PRIMARY="blooddesk"
   ALIAS="blooddesk-cli"
 else
-  ASSET="blooddesk-cli-linux-x86_64"
+  ASSET="blooddesk-cli-linux-$ARCH"
   PRIMARY="blooddesk-cli"
   ALIAS="blooddesk"
 fi

@@ -26,6 +26,12 @@
 
 #define BD_LINUX_CUR_VER "3.5.0"
 #define BD_LINUX_REPO    "Dafenxz0/blooddesk"
+// The release binary that replaces this one in an update.
+#if defined(__aarch64__)
+#define BD_LINUX_ASSET "blooddesk-linux-aarch64"
+#else
+#define BD_LINUX_ASSET "blooddesk-linux-x86_64"
+#endif
 
 typedef unsigned long XID;
 typedef XID Window;
@@ -235,7 +241,7 @@ static int apply_update_linux_now(GuiState *st, char *self_path, size_t self_cap
     int tn = snprintf(tmp, sizeof(tmp), "%s.new", self_path);
     char url[256];
     int un = snprintf(url, sizeof(url),
-        "https://github.com/%s/releases/download/%s/blooddesk-linux-x86_64",
+        "https://github.com/%s/releases/download/%s/" BD_LINUX_ASSET,
         BD_LINUX_REPO, st->update_tag);
     int rc = -1;
     if (tn > 0 && (size_t)tn < sizeof(tmp) && un > 0 && (size_t)un < sizeof(url)) {

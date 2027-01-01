@@ -8,8 +8,14 @@ on:
 
 jobs:
   check-and-test-linux:
-    name: Check, Lint & Test (Linux)
-    runs-on: ubuntu-latest
+    name: Check, Lint & Test (Linux ${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: x86_64, runner: ubuntu-latest }
+          - { arch: aarch64, runner: ubuntu-24.04-arm }
+    runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
 
