@@ -72,16 +72,100 @@ static uint64_t mv_now_us(void) {
 }
 
 static void mv_rand_bytes(uint8_t *out, size_t len) {
-    int fd = open("/dev/urandom", O_RDONLY);
-    if (fd >= 0) {
-        size_t off = 0;
-        while (off < len) {
-            ssize_t r = read(fd, out + off, len - off);
-            if (r <= 0) break;
-            off += (size_t)r;
-        }
-        close(fd);
+    if (out && len > 0) arc4random_buf(out, len);
+}
+
+static void mv_b64_encode(const uint8_t *in, size_t len, char *out) {
+    static const char tbl[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    size_t o = 0;
+    for (size_t i = 0; i < len; i += 3) {
+        uint32_t v = ((uint32_t)in[i]) << 16;
+        if (i + 1 < len) v |= ((uint32_t)in[i + 1]) << 8;
+        if (i + 2 < len) v |= (uint32_t)in[i + 2];
+        out[o++] = tbl[(v >> 18) & 63u];
+        out[o++] = tbl[(v >> 12) & 63u];
+        out[o++] = (i + 1 < len) ? tbl[(v >> 6) & 63u] : '=';
+        out[o++] = (i + 2 < len) ? tbl[v & 63u] : '=';
     }
+    out[o] = '\0';
+}
+
+static inline uint32_t mv_rotl32(uint32_t x, int n) { return (x << n) | (x >> (32 - n)); }
+
+static void mv_sha1(const uint8_t *data, size_t len, uint8_t out[20]) {
+    uint32_t h[5] = { 0x67452301u, 0xEFCDAB89u, 0x98BADCFEu, 0x10325476u, 0xC3D2E1F0u };
+    uint64_t bits = (uint64_t)len * 8u;
+    size_t total = ((len + 9u + 63u) / 64u) * 64u;
+    uint8_t sbuf[256];
+    uint8_t *buf = total <= sizeof(sbuf) ? sbuf : (uint8_t *)malloc(total);
+    if (!buf) { memset(out, 0, 20); return; }
+    if (len > 0) memcpy(buf, data, len);
+    buf[len] = 0x80u;
+    memset(buf + len + 1, 0, total - len - 1);
+    for (int i = 0; i < 8; i++) buf[total - 1 - i] = (uint8_t)(bits >> (i * 8));
+    for (size_t off = 0; off < total; off += 64) {
+        uint32_t w[80];
+        for (int i = 0; i < 16; i++) {
+            const uint8_t *p = buf + off + i * 4;
+            w[i] = ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3];
+        }
+        for (int i = 16; i < 80; i++) w[i] = mv_rotl32(w[i-3] ^ w[i-8] ^ w[i-14] ^ w[i-16], 1);
+        uint32_t a=h[0], b=h[1], c=h[2], d=h[3], e=h[4];
+        for (int i = 0; i < 80; i++) {
+            uint32_t f, k;
+            if (i < 20)      { f = (b & c) | ((~b) & d); k = 0x5A827999u; }
+            else if (i < 40) { f = b ^ c ^ d;            k = 0x6ED9EBA1u; }
+            else if (i < 60) { f = (b & c) | (b & d) | (c & d); k = 0x8F1BBCDCu; }
+            else             { f = b ^ c ^ d;            k = 0xCA62C1D6u; }
+            uint32_t tmp = mv_rotl32(a, 5) + f + e + k + w[i];
+            e = d; d = c; c = mv_rotl32(b, 30); b = a; a = tmp;
+        }
+        h[0]+=a; h[1]+=b; h[2]+=c; h[3]+=d; h[4]+=e;
+    }
+    if (buf != sbuf) free(buf);
+    for (int i = 0; i < 5; i++) {
+        out[i*4+0] = (uint8_t)(h[i] >> 24); out[i*4+1] = (uint8_t)(h[i] >> 16);
+        out[i*4+2] = (uint8_t)(h[i] >> 8);  out[i*4+3] = (uint8_t)(h[i]);
+    }
+}
+
+static int mv_host_is_safe(const char *h) {
+    if (!h || !h[0]) return 0;
+    for (const unsigned char *p = (const unsigned char *)h; *p; p++) {
+        if (*p <= 0x20u || *p >= 0x7Fu || *p == '/' || *p == '\\' ||
+            *p == '@' || *p == '?' || *p == '#') return 0;
+    }
+    return 1;
+}
+
+static int mv_ws_accept_ok(const char *resp, const char *ws_key) {
+    if (!resp || !ws_key) return 0;
+    if (strncmp(resp, "HTTP/1.1 101", 12) != 0 || (resp[12] != ' ' && resp[12] != '\r')) return 0;
+    char concat[128];
+    int n = snprintf(concat, sizeof(concat), "%s258EAFA5-E914-47DA-95CA-C5AB0DC85B11", ws_key);
+    if (n <= 0 || (size_t)n >= sizeof(concat)) return 0;
+    uint8_t dig[20];
+    char want[32];
+    mv_sha1((const uint8_t *)concat, (size_t)n, dig);
+    mv_b64_encode(dig, 20, want);
+    size_t wlen = strlen(want);
+    const char *line = strstr(resp, "\r\n");
+    while (line) {
+        line += 2;
+        if (line[0] == '\r' && line[1] == '\n') break;
+        const char *eol = strstr(line, "\r\n");
+        if (!eol) break;
+        if (strncasecmp(line, "Sec-WebSocket-Accept:", 21) == 0) {
+            const char *v = line + 21;
+            while (v < eol && (*v == ' ' || *v == '\t')) v++;
+            const char *e = eol;
+            while (e > v && (e[-1] == ' ' || e[-1] == '\t')) e--;
+            if ((size_t)(e - v) == wlen && memcmp(v, want, wlen) == 0) return 1;
+            return 0;
+        }
+        line = eol;
+    }
+    return 0;
 }
 
 // ============================================================================
@@ -567,7 +651,7 @@ static int mv_parse_target(const char *raw, const char *opt_pin, MvTarget *out) 
         }
         char *sl = strchr(rest, '/'); if (sl) *sl = '\0';
         mv_split_host_port(rest, out->host, sizeof(out->host), &out->port);
-        return out->host[0] ? 0 : -1;
+        return mv_host_is_safe(out->host) ? 0 : -1;
     }
     if (strncasecmp(p, "blooddesk://w/", 14) == 0) {
         char *rest = p + 14;
@@ -577,7 +661,7 @@ static int mv_parse_target(const char *raw, const char *opt_pin, MvTarget *out) 
         if (*sl && !out->pin[0]) snprintf(out->pin, sizeof(out->pin), "%s", sl);
         out->tls = 1; out->port = 443;
         mv_set_wan_host(rest, out);
-        return out->host[0] ? 0 : -1;
+        return mv_host_is_safe(out->host) ? 0 : -1;
     }
     if (strncasecmp(p, "bdk@", 4) == 0) {
         char *rest = p + 4, *hash = strchr(rest, '#');
@@ -585,7 +669,7 @@ static int mv_parse_target(const char *raw, const char *opt_pin, MvTarget *out) 
         out->tls = 1; out->port = 443;
         if (strchr(rest, '.')) snprintf(out->host, sizeof(out->host), "%s", rest);
         else snprintf(out->host, sizeof(out->host), "%s.trycloudflare.com", rest);
-        return out->host[0] ? 0 : -1;
+        return mv_host_is_safe(out->host) ? 0 : -1;
     }
     if (strncasecmp(p, "blooddesk://p/", 14) == 0) {
         p += 14;
@@ -646,89 +730,15 @@ static int mv_parse_target(const char *raw, const char *opt_pin, MvTarget *out) 
             }
         }
     }
-    if (!strchr(p, '.') && !strchr(p, ':') && mv_parse_wan_code(clean, cn, out)) return 0;
+    if (!strchr(p, '.') && !strchr(p, ':') && mv_parse_wan_code(clean, cn, out)) return mv_host_is_safe(out->host) ? 0 : -1;
     mv_split_host_port(p, out->host, sizeof(out->host), &out->port);
     if (out->port == 443) out->tls = 1;
-    return out->host[0] ? 0 : -1;
+    return mv_host_is_safe(out->host) ? 0 : -1;
 }
 
 // Apple Security.framework SecureTransport (built-in TLS for wss://)
 typedef void *MvSSLContextRef;
-typedef int32_t (*pSSLReadFunc)(const void *conn, void *data, size_t *dataLen);
-typedef int32_t (*pSSLWriteFunc)(const void *conn, const void *data, size_t *dataLen);
-typedef MvSSLContextRef (*pSSLCreateContext)(const void *, int, int);
-typedef int32_t (*pSSLSetIOFuncs)(MvSSLContextRef, pSSLReadFunc, pSSLWriteFunc);
-typedef int32_t (*pSSLSetConnection)(MvSSLContextRef, const void *);
-typedef int32_t (*pSSLSetPeerDomainName)(MvSSLContextRef, const char *, size_t);
-typedef int32_t (*pSSLSetSessionOption)(MvSSLContextRef, int, uint8_t);
-typedef int32_t (*pSSLHandshake)(MvSSLContextRef);
-typedef int32_t (*pSSLRead)(MvSSLContextRef, void *, size_t, size_t *);
-typedef int32_t (*pSSLWrite)(MvSSLContextRef, const void *, size_t, size_t *);
-typedef int32_t (*pSSLClose)(MvSSLContextRef);
-
-typedef struct {
-    int loaded;
-    pSSLCreateContext fCreate;
-    pSSLSetIOFuncs fSetIO;
-    pSSLSetConnection fSetConn;
-    pSSLSetPeerDomainName fSetHost;
-    pSSLSetSessionOption fSetOpt;
-    pSSLHandshake fHandshake;
-    pSSLRead fRead;
-    pSSLWrite fWrite;
-    pSSLClose fClose;
-    void (*fCFRelease)(const void *);
-} MvTlsApi;
-
-static MvTlsApi g_mvtls;
-
-static int mv_load_tls_api(void) {
-    if (g_mvtls.loaded) return g_mvtls.fCreate ? 0 : -1;
-    g_mvtls.loaded = 1;
-    void *sec = dlopen("/System/Library/Frameworks/Security.framework/Security", RTLD_LAZY);
-    void *cf = dlopen("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation", RTLD_LAZY);
-    if (!sec || !cf) return -1;
-    g_mvtls.fCreate = (pSSLCreateContext)dlsym(sec, "SSLCreateContext");
-    g_mvtls.fSetIO = (pSSLSetIOFuncs)dlsym(sec, "SSLSetIOFuncs");
-    g_mvtls.fSetConn = (pSSLSetConnection)dlsym(sec, "SSLSetConnection");
-    g_mvtls.fSetHost = (pSSLSetPeerDomainName)dlsym(sec, "SSLSetPeerDomainName");
-    g_mvtls.fSetOpt = (pSSLSetSessionOption)dlsym(sec, "SSLSetSessionOption");
-    g_mvtls.fHandshake = (pSSLHandshake)dlsym(sec, "SSLHandshake");
-    g_mvtls.fRead = (pSSLRead)dlsym(sec, "SSLRead");
-    g_mvtls.fWrite = (pSSLWrite)dlsym(sec, "SSLWrite");
-    g_mvtls.fClose = (pSSLClose)dlsym(sec, "SSLClose");
-    g_mvtls.fCFRelease = (void (*)(const void *))dlsym(cf, "CFRelease");
-    return (g_mvtls.fCreate && g_mvtls.fSetIO && g_mvtls.fHandshake && g_mvtls.fRead && g_mvtls.fWrite) ? 0 : -1;
-}
-
-static int32_t mv_ssl_io_read(const void *conn, void *data, size_t *dataLen) {
-    int fd = *(const int *)conn;
-    size_t want = *dataLen, got = 0;
-    while (got < want) {
-        ssize_t r = recv(fd, (uint8_t *)data + got, want - got, 0);
-        if (r > 0) { got += (size_t)r; continue; }
-        *dataLen = got;
-        if (r == 0) return -9805; // errSSLClosedGraceful
-        if (errno == EINTR) continue;
-        return -9806; // errSSLClosedAbort
-    }
-    *dataLen = got;
-    return 0;
-}
-
-static int32_t mv_ssl_io_write(const void *conn, const void *data, size_t *dataLen) {
-    int fd = *(const int *)conn;
-    size_t want = *dataLen, sent = 0;
-    while (sent < want) {
-        ssize_t w = send(fd, (const uint8_t *)data + sent, want - sent, 0);
-        if (w > 0) { sent += (size_t)w; continue; }
-        *dataLen = sent;
-        if (w < 0 && errno == EINTR) continue;
-        return -9806;
-    }
-    *dataLen = sent;
-    return 0;
-}
+static int mv_load_nw_api(void);
 
 #if defined(__BLOCKS__)
 // Apple Network.framework TLS 1.3 client (via dlopen + -fblocks) for wss:// / https://.
@@ -813,7 +823,6 @@ static int mv_load_nw_api(void) { return -1; }
 
 typedef struct {
     int fd;
-    MvSSLContextRef ssl;
     MvNwState *nw;
     pthread_mutex_t tx_mu;
 } MvConn;
@@ -849,16 +858,9 @@ static int mv_conn_write_all(MvConn *c, const uint8_t *buf, size_t len) {
 #endif
     size_t off = 0;
     while (off < len) {
-        if (c->ssl) {
-            size_t proc = 0;
-            int32_t st = g_mvtls.fWrite(c->ssl, buf + off, len - off, &proc);
-            if (proc > 0) off += proc;
-            if (st != 0 && st != -9803) return -1;
-        } else {
-            ssize_t n = send(c->fd, buf + off, len - off, 0);
-            if (n <= 0) { if (n < 0 && errno == EINTR) continue; return -1; }
-            off += (size_t)n;
-        }
+        ssize_t n = send(c->fd, buf + off, len - off, 0);
+        if (n <= 0) { if (n < 0 && errno == EINTR) continue; return -1; }
+        off += (size_t)n;
     }
     return 0;
 }
@@ -916,16 +918,9 @@ static int mv_conn_read_exact(MvConn *c, uint8_t *buf, size_t len) {
 #endif
     size_t off = 0;
     while (off < len) {
-        if (c->ssl) {
-            size_t proc = 0;
-            int32_t st = g_mvtls.fRead(c->ssl, buf + off, len - off, &proc);
-            if (proc > 0) off += proc;
-            if (st != 0 && st != -9803) return -1;
-        } else {
-            ssize_t n = recv(c->fd, buf + off, len - off, 0);
-            if (n <= 0) { if (n < 0 && errno == EINTR) continue; return -1; }
-            off += (size_t)n;
-        }
+        ssize_t n = recv(c->fd, buf + off, len - off, 0);
+        if (n <= 0) { if (n < 0 && errno == EINTR) continue; return -1; }
+        off += (size_t)n;
     }
     return 0;
 }
@@ -1056,8 +1051,11 @@ static int mv_ws_connect(MvConn *c, const MvTarget *t) {
     memset(c, 0, sizeof(*c));
     c->fd = -1;
     pthread_mutex_init(&c->tx_mu, NULL);
+    if (!mv_host_is_safe(t->host)) return -1;
 
-    if (t->tls && mv_load_nw_api() == 0) {
+    if (t->tls) {
+        // Fail closed when Network.framework TLS 1.3 is unavailable (never fall back to unverified SecureTransport).
+        if (mv_load_nw_api() != 0) return -3;
         if (mv_nw_connect(c, t) != 0) return -2;
     } else {
         struct addrinfo hints, *res = NULL;
@@ -1096,38 +1094,19 @@ static int mv_ws_connect(MvConn *c, const MvTarget *t) {
         struct timeval tv = { 10, 0 };
         setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
         c->fd = fd;
-
-        if (t->tls) {
-            if (mv_load_tls_api() != 0) { close(fd); c->fd = -1; return -3; }
-            MvSSLContextRef ssl = g_mvtls.fCreate(NULL, 1 /* kSSLClientSide */, 0 /* kSSLStreamType */);
-            if (!ssl) { close(fd); c->fd = -1; return -4; }
-            g_mvtls.fSetIO(ssl, mv_ssl_io_read, mv_ssl_io_write);
-            g_mvtls.fSetConn(ssl, &c->fd);
-            if (g_mvtls.fSetHost && !mv_is_ip_literal(t->host)) g_mvtls.fSetHost(ssl, t->host, strlen(t->host));
-            if (g_mvtls.fSetOpt) g_mvtls.fSetOpt(ssl, 0 /* kSSLSessionOptionBreakOnServerAuth */, 1);
-            int32_t st = -9803;
-            for (int tries = 0; tries < 8; tries++) {
-                st = g_mvtls.fHandshake(ssl);
-                if (st == 0) break;
-                if (st == -9841 /* errSSLPeerAuthCompleted */ || st == -9803) continue;
-                break;
-            }
-            if (st != 0) {
-                if (g_mvtls.fClose) g_mvtls.fClose(ssl);
-                if (g_mvtls.fCFRelease) g_mvtls.fCFRelease(ssl);
-                close(fd); c->fd = -1;
-                return -5;
-            }
-            c->ssl = ssl;
-        }
     }
 
+    uint8_t ws_nonce[16];
+    char ws_key[32];
+    mv_rand_bytes(ws_nonce, sizeof(ws_nonce));
+    mv_b64_encode(ws_nonce, sizeof(ws_nonce), ws_key);
     char req[512];
     int v6 = strchr(t->host, ':') != NULL; // an IPv6 address goes back into brackets in the Host header
     int rlen = snprintf(req, sizeof(req),
         "GET /ws HTTP/1.1\r\nHost: %s%s%s:%u\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
-        "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
-        v6 ? "[" : "", t->host, v6 ? "]" : "", (unsigned)t->port);
+        "Sec-WebSocket-Key: %s\r\nSec-WebSocket-Version: 13\r\n\r\n",
+        v6 ? "[" : "", t->host, v6 ? "]" : "", (unsigned)t->port, ws_key);
+    if (rlen <= 0 || (size_t)rlen >= sizeof(req)) return -6;
     if (mv_conn_write_all(c, (const uint8_t *)req, (size_t)rlen) != 0) return -6;
 
     char resp[1024];
@@ -1139,7 +1118,7 @@ static int mv_ws_connect(MvConn *c, const MvTarget *t) {
         resp[got] = '\0';
         if (got >= 4 && memcmp(resp + got - 4, "\r\n\r\n", 4) == 0) break;
     }
-    if (!strstr(resp, "101")) return -8;
+    if (!mv_ws_accept_ok(resp, ws_key)) return -8;
     if (c->fd >= 0) {
         struct timeval ztv = { 0, 0 };
         setsockopt(c->fd, SOL_SOCKET, SO_RCVTIMEO, &ztv, sizeof(ztv));
@@ -1156,11 +1135,6 @@ static void mv_conn_close(MvConn *c) {
         c->nw = NULL;
     }
 #endif
-    if (c->ssl) {
-        if (g_mvtls.fClose) g_mvtls.fClose(c->ssl);
-        if (g_mvtls.fCFRelease) g_mvtls.fCFRelease(c->ssl);
-        c->ssl = NULL;
-    }
     if (c->fd >= 0) { shutdown(c->fd, SHUT_RDWR); close(c->fd); c->fd = -1; }
 }
 
@@ -1318,8 +1292,9 @@ static int mv_vt_rebuild(MvVtDec *d) {
 }
 
 static int mv_vt_decode_annexb(MvVtDec *d, const uint8_t *data, size_t len) {
-    if (!data || len < 5) return -1;
-    uint8_t *avcc = (uint8_t *)malloc(len + 64u);
+    if (!data || len < 5 || len > (SIZE_MAX - 64u) / 2u) return -1;
+    size_t avcc_cap = len * 2u + 64u;
+    uint8_t *avcc = (uint8_t *)malloc(avcc_cap);
     if (!avcc) return -1;
     size_t avcc_len = 0;
     int ps_changed = 0;
@@ -1349,6 +1324,10 @@ static int mv_vt_decode_annexb(MvVtDec *d, const uint8_t *data, size_t len) {
                     memcpy(d->pps, data + nstart, nlen); d->pps_len = nlen; ps_changed = 1;
                 }
             } else if (ntype == 1 || ntype == 5) {
+                if (nlen > avcc_cap || 4u > avcc_cap - nlen || avcc_len > avcc_cap - 4u - nlen) {
+                    free(avcc);
+                    return -4;
+                }
                 mv_put32be(avcc + avcc_len, (uint32_t)nlen);
                 memcpy(avcc + avcc_len + 4, data + nstart, nlen);
                 avcc_len += 4 + nlen;
@@ -1387,6 +1366,7 @@ typedef struct {
     MvConn conn;
     MvGcm gcm;
     MvVtDec vt;
+    pthread_mutex_t send_mu;
     volatile int running;
     volatile int authed;
     volatile int need_reconnect;
@@ -1403,6 +1383,7 @@ static const char *const MV_JPEG_MSG = "This host sends JPEG instead of H.264 (i
 static int mv_send_bdk(MvApp *a, uint8_t kind, uint8_t flags, const uint8_t *pl, size_t len) {
     uint8_t *raw = (uint8_t *)malloc(16 + len);
     if (!raw) return -1;
+    pthread_mutex_lock(&a->send_mu);
     memcpy(raw, "BDK1", 4);
     raw[4] = kind; raw[5] = flags; raw[6] = 0; raw[7] = 0;
     mv_put32(raw + 8, ++a->tx_seq);
@@ -1412,11 +1393,11 @@ static int mv_send_bdk(MvApp *a, uint8_t kind, uint8_t flags, const uint8_t *pl,
     int rc;
     if (a->gcm.active) {
         uint8_t *enc = (uint8_t *)malloc(16 + 16 + len + 16);
-        if (!enc) { free(raw); return -1; }
+        if (!enc) { pthread_mutex_unlock(&a->send_mu); free(raw); return -1; }
         uint64_t sq = 0;
         int elen = mv_gcm_seal(&a->gcm, raw, 16 + len, enc + 16, &sq);
         free(raw);
-        if (elen < 0) { free(enc); return -1; }
+        if (elen < 0) { pthread_mutex_unlock(&a->send_mu); free(enc); return -1; }
         memcpy(enc, "BDK1", 4);
         enc[4] = MV_KIND_ENCRYPTED; enc[5] = 1; enc[6] = 0; enc[7] = 0;
         mv_put32(enc + 8, (uint32_t)sq);
@@ -1427,6 +1408,7 @@ static int mv_send_bdk(MvApp *a, uint8_t kind, uint8_t flags, const uint8_t *pl,
         rc = mv_ws_send_frame(&a->conn, 0x2, raw, 16 + len);
         free(raw);
     }
+    pthread_mutex_unlock(&a->send_mu);
     return rc;
 }
 
@@ -1522,6 +1504,7 @@ static void *mv_net_thread(void *arg) {
     uint8_t pending_c2h[32] = {0}, pending_h2c[32] = {0};
     uint8_t pending_c2h_pw[32] = {0}, pending_h2c_pw[32] = {0};
     int have_keys = 0, have_pw_keys = 0, tried_pw_fallback = 0, pending_init_send = 0;
+    int challenged = 0;
 
     while (a->running) {
         uint8_t hdr2[2];
@@ -1561,31 +1544,37 @@ static void *mv_net_thread(void *arg) {
         uint8_t *pkt = buf;
         size_t pkt_len = (size_t)plen;
         uint8_t *dec_buf = NULL;
-        if (pkt[4] == MV_KIND_ENCRYPTED && a->gcm.active) {
+        if (a->gcm.active && pkt[4] != MV_KIND_ENCRYPTED) {
+            snprintf(a->status_msg, sizeof(a->status_msg), "Rejected unencrypted packet after E2EE started");
+            free(buf);
+            break;
+        }
+        if (pkt[4] == MV_KIND_ENCRYPTED) {
+            if (!a->gcm.active) { free(buf); continue; }
             uint32_t seq = mv_u32le(pkt + 8);
             uint32_t clen = mv_u32le(pkt + 12);
-            if (16u + clen <= pkt_len && clen >= 16u) {
-                dec_buf = (uint8_t *)malloc(clen);
-                if (dec_buf) {
-                    int dl = mv_gcm_open(&a->gcm, seq, pkt + 16, clen, dec_buf);
-                    if (dl < 0 && have_pw_keys && !tried_pw_fallback) {
-                        tried_pw_fallback = 1;
-                        mv_gcm_init(&a->gcm, pending_c2h_pw, pending_h2c_pw);
-                        dl = mv_gcm_open(&a->gcm, seq, pkt + 16, clen, dec_buf);
-                    }
-                    if (dl >= 16 && memcmp(dec_buf, "BDK1", 4) == 0) {
-                        pkt = dec_buf; pkt_len = (size_t)dl;
-                        // Defer SET_QUALITY / KEY_REQ until first host packet confirms PIN vs permanent password key!
-    if (pending_init_send) {
-        pending_init_send = 0;
-        a->authed = 1;
-        uint8_t q = 1;
-        mv_send_bdk(a, MV_KIND_SET_QUALITY, 0, &q, 1);
-        mv_send_bdk(a, MV_KIND_KEY_REQ, 0, NULL, 0);
-    }
-                    } else { free(dec_buf); free(buf); continue; }
-                }
+            if (16u + clen > pkt_len || clen < 16u) { free(buf); continue; }
+            dec_buf = (uint8_t *)malloc(clen);
+            if (!dec_buf) { free(buf); continue; }
+            int dl = mv_gcm_open(&a->gcm, seq, pkt + 16, clen, dec_buf);
+            if (dl < 0 && have_pw_keys && !tried_pw_fallback) {
+                tried_pw_fallback = 1;
+                pthread_mutex_lock(&a->send_mu);
+                mv_gcm_init(&a->gcm, pending_c2h_pw, pending_h2c_pw);
+                pthread_mutex_unlock(&a->send_mu);
+                dl = mv_gcm_open(&a->gcm, seq, pkt + 16, clen, dec_buf);
             }
+            if (dl >= 16 && memcmp(dec_buf, "BDK1", 4) == 0) {
+                pkt = dec_buf; pkt_len = (size_t)dl;
+                // Defer SET_QUALITY / KEY_REQ until first host packet confirms PIN vs permanent password key!
+                if (pending_init_send) {
+                    pending_init_send = 0;
+                    a->authed = 1;
+                    uint8_t q = 1;
+                    mv_send_bdk(a, MV_KIND_SET_QUALITY, 0, &q, 1);
+                    mv_send_bdk(a, MV_KIND_KEY_REQ, 0, NULL, 0);
+                }
+            } else { free(dec_buf); free(buf); continue; }
         }
 
         uint8_t kind = pkt[4];
@@ -1597,6 +1586,12 @@ static void *mv_net_thread(void *arg) {
         __atomic_store_n(&a->last_rx_us, mv_now_us(), __ATOMIC_RELAXED);
 
         if (kind == MV_KIND_AUTH_CHALLENGE && blen >= 65) {
+            if (a->authed || challenged || a->gcm.active || pending_init_send) {
+                snprintf(a->status_msg, sizeof(a->status_msg), "Rejected duplicate auth challenge");
+                free(dec_buf); free(buf);
+                break;
+            }
+            challenged = 1;
             const uint8_t *hnonce = body;
             const uint8_t *hpk = body + 32;
             uint8_t slen = body[64];
@@ -1641,8 +1636,17 @@ static void *mv_net_thread(void *arg) {
             memcpy(proof96 + 64, pass_p, 32);
             mv_send_bdk(a, MV_KIND_AUTH_PROOF, 2, proof96, 96);
         } else if (kind == MV_KIND_AUTH_OK) {
-            if (flags == 1 && have_keys) mv_gcm_init(&a->gcm, pending_c2h, pending_h2c);
-            if (flags == 1 && have_pw_keys) {
+            if ((flags & 1) == 0 || !have_keys) {
+                snprintf(a->status_msg, sizeof(a->status_msg), "Host refused E2EE encryption");
+                fprintf(stderr, "[blooddesk] %s\n", a->status_msg);
+                a->running = 0;
+                free(dec_buf); free(buf);
+                break;
+            }
+            pthread_mutex_lock(&a->send_mu);
+            mv_gcm_init(&a->gcm, pending_c2h, pending_h2c);
+            pthread_mutex_unlock(&a->send_mu);
+            if (have_pw_keys) {
                 pending_init_send = 1;
             } else {
                 a->authed = 1;
@@ -1879,7 +1883,7 @@ static int mv_run_selftest(void) {
 
     // 4. Verify Apple frameworks load on this Mac (VideoToolbox + Network/Security + AppKit + CoreGraphics + QuartzCore + libobjc)
     if (mv_load_vt_api() != 0) { fprintf(stderr, "[blooddesk] VideoToolbox load failed\n"); return -5; }
-    if (mv_load_nw_api() != 0 && mv_load_tls_api() != 0) { fprintf(stderr, "[blooddesk] Network/Security load failed\n"); return -6; }
+    if (mv_load_nw_api() != 0) { fprintf(stderr, "[blooddesk] Network.framework load failed\n"); return -6; }
     void *lo = dlopen("/usr/lib/libobjc.A.dylib", RTLD_LAZY);
     void *ak = dlopen("/System/Library/Frameworks/AppKit.framework/AppKit", RTLD_LAZY);
     void *cg = dlopen("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics", RTLD_LAZY);
@@ -1936,6 +1940,7 @@ int32_t bd_viewer_run(const uint8_t *target, size_t target_len, const uint8_t *p
     MvApp app;
     memset(&app, 0, sizeof(app));
     pthread_mutex_init(&app.vt.frame_mu, NULL);
+    pthread_mutex_init(&app.send_mu, NULL);
     if (mv_parse_target(tbuf, pbuf, &app.tgt) != 0) {
         fprintf(stderr, "[blooddesk] invalid viewer target: %s\n", tbuf);
         mv_show_alert("Invalid address", "Check the pair code, IP address, or URL.");
@@ -2275,6 +2280,8 @@ int32_t bd_viewer_run(const uint8_t *target, size_t target_len, const uint8_t *p
     pthread_join(net_tid, NULL);
     mv_vt_close(&app.vt);
     free(app.vt.bgra);
+    pthread_mutex_destroy(&app.send_mu);
+    pthread_mutex_destroy(&app.vt.frame_mu);
     if (cs && fCGCSRel) fCGCSRel(cs);
     if (!user_closed) {
         if (app.need_reconnect) {
@@ -2291,15 +2298,18 @@ int32_t bd_viewer_run(const uint8_t *target, size_t target_len, const uint8_t *p
 #ifdef BD_MAC_VIEWER_STANDALONE
 int main(int argc, char **argv) {
     const char *target = NULL;
-    const char *pin = "";
+    const char *env_pin = getenv("BDK_PIN");
+    const char *pin = env_pin ? env_pin : "";
+    int stop_flags = 0;
     for (int i = 1; i < argc; i++) {
-        if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "help") == 0) {
+        if (!stop_flags && strcmp(argv[i], "--") == 0) { stop_flags = 1; continue; }
+        if (!stop_flags && (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "help") == 0)) {
             printf("BloodDesk Native macOS Viewer (Universal arm64 + x86_64 · VideoToolbox H.264 · E2EE v2)\n");
             printf("Usage: %s [view] <code|url|host:port> [--pin 482917]\n", argv[0]);
             return 0;
         }
-        if (strcmp(argv[i], "view") == 0 && !target) continue;
-        if (strcmp(argv[i], "--pin") == 0) {
+        if (!stop_flags && strcmp(argv[i], "view") == 0 && !target) continue;
+        if (!stop_flags && strcmp(argv[i], "--pin") == 0) {
             if (i + 1 >= argc || !argv[i + 1][0]) {
                 fprintf(stderr, "[blooddesk] missing value for --pin\n");
                 return 2;
@@ -2307,7 +2317,7 @@ int main(int argc, char **argv) {
             pin = argv[++i];
             continue;
         }
-        if (argv[i][0] == '-') {
+        if (!stop_flags && argv[i][0] == '-') {
             fprintf(stderr, "[blooddesk] unknown flag: %s\n", argv[i]);
             return 2;
         }

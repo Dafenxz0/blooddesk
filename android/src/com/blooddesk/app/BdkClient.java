@@ -276,17 +276,19 @@ public final class BdkClient {
         String cleanName = (filename == null || filename.trim().isEmpty()) ? "upload.bin" : filename.trim();
         cleanName = cleanName.replace('/', '_').replace('\\', '_');
         String encName = URLEncoder.encode(cleanName, "UTF-8").replace("+", "%20");
-        String encTok = URLEncoder.encode(tok, "UTF-8");
         String bareHost = stripBrackets(host);
         String urlHost = formatHostForUrl(host);
         String hostPort = ((tls && port == 443) || (!tls && port == 80)) ? urlHost : (urlHost + ":" + port);
-        String urlStr = (tls ? "https://" : "http://") + hostPort + "/api/upload?name=" + encName + "&token=" + encTok;
+        String urlStr = (tls ? "https://" : "http://") + hostPort + "/api/upload?name=" + encName;
 
         boolean allowSelfSigned = false;
-        if (tls) {
+        if (tls && isIpLiteral(bareHost)) {
             try {
                 allowSelfSigned = isPrivateOrTailscaleAddress(InetAddress.getByName(bareHost));
             } catch (UnknownHostException ignored) {}
+        }
+        if (tok.indexOf('\r') >= 0 || tok.indexOf('\n') >= 0) {
+            throw new IOException("Invalid BloodHTTP session token");
         }
 
         byte[] bufferedFallback = null;
@@ -314,10 +316,12 @@ public final class BdkClient {
         }
         try {
             conn.setRequestMethod("POST");
+            conn.setInstanceFollowRedirects(false);
             conn.setDoOutput(true);
             conn.setConnectTimeout(8000);
             conn.setReadTimeout(45000);
             conn.setRequestProperty("Content-Type", "application/octet-stream");
+            conn.setRequestProperty("X-BloodDesk-Token", tok);
             conn.setRequestProperty("Connection", "close");
             conn.setFixedLengthStreamingMode(totalLen);
 
@@ -869,7 +873,8 @@ public final class BdkClient {
         raw.connect(new InetSocketAddress(addr, port), tls ? 10000 : 5000);
         if (!tls) return raw;
 
-        boolean allowSelfSigned = isPrivateOrTailscaleAddress(addr);
+        // Only trust self-signed certs for explicit private/loopback/Tailscale IP literals (never DNS hostnames).
+        boolean allowSelfSigned = ipLit && isPrivateOrTailscaleAddress(addr);
         SSLSocketFactory sf = allowSelfSigned
                 ? getSelfSignedSslSocketFactory()
                 : (SSLSocketFactory) SSLSocketFactory.getDefault();
@@ -938,6 +943,8 @@ public final class BdkClient {
             long lastRxNs = System.nanoTime();
             ByteArrayOutputStream fragBuf = null;
             int fragOpcode = 0;
+            boolean challenged = false;
+            boolean authOkSeen = false;
 
             while (running) {
                 int b0;
@@ -1053,6 +1060,8 @@ public final class BdkClient {
                         if (listener != null) listener.onAuthOk();
                         lastPing = System.nanoTime();
                         sendPing();
+                    } else {
+                        continue;
                     }
                     if (plain == null || plain.length < 16 || plain[0] != 'B' || plain[1] != 'D' || plain[2] != 'K' || plain[3] != '1') {
                         continue;
@@ -1063,9 +1072,17 @@ public final class BdkClient {
                     pktSeq = getU32LE(data, 8);
                     plen = getU32LE(data, 12);
                     if (plen < 0 || plen > data.length - 16) continue;
+                } else if (e2eeSession != null) {
+                    reason = "Protocol downgrade rejected";
+                    break;
                 }
 
                 if (kind == KIND_AUTH_CHALLENGE && plen >= 65) {
+                    if (challenged || authOkSeen || e2eeSession != null) {
+                        reason = "Duplicate auth challenge";
+                        break;
+                    }
+                    challenged = true;
                     lastChallengeNonce = Arrays.copyOfRange(data, 16, 16 + 32);
                     lastHostX25519Pk = Arrays.copyOfRange(data, 16 + 32, 16 + 64);
                     int slen = data[16 + 64] & 0xFF;
@@ -1074,13 +1091,13 @@ public final class BdkClient {
                             : "";
                     submitPin(pin);
                 } else if (kind == KIND_AUTH_OK) {
+                    if ((flags & 1) == 0 || pendingE2eePin == null) {
+                        reason = "Host refused E2EE encryption";
+                        break;
+                    }
+                    authOkSeen = true;
                     if (plen > 0) {
                         httpToken = new String(data, 16, plen, StandardCharsets.UTF_8).trim();
-                    }
-                    if ((flags & 1) == 0) {
-                        if (listener != null) listener.onAuthOk();
-                        lastPing = System.nanoTime();
-                        sendPing();
                     }
                     // When flags==1 (E2EE), host immediately follows AuthOk with encrypted MonitorInfo;
                     // we decrypt it above to disambiguate PIN vs Unattended Password key and fire onAuthOk()!

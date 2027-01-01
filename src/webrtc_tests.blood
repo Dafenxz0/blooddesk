@@ -167,3 +167,165 @@ test "SRTCP 64-bit sliding replay window rejects duplicates and old indices" {
     let (edge, _, _) = srtcp_replay_check_and_update(true, m3, k3, 17)
     assert edge
 }
+
+test "STUN validates declared length and USERNAME attribute" {
+    // Declared length larger than buffer must fail.
+    let bad_len = std.bytes.Bytes.with_capacity(20)
+    push_u16_be(mut bad_len, 0x0001)
+    push_u16_be(mut bad_len, 16)
+    push_u32_be(mut bad_len, 0x2112a442)
+    for i in 0..12 { bad_len.push_byte(i.to_u8()) }
+    let resp = std.bytes.Bytes.with_capacity(80)
+    assert !build_stun_binding_response(bad_len.view_of(), 0x0100007f, 5000, "pwd", mut resp)
+    assert !stun_matches_ufrag(bad_len.view_of(), "abcd")
+
+    // Missing USERNAME fails when local_ufrag is known; valid "<local_ufrag>:remote" passes.
+    let req = std.bytes.Bytes.with_capacity(40)
+    push_u16_be(mut req, 0x0001)
+    push_u16_be(mut req, 16) // 4B attr hdr + 10B "abcd:efghi" + 2B pad
+    push_u32_be(mut req, 0x2112a442)
+    for i in 0..12 { req.push_byte((i + 3).to_u8()) }
+    let hdr_only = req.view_of()[0..20]
+    assert !stun_matches_ufrag(hdr_only, "abcd")
+    push_u16_be(mut req, 0x0006)
+    push_u16_be(mut req, 10)
+    req.push_bytes(std.bytes.of_str("abcd:efghi").view_of())
+    req.push_byte(0); req.push_byte(0)
+    assert stun_matches_ufrag(req.view_of(), "abcd")
+    assert !stun_matches_ufrag(req.view_of(), "wxyz")
+    assert build_stun_binding_response(req.view_of(), 0x0100007f, 5000, "pwd", mut resp)
+}
+
+test "DTLS rejects short/invalid records, pins peer, and aborts on low-order X25519 key" {
+    provide {
+        blooddesk.platform.NativeHost,
+        blooddesk.platform.DeskPlatform.Live,
+    } {
+        let short4: [u8; 4] = [22, 0xfe, 0xfd, 0]
+        assert !is_valid_dtls_datagram(short4)
+        let trunc13: [u8; 13] = [22, 0xfe, 0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 5]
+        assert !is_valid_dtls_datagram(trunc13)
+        let ok13: [u8; 13] = [22, 0xfe, 0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+        assert is_valid_dtls_datagram(ok13)
+
+        let s = WebRtcSession.new_inactive()
+        s.active = true
+        s.ice_ufrag = "abcd"
+        s.on_udp_packet(short4, 0x0200007f, 12345)
+        assert s.peer_ip == 0 && s.peer_port == 0
+        s.on_udp_packet(trunc13, 0x0200007f, 12345)
+        assert s.peer_ip == 0 && s.peer_port == 0
+
+        // All-zero low-order X25519 peer public key must fail x25519_shared and abort handshake.
+        s.dtls_stage = 1
+        s.srv_x25519_sk[0] = 9
+        let cke_body: [u8; 33] = [0; 33]
+        cke_body[0] = 32
+        let cke_hs = build_dtls_hs_msg(16, 1, cke_body)
+        process_client_key_exchange(mut s, cke_hs.view_of())
+        assert !s.active && s.dtls_stage == 0
+    }
+}
+
+test "SRTCP Generic NACK caps retransmissions at 64 and enforces 20 ms per-seq cooldown" {
+    provide {
+        blooddesk.platform.NativeHost,
+        blooddesk.platform.DeskPlatform.Live,
+    } {
+        let s = WebRtcSession.new_inactive()
+        s.active = true
+        s.ready = true
+        s.use_rtx = false
+        let key16: [u8; 16] = [7; 16]
+        s.rx_rtcp_key = .Some(std.crypto.AesGcmKey.new(key16)?)
+        s.rx_rtcp_salt = [3; 12]
+        for _ in 0..NACK_RING_SZ {
+            s.nack_ring.push(NackEntry { seq: 0, twcc_seq: 0, valid: false, marker: false, outer_pt: 0, ts: 0, raw_payload: [], srtp_pkt: [], last_rtx_ns: 0 })
+        }
+        for sq in 1..120 {
+            let slot = sq & (NACK_RING_SZ - 1)
+            s.nack_ring[slot].seq = sq.to_u16()
+            s.nack_ring[slot].valid = true
+            s.nack_ring[slot].srtp_pkt = [0x80, 0x60, 0, sq.to_u8()]
+        }
+        // Build RTCP Generic NACK (PT=205, FMT=1) covering 5 FCI entries * 17 seqs = 85 packets.
+        let rtcp_hdr = std.bytes.Bytes.with_capacity(8)
+        rtcp_hdr.push_byte(0x81); rtcp_hdr.push_byte(205); push_u16_be(mut rtcp_hdr, 7); push_u32_be(mut rtcp_hdr, 0x11223344)
+        let rtcp_body = std.bytes.Bytes.with_capacity(24)
+        push_u32_be(mut rtcp_body, 0x55667788) // media SSRC
+        for k in 0..5 {
+            push_u16_be(mut rtcp_body, (1 + k * 17).to_u16())
+            push_u16_be(mut rtcp_body, 0xffff)
+        }
+        let idx_e: u32 = 0x80000001
+        let iv: [u8; 12] = [3; 12]
+        iv[2] = iv[2] ^ 0x11; iv[3] = iv[3] ^ 0x22; iv[4] = iv[4] ^ 0x33; iv[5] = iv[5] ^ 0x44
+        iv[11] = iv[11] ^ 0x01
+        let aad = std.bytes.Bytes.with_capacity(12)
+        aad.push_bytes(rtcp_hdr.view_of()); push_u32_be(mut aad, idx_e)
+        let pkt = std.bytes.Bytes.with_capacity(64)
+        pkt.push_bytes(rtcp_hdr.view_of())
+        let ek = std.crypto.AesGcmKey.new(key16)?
+        ek.seal(iv, aad.view_of(), rtcp_body.view_of(), mut pkt)?
+        push_u32_be(mut pkt, idx_e)
+
+        handle_srtcp_packet(mut s, pkt.view_of())
+        assert s.stat_rtcp_ok == 1
+        assert s.stat_nack_hit == 64
+
+        // Immediate repeat of seq 1 is blocked by 20 ms cooldown; after 20 ms it succeeds.
+        let t0 = s.nack_ring[1].last_rtx_ns
+        retransmit_seq(mut s, 1, t0 + 1_000_000)
+        assert s.stat_nack_hit == 64
+        retransmit_seq(mut s, 1, t0 + 20_000_000)
+        assert s.stat_nack_hit == 65
+    }
+}
+
+test "SDP sanitization caps size, validates mid token, strips fmtp controls, and bounds PT" {
+    let bad_sdp = "v=0\r\na=mid:0 bad\r\na=rtpmap:96 H264/90000\r\na=fmtp:96 packetization-mode=1\r\na=fmtp:999 x=1\r\n"
+    let p = parse_sdp_offer(bad_sdp)
+    assert p.has_h264 && p.video_pt == 96
+    let ips: Vec<str> = ["127.0.0.1"]
+    let ans = build_sdp_answer(bad_sdp, p, .H264, "u", "p", "AA", 1, 5000, ips)
+    assert (try ans.find("a=mid:0\r\n")) is .Ok(_)
+    assert sanitize_sdp_fmtp("a=1\r\nb=2\x07;c=3") == "a=1b=2;c=3"
+
+    let huge = Vec.filled<u8>(65_537, 'a')
+    let huge_s = std.bytes.Bytes.from_vec(move huge).to_str() ?? ""
+    assert !parse_sdp_offer(huge_s).has_h264
+    assert build_sdp_answer(huge_s, p, .H264, "u", "p", "AA", 1, 5000, ips).is_empty()
+}
+
+test "ephemeral X.509 cert derives unique serial from pubkey and ends in 2045" {
+    provide {
+        blooddesk.platform.NativeHost,
+        blooddesk.platform.DeskPlatform.Live,
+    } {
+        let p1: Vec<u8> = []
+        let p2: Vec<u8> = []
+        p1.push(0x04)
+        p2.push(0x04)
+        for i in 1..65 {
+            p1.push(i.to_u8())
+            p2.push((i + 7).to_u8())
+        }
+        let dummy: Vec<u8> = []
+        let _ = blooddesk.platform.DeskPlatform.p256_init(mut dummy)
+        let c1 = match move build_ephemeral_x509_der(p1.view_of()) { .Some(v) => move v, .None => { assert false; return } }
+        let c2 = match move build_ephemeral_x509_der(p2.view_of()) { .Some(v) => move v, .None => { assert false; return } }
+        // Fixed serial 0x42444b20 must not be reused; two distinct keys produce distinct serial bytes.
+        let diff_ser = false
+        for i in 12..25 {
+            if c1[i] != c2[i] { diff_ser = true }
+        }
+        assert diff_ser
+        let found_2045 = false
+        let end_pat: [u8; 13] = ['4', '5', '0', '1', '0', '1', '0', '0', '0', '0', '0', '0', 'Z']
+        for i in 0..(c1.len() - 13) {
+            let eq = for j in 0..13 { if c1[i + j] != end_pat[j] { break false } } else { true }
+            if eq { found_2045 = true; break }
+        }
+        assert found_2045
+    }
+}

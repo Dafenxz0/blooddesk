@@ -60,19 +60,28 @@ test "input and file codecs roundtrip" {
 
     b.clear()
     let reg = PeerRegistration { device_id: 482_917_304, port: 21118, host: "192.168.1.42", pubkey_hex: "deadbeef" }
-    encode_peer_reg(mut b, reg)
+    encode_peer_reg(mut b, reg)?
     assert decode_peer_reg(b.view_of())? == reg
 
     // Boundary: exact-size PeerRegistration with empty pubkey_hex (8 + host_len + 2 == src.len).
     b.clear()
     let reg_empty_pk = PeerRegistration { device_id: 482_917_304, port: 21118, host: "192.168.1.42", pubkey_hex: "" }
-    encode_peer_reg(mut b, reg_empty_pk)
+    encode_peer_reg(mut b, reg_empty_pk)?
     assert decode_peer_reg(b.view_of())? == reg_empty_pk
 
     b.clear()
     let fo = FileOfferInfo { transfer_id: 7, total_bytes: 1_048_576, chunk_size: 65_536, filename: "demo.mp4" }
-    encode_file_offer(mut b, fo)
+    encode_file_offer(mut b, fo)?
     assert decode_file_offer(b.view_of())? == fo
+
+    // Reject >= 65536-byte string fields in encode_peer_reg and encode_file_offer.
+    let big_bytes = std.bytes.Bytes.with_capacity(65_536)
+    for _ in 0..65_536 { big_bytes.push_byte('a') }
+    let big_s = big_bytes.to_str()?
+    b.clear()
+    assert (try encode_peer_reg(mut b, PeerRegistration { device_id: 482_917_304, port: 21118, host: big_s.clone(), pubkey_hex: "" })) is .Err(.PayloadTooLarge { .. })
+    assert (try encode_peer_reg(mut b, PeerRegistration { device_id: 482_917_304, port: 21118, host: "127.0.0.1", pubkey_hex: big_s.clone() })) is .Err(.PayloadTooLarge { .. })
+    assert (try encode_file_offer(mut b, FileOfferInfo { transfer_id: 1, total_bytes: 0, chunk_size: 1, filename: big_s })) is .Err(.PayloadTooLarge { .. })
 }
 
 test "9-digit device id formatting and parsing" {
@@ -88,6 +97,8 @@ test "9-digit device id formatting and parsing" {
     assert format_device_id(0) == "100 000 000"
     assert format_device_id(42) == "100 000 042"
     assert format_device_id(1_000_000_005) == "200 000 005"
+    assert (try parse_device_id("000 000 001")) is .Err(.MalformedPayload)
+    assert (try parse_device_id("099 999 999")) is .Err(.MalformedPayload)
 }
 
 test "MAC address parser and 102-byte Wake-on-LAN magic packet" {

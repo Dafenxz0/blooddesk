@@ -1394,8 +1394,13 @@ typedef struct {
 
     // Drag-and-drop upload queue
     wchar_t *upload_q[UPLOAD_QUEUE_CAP];
+    LONG upload_q_gen[UPLOAD_QUEUE_CAP];
     int upload_head, upload_tail, upload_count;
     HANDLE hUploadThread;
+    volatile LONG session_gen;
+    volatile LONG auth_challenged;
+    char last_tgt_host[192];
+    uint16_t last_tgt_port;
 
     // Video & metrics
     VideoPipeline vid;
@@ -1720,6 +1725,8 @@ static void vw_audio_handle_frame(const uint8_t *pl, size_t plen) {
     if (idx < 0) idx = 0;
     if (idx > 88) idx = 88;
     size_t nbytes = plen - 4u;
+    size_t max_bytes = ((size_t)AUD_RING_SLOTS * (size_t)AUD_MAX_SAMPLES) / 2u;
+    if (nbytes > max_bytes) return;
     size_t nsamples = nbytes * 2u;
     int16_t stack_pcm[2048];
     int16_t *pcm = nsamples <= 2048u ? stack_pcm : (int16_t *)malloc(nsamples * sizeof(int16_t));
@@ -2135,14 +2142,16 @@ static int is_private_or_loopback_host(const char *host) {
     if (len == 0 || len >= sizeof(clean)) return 0;
     memcpy(clean, s, len);
     clean[len] = '\0';
-    // Strip IPv6 %zone suffix
-    char *pct = strchr(clean, '%');
-    if (pct) *pct = '\0';
+    // Strip IPv6 %zone suffix only when checking an IPv6 literal (must contain ':').
+    if (strchr(clean, ':')) {
+        char *pct = strchr(clean, '%');
+        if (pct) *pct = '\0';
+    }
 
-    unsigned a = 0, b = 0, c = 0, d = 0;
-    char tail = 0;
-    if (sscanf(clean, "%u.%u.%u.%u%c", &a, &b, &c, &d, &tail) == 4 &&
-        a <= 255 && b <= 255 && c <= 255 && d <= 255) {
+    struct in_addr a4;
+    if (inet_pton(AF_INET, clean, &a4) == 1) {
+        const uint8_t *x = (const uint8_t *)&a4;
+        unsigned a = x[0], b = x[1];
         return (a == 127)
             || (a == 10)
             || (a == 192 && b == 168)
@@ -2227,6 +2236,14 @@ static void vw_reset_session_state(void) {
     vw_close_http_handles();
     vw_audio_close();
 
+    // Advance session generation and abort any in-flight upload tied to the old session.
+    InterlockedIncrement(&g_vw.session_gen);
+    EnterCriticalSection(&g_vw.upload_cs);
+    if (g_vw.hUpReq)     { WinHttpCloseHandle(g_vw.hUpReq); g_vw.hUpReq = NULL; }
+    if (g_vw.hUpConnect) { WinHttpCloseHandle(g_vw.hUpConnect); g_vw.hUpConnect = NULL; }
+    if (g_vw.hUpSession) { WinHttpCloseHandle(g_vw.hUpSession); g_vw.hUpSession = NULL; }
+    LeaveCriticalSection(&g_vw.upload_cs);
+
     EnterCriticalSection(&g_vw.rx_cs);
     EnterCriticalSection(&g_vw.tx_cs);
     gcm_close(&g_vw.gcm);
@@ -2238,20 +2255,28 @@ static void vw_reset_session_state(void) {
     g_vw.http_token[0] = '\0';
     InterlockedExchange(&g_vw.e2ee_on, 0);
     InterlockedExchange(&g_vw.authed, 0);
+    InterlockedExchange(&g_vw.auth_challenged, 0);
+    InterlockedExchange(&g_vw.jpeg_warned, 0);
     InterlockedExchange(&g_vw.audio_on, 0);
     LeaveCriticalSection(&g_vw.tx_cs);
     LeaveCriticalSection(&g_vw.rx_cs);
 
     EnterCriticalSection(&g_vw.vid_cs);
+    if (g_vw.last_tgt_port != g_vw.tgt.port || _stricmp(g_vw.last_tgt_host, g_vw.tgt.host) != 0) {
+        g_vw.vid.hevc_unavail = 0;
+        snprintf(g_vw.last_tgt_host, sizeof(g_vw.last_tgt_host), "%s", g_vw.tgt.host);
+        g_vw.last_tgt_port = g_vw.tgt.port;
+    }
     vp_destroy_dec(&g_vw.vid);
     LeaveCriticalSection(&g_vw.vid_cs);
 }
 
-// Background drag-and-drop file upload thread (POST /api/upload?name=...&token=...)
+// Background drag-and-drop file upload thread (POST /api/upload?name=... with X-BloodDesk-Token header)
 static DWORD WINAPI vw_upload_thread(LPVOID param) {
     (void)param;
     for (;;) {
         wchar_t *path = NULL;
+        LONG q_gen = 0;
         EnterCriticalSection(&g_vw.upload_cs);
         if (!g_vw.running || g_vw.upload_count == 0) {
             if (g_vw.hUploadThread) {
@@ -2261,6 +2286,7 @@ static DWORD WINAPI vw_upload_thread(LPVOID param) {
             while (g_vw.upload_count > 0) {
                 free(g_vw.upload_q[g_vw.upload_head]);
                 g_vw.upload_q[g_vw.upload_head] = NULL;
+                g_vw.upload_q_gen[g_vw.upload_head] = 0;
                 g_vw.upload_head = (g_vw.upload_head + 1) % UPLOAD_QUEUE_CAP;
                 g_vw.upload_count--;
             }
@@ -2268,12 +2294,18 @@ static DWORD WINAPI vw_upload_thread(LPVOID param) {
             return 0;
         }
         path = g_vw.upload_q[g_vw.upload_head];
+        q_gen = g_vw.upload_q_gen[g_vw.upload_head];
         g_vw.upload_q[g_vw.upload_head] = NULL;
+        g_vw.upload_q_gen[g_vw.upload_head] = 0;
         g_vw.upload_head = (g_vw.upload_head + 1) % UPLOAD_QUEUE_CAP;
         g_vw.upload_count--;
         LeaveCriticalSection(&g_vw.upload_cs);
 
         if (!path) continue;
+        if (q_gen != InterlockedCompareExchange(&g_vw.session_gen, 0, 0)) {
+            free(path);
+            continue;
+        }
         char host[192] = {0}, tok[160] = {0};
         uint16_t port = 0;
         int tls = 0;
@@ -2291,7 +2323,7 @@ static DWORD WINAPI vw_upload_thread(LPVOID param) {
         char name_utf8[260] = {0};
         WideCharToMultiByte(CP_UTF8, 0, base_w, -1, name_utf8, sizeof(name_utf8), NULL, NULL);
 
-        if (!tok[0]) {
+        if (!tok[0] || strpbrk(tok, "\r\n") != NULL) {
             vw_set_upload_text("Upload failed: no session token");
             if (IsWindow(g_vw.hwnd)) PostMessageW(g_vw.hwnd, WM_BD_HUD_UPDATE, 0, 0);
             free(path);
@@ -2317,12 +2349,13 @@ static DWORD WINAPI vw_upload_thread(LPVOID param) {
         }
         uint64_t total = (uint64_t)fsz.QuadPart;
 
-        char name_enc[780], tok_enc[500], req_path_a[1400];
-        wchar_t whost[196] = {0}, wpath[1400] = {0};
+        char name_enc[780], req_path_a[1024];
+        wchar_t whost[196] = {0}, wpath[1024] = {0}, wtok[160] = {0}, whdr[256] = {0};
         vw_url_encode(name_utf8, name_enc, sizeof(name_enc));
-        vw_url_encode(tok, tok_enc, sizeof(tok_enc));
-        snprintf(req_path_a, sizeof(req_path_a), "/api/upload?name=%s&token=%s", name_enc, tok_enc);
-        MultiByteToWideChar(CP_UTF8, 0, req_path_a, -1, wpath, 1400);
+        snprintf(req_path_a, sizeof(req_path_a), "/api/upload?name=%s", name_enc);
+        MultiByteToWideChar(CP_UTF8, 0, req_path_a, -1, wpath, 1024);
+        MultiByteToWideChar(CP_UTF8, 0, tok, -1, wtok, 160);
+        _snwprintf(whdr, 256, L"Content-Type: application/octet-stream\r\nX-BloodDesk-Token: %ls\r\n", wtok);
         vw_format_winhttp_host(host, whost);
 
         int is_direct = is_private_or_loopback_host(host);
@@ -2334,7 +2367,7 @@ static DWORD WINAPI vw_upload_thread(LPVOID param) {
         HINTERNET hReq = hCon ? WinHttpOpenRequest(hCon, L"POST", wpath, NULL,
             WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, tls ? WINHTTP_FLAG_SECURE : 0) : NULL;
         EnterCriticalSection(&g_vw.upload_cs);
-        if (!g_vw.running) {
+        if (!g_vw.running || q_gen != InterlockedCompareExchange(&g_vw.session_gen, 0, 0)) {
             LeaveCriticalSection(&g_vw.upload_cs);
             if (hReq) WinHttpCloseHandle(hReq);
             if (hCon) WinHttpCloseHandle(hCon);
@@ -2349,6 +2382,8 @@ static DWORD WINAPI vw_upload_thread(LPVOID param) {
         DWORD http_sc = 0;
         int ok = 0;
         if (hSes && hCon && hReq && g_vw.running) {
+            DWORD redir = WINHTTP_DISABLE_REDIRECTS;
+            WinHttpSetOption(hReq, WINHTTP_OPTION_DISABLE_FEATURE, &redir, sizeof(redir));
             WinHttpSetTimeouts(hSes, 5000, 6000, 15000, 15000);
             if (is_lan_tls) {
                 DWORD sec_flags = SECURITY_FLAG_IGNORE_UNKNOWN_CA
@@ -2356,13 +2391,13 @@ static DWORD WINAPI vw_upload_thread(LPVOID param) {
                     | SECURITY_FLAG_IGNORE_CERT_DATE_INVALID;
                 WinHttpSetOption(hReq, WINHTTP_OPTION_SECURITY_FLAGS, &sec_flags, sizeof(sec_flags));
             }
-            if (WinHttpSendRequest(hReq, L"Content-Type: application/octet-stream\r\n", (DWORD)-1L,
+            if (WinHttpSendRequest(hReq, whdr, (DWORD)-1L,
                     WINHTTP_NO_REQUEST_DATA, 0, (DWORD)total, 0)) {
                 uint8_t chunk[65536];
                 uint64_t sent = 0;
                 int last_pct = -1;
                 ok = 1;
-                while (sent < total && g_vw.running) {
+                while (sent < total && g_vw.running && q_gen == InterlockedCompareExchange(&g_vw.session_gen, 0, 0)) {
                     DWORD got = 0, wr = 0;
                     if (!ReadFile(hf, chunk, sizeof(chunk), &got, NULL) || got == 0) { ok = 0; break; }
                     if (!WinHttpWriteData(hReq, chunk, got, &wr) || wr != got) { ok = 0; break; }
@@ -2376,7 +2411,8 @@ static DWORD WINAPI vw_upload_thread(LPVOID param) {
                         if (IsWindow(g_vw.hwnd)) PostMessageW(g_vw.hwnd, WM_BD_HUD_UPDATE, 0, 0);
                     }
                 }
-                if (ok && g_vw.running && WinHttpReceiveResponse(hReq, NULL)) {
+                if (ok && g_vw.running && q_gen == InterlockedCompareExchange(&g_vw.session_gen, 0, 0) &&
+                    WinHttpReceiveResponse(hReq, NULL)) {
                     DWORD sz = sizeof(http_sc);
                     WinHttpQueryHeaders(hReq, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
                         WINHTTP_HEADER_NAME_BY_INDEX, &http_sc, &sz, WINHTTP_NO_HEADER_INDEX);
@@ -2407,6 +2443,7 @@ static void vw_enqueue_drop(HDROP hdrop) {
     UINT count = DragQueryFileW(hdrop, 0xFFFFFFFFu, NULL, 0);
     int added = 0;
     const wchar_t *error = NULL;
+    LONG cur_gen = InterlockedCompareExchange(&g_vw.session_gen, 0, 0);
     EnterCriticalSection(&g_vw.upload_cs);
     for (UINT i = 0; i < count; i++) {
         wchar_t path[MAX_PATH];
@@ -2422,6 +2459,7 @@ static void vw_enqueue_drop(HDROP hdrop) {
         if (!copy) { error = L"Out of memory. Nothing from this drop was queued."; break; }
         memcpy(copy, path, (size_t)(plen + 1u) * sizeof(wchar_t));
         g_vw.upload_q[g_vw.upload_tail] = copy;
+        g_vw.upload_q_gen[g_vw.upload_tail] = cur_gen;
         g_vw.upload_tail = (g_vw.upload_tail + 1) % UPLOAD_QUEUE_CAP;
         g_vw.upload_count++;
         added++;
@@ -2436,6 +2474,7 @@ static void vw_enqueue_drop(HDROP hdrop) {
             g_vw.upload_tail = (g_vw.upload_tail + UPLOAD_QUEUE_CAP - 1) % UPLOAD_QUEUE_CAP;
             free(g_vw.upload_q[g_vw.upload_tail]);
             g_vw.upload_q[g_vw.upload_tail] = NULL;
+            g_vw.upload_q_gen[g_vw.upload_tail] = 0;
             g_vw.upload_count--;
             added--;
         }
@@ -2833,10 +2872,21 @@ opened_enc:
         plen = rd_u32le(dec_buf + 12);
         if ((size_t)plen > (size_t)(dlen - 16)) { free(dec_buf); return; }
         pl = dec_buf + 16;
+    } else if (InterlockedCompareExchange(&g_vw.e2ee_on, 0, 0) != 0) {
+        vw_set_status("Rejected unencrypted packet after E2EE started");
+        if (IsWindow(g_vw.hwnd)) PostMessageW(g_vw.hwnd, WM_BD_STATUS, 0, 0);
+        vw_close_http_handles();
+        return;
     }
 
     switch (kind) {
         case BD_KIND_AUTH_CHALLENGE:
+            if (g_vw.authed || g_vw.e2ee_on || InterlockedExchange(&g_vw.auth_challenged, 1) != 0) {
+                vw_set_status("Rejected duplicate auth challenge");
+                if (IsWindow(g_vw.hwnd)) PostMessageW(g_vw.hwnd, WM_BD_STATUS, 0, 0);
+                vw_close_http_handles();
+                break;
+            }
             if (plen >= 65) {
                 const uint8_t *host_nonce = pl;
                 const uint8_t *host_pk = pl + 32;
@@ -2886,22 +2936,19 @@ opened_enc:
             }
             break;
         case BD_KIND_AUTH_OK:
-            // Host sends http_token in AuthOk payload BEFORE activating E2EE (flags=1) or when plain (flags=0).
+            if ((flags & 1) == 0 || !g_vw.has_pend_pin) {
+                vw_set_status("Host refused E2EE encryption");
+                InterlockedExchange(&g_vw.auth_rejected, 1);
+                if (IsWindow(g_vw.hwnd)) PostMessageW(g_vw.hwnd, WM_BD_STATUS, 0, 0);
+                vw_close_http_handles();
+                break;
+            }
+            // Host sends http_token in AuthOk payload right before starting E2EE (flags=1).
             if (plen > 0 && plen < sizeof(g_vw.http_token)) {
                 EnterCriticalSection(&g_vw.tx_cs);
                 memcpy(g_vw.http_token, pl, plen);
                 g_vw.http_token[plen] = '\0';
                 LeaveCriticalSection(&g_vw.tx_cs);
-            }
-            if ((flags & 1) == 0) {
-                InterlockedExchange(&g_vw.authed, 1);
-                InterlockedExchange(&g_vw.disconnected, 0);
-                vw_set_quality(1);
-                vw_send_ping();
-                if (IsWindow(g_vw.hwnd)) {
-                    PostMessageW(g_vw.hwnd, WM_BD_HIDE_OVERLAY, 0, 0);
-                    PostMessageW(g_vw.hwnd, WM_BD_HUD_UPDATE, 0, 0);
-                }
             }
             break;
         case BD_KIND_AUTH_REJECT:
@@ -3824,6 +3871,8 @@ int32_t bd_viewer_run(const uint8_t *target, size_t target_len, const uint8_t *p
     InitializeCriticalSection(&g_vw.aud_cs);
     InitializeCriticalSection(&g_vw.status_cs);
     InitializeCriticalSection(&g_vw.upload_cs);
+    snprintf(g_vw.last_tgt_host, sizeof(g_vw.last_tgt_host), "%s", g_vw.tgt.host);
+    g_vw.last_tgt_port = g_vw.tgt.port;
     g_vw.reconnect_event = CreateEventW(NULL, FALSE, FALSE, NULL);
     g_vw.running = 1;
     g_vw.grab_keys = 1;

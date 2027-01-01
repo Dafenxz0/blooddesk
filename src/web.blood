@@ -59,11 +59,14 @@ pub fn ws_encode_server_frame(mut out: std.bytes.Bytes, opcode: u8, payload: [u8
 pub fn ws_decode_frame(src: [u8], max_payload: u64) -> WsFrame fails { WebError } {
     if src.len < 2 { fail .Truncated }
     let b0 = src[0]
+    if (b0 & 0x70) != 0 { fail .InvalidFrame }
     let b1 = src[1]
     let fin = (b0 & 0x80) != 0
     let opcode = b0 & 0x0f
+    let is_ctrl = (opcode & 0x08) != 0
     let masked = (b1 & 0x80) != 0
     let len7: u64 = (b1 & 0x7f).to_u64()
+    if is_ctrl && (!fin || len7 > 125) { fail .InvalidFrame }
 
     let pos: u64 = 2
     let payload_len: u64 = if len7 < 126 {
@@ -152,7 +155,21 @@ pub fn build_ws_upgrade_response(client_key: str) -> str {
 /// Builds a compact hardened HTTP/1.1 response with strict security headers.
 pub fn build_http_response(status: str, content_type: str, body: str) -> str {
     let blen = body.len()
-    "HTTP/1.1 $status\r\nContent-Type: $content_type\r\nContent-Length: $blen\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\nContent-Security-Policy: default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' data:; connect-src 'self' ws: wss:; frame-ancestors 'none'\r\nConnection: close\r\n\r\n$body"
+    "HTTP/1.1 $status\r\nContent-Type: $content_type\r\nContent-Length: $blen\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\nContent-Security-Policy: default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'\r\nConnection: close\r\n\r\n$body"
+}
+
+priv fn html_escape(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 16)
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == '&' { out.push_str("&amp;") }
+        else if c == '<' { out.push_str("&lt;") }
+        else if c == '>' { out.push_str("&gt;") }
+        else if c == '"' { out.push_str("&quot;") }
+        else if c == '\'' { out.push_str("&#39;") }
+        else { out.push_byte(c) }
+    }
+    out.to_str() ?? ""
 }
 
 /// Builds the PWA Web App Manifest so Android Chrome can install BloodDesk full-screen.
@@ -170,6 +187,9 @@ pub fn viewer_html(
     pair_code: str,
     qr_svg: str,
 ) -> str {
+    let safe_id = html_escape(device_id_label)
+    let safe_pair = html_escape(pair_code)
+    let safe_qr = if qr_svg.is_empty() || qr_svg.starts_with("<svg") { qr_svg } else { "" }
     let head = """
 <!doctype html>
 <html lang="en">
@@ -179,7 +199,7 @@ pub fn viewer_html(
 <meta name="theme-color" content="#090A0E" />
 <meta name="mobile-web-app-capable" content="yes" />
 <link rel="manifest" href="/manifest.webmanifest" />
-<title>BloodDesk · $device_id_label</title>
+<title>BloodDesk · $safe_id</title>
 <style>
   :root {
     --bg: #090a0e;
@@ -407,7 +427,7 @@ pub fn viewer_html(
   <div class="dock" id="dockBar" role="toolbar" aria-label="Session controls">
     <div class="dock-id">
       <span id="statusDot" class="dot"></span>
-      <span class="hide-sm" id="hostAlias" style="cursor:pointer">$device_id_label</span>
+      <span class="hide-sm" id="hostAlias" style="cursor:pointer">$safe_id</span>
       <span class="badge-ro" id="roBadge" style="display:none">View only</span>
     </div>
     <div class="stats" id="statsBar" aria-label="Metrics">
@@ -497,7 +517,7 @@ pub fn viewer_html(
         </div>
         <div>
           <h1>BloodDesk</h1>
-          <div class="card-sub" id="cardHostSub" style="cursor:pointer">$device_id_label · ${screen_w}×${screen_h}</div>
+          <div class="card-sub" id="cardHostSub" style="cursor:pointer">$safe_id · ${screen_w}×${screen_h}</div>
         </div>
       </div>
       <label class="field-label" for="pinInput" data-i18n="pinLabel">PIN or password</label>
@@ -506,7 +526,7 @@ pub fn viewer_html(
       <button class="btn primary connect-btn" id="connectBtn" type="button" data-i18n="connect">Connect</button>
       <div class="card-foot">
         <button class="btn solid" id="langBtn" type="button" style="height:28px;font-size:11px">EN ▾</button>
-        <button class="btn solid" id="qrPreBtn" type="button" style="height:28px;font-size:11px" data-i18n="qrCode">QR Code</button>
+        <button class="btn solid" id="qrPreBtn" type="button" style="height:28px;font-size:11px;display:${if safe_qr.is_empty() && safe_pair.is_empty() { "none" } else { "inline-flex" }}" data-i18n="qrCode">QR Code</button>
       </div>
     </div>
   </div>
@@ -516,8 +536,8 @@ pub fn viewer_html(
   <div class="qr-box">
     <h1 id="qrTitle">Connect from mobile</h1>
     <p>Scan with BloodDesk Android app</p>
-    <div class="qr-frame">$qr_svg</div>
-    <div class="pair-code" id="pairCodeText">$pair_code</div>
+    <div class="qr-frame">$safe_qr</div>
+    <div class="pair-code" id="pairCodeText">$safe_pair</div>
     <div style="display:flex;gap:8px">
       <button class="btn primary" id="copyPairBtn" type="button" style="flex:1;height:36px">Copy code</button>
       <form method="dialog"><button class="btn solid" value="close" style="height:36px">Close</button></form>
@@ -562,7 +582,9 @@ pub fn viewer_html(
   const LANG_LIST = Object.keys(I18N);
   const connectBtn = document.getElementById('connectBtn');
   const fileListEl = document.getElementById('fileList');
-  let curLang = localStorage.getItem('bdk_lang') || ((navigator.language || 'en').slice(0, 2).toLowerCase());
+  let storedLang = '';
+  try { storedLang = localStorage.getItem('bdk_lang') || ''; } catch (_) {}
+  let curLang = storedLang || ((navigator.language || 'en').slice(0, 2).toLowerCase());
   if (!I18N[curLang]) curLang = 'en';
   const T = () => I18N[curLang];
   const hostAliasEl = document.getElementById('hostAlias');
@@ -677,7 +699,7 @@ pub fn viewer_html(
   async function fetchHostStatus() {
     if (!httpToken) return;
     try {
-      const res = await fetch('/api/status?token=' + encodeURIComponent(httpToken));
+      const res = await fetch('/api/status', { headers: { 'X-BloodDesk-Token': httpToken } });
       if (!res.ok) return;
       const st = await res.json();
       if (!st || typeof st !== 'object') return;
@@ -710,13 +732,13 @@ pub fn viewer_html(
   let lastMoveSent = 0, moveTimer = 0, pendingMove = null, decoding = false, frameQueue = [];
   let qualMode = location.protocol === 'https:' ? 2 : 1;
   const isMac = /Mac|iPhone|iPad|iPod/.test(navigator.platform || '') || /Macintosh/.test(navigator.userAgent || '');
-  const MOD_VKS = new Set([16, 17, 18, 91, 92, 160, 161, 162, 163, 164, 165]);
+  const MOD_VKS = new Set([16, 17, 18, 91, 92, 93, 160, 161, 162, 163, 164, 165, 224]);
   const heldBtns = new Set(), heldKeys = new Set(), heldVks = new Set();
   let macCmdPending = false, macCmdModVk = 0;
   // Shortcut modifier the host expects: Command (91) on a Mac host, Ctrl (17) elsewhere.
   let hostIsMac = false;
   function shortcutVk() { return hostIsMac ? 91 : 17; }
-  let wheelAccY = 0, pasteHandled = false, pasteTimer = 0;
+  let wheelAccY = 0, pasteHandled = false, pasteTimer = 0, pasteSeq = 0;
   const textEnc = new TextEncoder();
   const MAX_CLIPBOARD_BYTES = 1048000;
   function sendClipboardSafe(text) {
@@ -732,7 +754,7 @@ pub fn viewer_html(
 
   document.getElementById('langBtn').onclick = () => {
     curLang = LANG_LIST[(LANG_LIST.indexOf(curLang) + 1) % LANG_LIST.length];
-    localStorage.setItem('bdk_lang', curLang);
+    try { localStorage.setItem('bdk_lang', curLang); } catch (_) {}
     applyLang();
   };
   applyLang();
@@ -894,7 +916,7 @@ pub fn viewer_html(
     }
     if (!httpToken) return;
     try {
-      const res = await fetch('/api/files?token=' + encodeURIComponent(httpToken));
+      const res = await fetch('/api/files', { headers: { 'X-BloodDesk-Token': httpToken } });
       if (!res.ok) {
         let j = null;
         try { j = await res.json(); } catch {}
@@ -920,12 +942,23 @@ pub fn viewer_html(
         const nm = document.createElement('span'); nm.className = 'file-name'; nm.textContent = '↓ ' + f.name;
         const sz = document.createElement('span'); sz.className = 'file-sz'; sz.textContent = fmtBytes(Number(f.size) || 0);
         btn.appendChild(nm); btn.appendChild(sz);
-        btn.onclick = () => {
-          const a = document.createElement('a');
-          a.href = '/api/download?name=' + encodeURIComponent(f.name) + '&token=' + encodeURIComponent(httpToken);
-          a.download = f.name;
-          document.body.appendChild(a); a.click(); document.body.removeChild(a);
+        btn.onclick = async () => {
+          if (!httpToken) return;
           showToast('↓ ' + f.name);
+          try {
+            const res = await fetch('/api/download?name=' + encodeURIComponent(f.name), {
+              headers: { 'X-BloodDesk-Token': httpToken }
+            });
+            if (!res.ok) { showToast('✕ ' + f.name + ' (HTTP ' + res.status + ')'); return; }
+            const url = URL.createObjectURL(await res.blob());
+            const a = document.createElement('a');
+            a.href = url;
+            a.download = f.name;
+            document.body.appendChild(a); a.click(); document.body.removeChild(a);
+            setTimeout(() => URL.revokeObjectURL(url), 10000);
+          } catch {
+            showToast('✕ ' + f.name);
+          }
         };
         fileListEl.appendChild(btn);
       }
@@ -956,8 +989,8 @@ pub fn viewer_html(
     if (httpToken) {
       showToast('↗ ' + tag);
       try {
-        const res = await fetch('/api/upload?name=' + encodeURIComponent(uname) + '&token=' + encodeURIComponent(httpToken), {
-          method: 'POST', body: file
+        const res = await fetch('/api/upload?name=' + encodeURIComponent(uname), {
+          method: 'POST', headers: { 'X-BloodDesk-Token': httpToken }, body: file
         });
         let j = null;
         try { j = await res.json(); } catch {}
@@ -1194,9 +1227,11 @@ pub fn viewer_html(
     return new Uint8Array(await new Response(ds.readable).arrayBuffer());
   }
 
+  const MAX_DEC_W = 7680, MAX_DEC_H = 4320;
   async function decodeTileFrame(dv, off, len) {
     if (len < 8) return;
     const w = dv.getUint16(off, true), h = dv.getUint16(off + 2, true);
+    if (w === 0 || h === 0 || w > MAX_DEC_W || h > MAX_DEC_H) return;
     const ts = dv.getUint8(off + 5), dirty = dv.getUint16(off + 6, true);
     if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
     let pos = off + 8;
@@ -1208,17 +1243,21 @@ pub fn viewer_html(
       pos += 14;
       if (pos + dlen > end) break;
       const x0 = tx * ts, y0 = ty * ts;
-      if (enc === 0 && dlen === 4) ops.push({ enc: 0, x0, y0, tw, th, r: dv.getUint8(pos), g: dv.getUint8(pos + 1), b: dv.getUint8(pos + 2) });
-      else if (enc === 1) ops.push({ enc: 1, x0, y0, tw, th, raw: new Uint8ClampedArray(dv.buffer, dv.byteOffset + pos, dlen) });
-      else if (enc === 2) ops.push({ enc: 2, x0, y0, tw, th, p: inflateRaw(new Uint8Array(dv.buffer, dv.byteOffset + pos, dlen)) });
+      if (tw > 0 && th > 0 && x0 + tw <= w && y0 + th <= h) {
+        if (enc === 0 && dlen === 4) ops.push({ enc: 0, x0, y0, tw, th, r: dv.getUint8(pos), g: dv.getUint8(pos + 1), b: dv.getUint8(pos + 2) });
+        else if (enc === 1) ops.push({ enc: 1, x0, y0, tw, th, raw: new Uint8ClampedArray(dv.buffer, dv.byteOffset + pos, dlen) });
+        else if (enc === 2) ops.push({ enc: 2, x0, y0, tw, th, p: inflateRaw(new Uint8Array(dv.buffer, dv.byteOffset + pos, dlen)) });
+      }
       pos += dlen;
     }
     const jobs = [];
     for (const op of ops) if (op.enc === 2) jobs.push(op.p.then((raw) => { op.raw = new Uint8ClampedArray(raw.buffer, raw.byteOffset, raw.byteLength); }));
-    if (jobs.length) await Promise.all(jobs);
+    if (jobs.length) {
+      try { await Promise.all(jobs); } catch { return; }
+    }
     for (const op of ops) {
       if (op.enc === 0) { ctx.fillStyle = 'rgb(' + op.r + ',' + op.g + ',' + op.b + ')'; ctx.fillRect(op.x0, op.y0, op.tw, op.th); }
-      else if (op.raw) ctx.putImageData(new ImageData(op.raw, op.tw, op.th), op.x0, op.y0);
+      else if (op.raw && op.raw.length === op.tw * op.th * 4) ctx.putImageData(new ImageData(op.raw, op.tw, op.th), op.x0, op.y0);
     }
     frames++;
   }
@@ -1226,6 +1265,7 @@ pub fn viewer_html(
   async function decodeJpegFrame(dv, off, len) {
     if (len < 8) return;
     const w = dv.getUint16(off, true), h = dv.getUint16(off + 2, true), count = dv.getUint16(off + 6, true);
+    if (w === 0 || h === 0 || w > MAX_DEC_W || h > MAX_DEC_H) return;
     if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
     let pos = off + 8;
     const end = off + len, jobs = [];
@@ -1237,14 +1277,23 @@ pub fn viewer_html(
       jobs.push(createImageBitmap(blob).then((bmp) => ({ rx, ry, bmp })));
       pos += jlen;
     }
-    for (const item of await Promise.all(jobs)) { ctx.drawImage(item.bmp, item.rx, item.ry); item.bmp.close(); }
-    frames++;
+    const results = await Promise.allSettled(jobs);
+    let drew = false;
+    for (const r of results) {
+      if (r.status === 'fulfilled') {
+        drew = true;
+        ctx.drawImage(r.value.bmp, r.value.rx, r.value.ry);
+        r.value.bmp.close();
+      }
+    }
+    if (!results.length || drew) frames++;
   }
 
   let vdec = null, vdecW = 0, vdecH = 0, vdecTs = 0, vdecNeedKey = true, vdecErrCount = 0;
   function decodeH264Frame(dv, off, len) {
     if (len < 10) return;
     const w = dv.getUint16(off, true), h = dv.getUint16(off + 2, true);
+    if (w === 0 || h === 0 || w > MAX_DEC_W || h > MAX_DEC_H) return;
     const isKey = (dv.getUint8(off + 4) & 1) !== 0, nlen = dv.getUint32(off + 6, true);
     if (10 + nlen > len) return;
     if (typeof VideoDecoder === 'undefined') {
@@ -1257,29 +1306,48 @@ pub fn viewer_html(
     if (!vdec || vdec.state === 'closed' || vdecW !== w || vdecH !== h) {
       if (vdec && vdec.state !== 'closed') { try { vdec.close(); } catch {} }
       vdecW = w; vdecH = h; vdecNeedKey = true;
-      vdec = new VideoDecoder({
-        output: (vf) => {
-          vdecErrCount = 0;
-          if (canvas.width !== vf.displayWidth || canvas.height !== vf.displayHeight) {
-            canvas.width = vf.displayWidth; canvas.height = vf.displayHeight;
+      try {
+        vdec = new VideoDecoder({
+          output: (vf) => {
+            vdecErrCount = 0;
+            if (canvas.width !== vf.displayWidth || canvas.height !== vf.displayHeight) {
+              canvas.width = vf.displayWidth; canvas.height = vf.displayHeight;
+            }
+            ctx.drawImage(vf, 0, 0); vf.close(); frames++;
+          },
+          error: () => {
+            vdecNeedKey = true;
+            vdecErrCount++;
+            sendPacket(29, new Uint8Array(0));
+            if (vdecErrCount >= 3) fallbackToJpeg();
           }
-          ctx.drawImage(vf, 0, 0); vf.close(); frames++;
-        },
-        error: () => {
-          vdecNeedKey = true;
-          vdecErrCount++;
-          sendPacket(29, new Uint8Array(0));
-          if (vdecErrCount >= 3) fallbackToJpeg();
-        }
-      });
-      vdec.configure({ codec: 'avc1.4d0033', codedWidth: w, codedHeight: h, optimizeForLatency: true });
+        });
+        vdec.configure({ codec: 'avc1.4d0033', codedWidth: w, codedHeight: h, optimizeForLatency: true });
+      } catch {
+        if (vdec) { try { vdec.close(); } catch {} vdec = null; }
+        vdecNeedKey = true;
+        vdecErrCount++;
+        if (vdecErrCount >= 3) fallbackToJpeg();
+        return;
+      }
+    }
+    if (vdec.decodeQueueSize > 8) {
+      if (!isKey) { vdecNeedKey = true; sendPacket(29, new Uint8Array(0)); }
+      return;
     }
     if (vdecNeedKey && !isKey) return;
     if (isKey) vdecNeedKey = false;
-    vdec.decode(new EncodedVideoChunk({
-      type: isKey ? 'key' : 'delta', timestamp: (vdecTs += 16667),
-      data: new Uint8Array(dv.buffer, dv.byteOffset + off + 10, nlen)
-    }));
+    try {
+      vdec.decode(new EncodedVideoChunk({
+        type: isKey ? 'key' : 'delta', timestamp: (vdecTs += 16667),
+        data: new Uint8Array(dv.buffer, dv.byteOffset + off + 10, nlen)
+      }));
+    } catch {
+      vdecNeedKey = true;
+      vdecErrCount++;
+      sendPacket(29, new Uint8Array(0));
+      if (vdecErrCount >= 3) fallbackToJpeg();
+    }
   }
 
   async function processFrameQueue(kind, seq, dv, plen) {
@@ -1487,7 +1555,9 @@ pub fn viewer_html(
       bytesRx += ev.data.byteLength;
       const dv = new DataView(ev.data);
       if (dv.byteLength < 16) return;
+      if (dv.getUint8(0) !== 66 || dv.getUint8(1) !== 68 || dv.getUint8(2) !== 75 || dv.getUint8(3) !== 49) return;
       const kind = dv.getUint8(4), plen = dv.getUint32(12, true);
+      if (16 + plen > dv.byteLength) return;
       if (kind === 3 && plen >= 65) {
         challengeNonce = new Uint8Array(ev.data, 16, 32);
         const slen = dv.getUint8(16 + 64);
@@ -1575,7 +1645,7 @@ pub fn viewer_html(
       if (!shouldReconnect) allowControl = true;
       applyHostLimits();
       clearInterval(pingTimer); pingTimer = 0;
-      clearTimeout(pasteTimer);
+      pasteSeq++; pasteHandled = true; clearTimeout(pasteTimer); pasteTimer = 0;
       releaseAllInputs();
       dot.classList.remove('live');
       fpsEl.textContent = '--';
@@ -1629,8 +1699,7 @@ pub fn viewer_html(
   document.getElementById('connectBtn').onclick = manualConnect;
   pinInput.onkeydown = (e) => { if (e.key === 'Enter') manualConnect(); };
   const rawHash = location.hash.replace(/^#/, '');
-  const hashPin = new URLSearchParams(rawHash).get('pin') || (/^[0-9]{4,9}$/.test(rawHash) ? rawHash : '');
-  const urlPin = hashPin || new URLSearchParams(location.search).get('pin');
+  const urlPin = new URLSearchParams(rawHash).get('pin') || (/^[0-9]{4,9}$/.test(rawHash) ? rawHash : '');
   if (urlPin) {
     pinInput.value = urlPin;
     initRetryLeft = (location.protocol === 'https:') ? 2 : 1;
@@ -1727,16 +1796,25 @@ pub fn viewer_html(
     return k;
   }
   function sendUnicodeText(txt) {
-    for (let i = 0; i < txt.length; i++) {
-      const code = txt.charCodeAt(i);
+    const sendU16 = (u16) => {
+      const d = new Uint8Array(6), u = new Uint8Array(6);
+      const dd = new DataView(d.buffer), du = new DataView(u.buffer);
+      dd.setUint16(0, u16, true); dd.setUint16(2, 0xffff, true); d[4] = 1;
+      du.setUint16(0, u16, true); du.setUint16(2, 0xffff, true); u[4] = 0;
+      sendPacket(23, d); sendPacket(23, u);
+    };
+    for (const ch of txt) {
+      const code = ch.codePointAt(0);
       if (code >= 97 && code <= 122) { const vk = code - 32; sendKey(vk, true); sendKey(vk, false); continue; }
       if (code >= 65 && code <= 90) { sendKey(16, true); sendKey(code, true); sendKey(code, false); sendKey(16, false); continue; }
       if ((code >= 48 && code <= 57) || code === 32) { sendKey(code, true); sendKey(code, false); continue; }
-      const d = new Uint8Array(6), u = new Uint8Array(6);
-      const dd = new DataView(d.buffer), du = new DataView(u.buffer);
-      dd.setUint16(0, code, true); dd.setUint16(2, 0xffff, true); d[4] = 1;
-      du.setUint16(0, code, true); du.setUint16(2, 0xffff, true); u[4] = 0;
-      sendPacket(23, d); sendPacket(23, u);
+      if (code > 0xffff) {
+        const cp = code - 0x10000;
+        sendU16(0xd800 + (cp >> 10));
+        sendU16(0xdc00 + (cp & 0x3ff));
+        continue;
+      }
+      sendU16(code);
     }
   }
   let kbComposing = false, lastTouchMs = -1e9;
@@ -1762,19 +1840,21 @@ pub fn viewer_html(
       macCmdPending = false;
       if (hostLimits.no_clipboard) { e.preventDefault(); sendCtrlV(); return; }
       // Let the browser fire its native `paste` event (works on plain http:// too!) to sync local text before Ctrl+V.
+      const mySeq = ++pasteSeq;
       pasteHandled = false;
       clearTimeout(pasteTimer);
       pasteTimer = setTimeout(async () => {
-        if (pasteHandled) return;
+        pasteTimer = 0;
+        if (pasteHandled || mySeq !== pasteSeq) return;
         let ok = true;
         if (!hostLimits.no_clipboard && navigator.clipboard?.readText) {
           try {
             const txt = await navigator.clipboard.readText();
-            if (pasteHandled) return;
+            if (pasteHandled || mySeq !== pasteSeq) return;
             if (txt) ok = sendClipboardSafe(txt);
           } catch {}
         }
-        if (pasteHandled) return;
+        if (pasteHandled || mySeq !== pasteSeq) return;
         pasteHandled = true;
         if (ok) sendCtrlV();
       }, 50);
@@ -1831,8 +1911,10 @@ pub fn viewer_html(
     if (!allowControl || !ws || ws.readyState !== 1) return;
     const ae = document.activeElement;
     if (ae === pinInput || ae === clipText) return;
+    pasteSeq++;
     pasteHandled = true;
     clearTimeout(pasteTimer);
+    pasteTimer = 0;
     const txt = e.clipboardData ? e.clipboardData.getData('text/plain') : '';
     e.preventDefault();
     if (txt && !sendClipboardSafe(txt)) return;
@@ -1917,7 +1999,7 @@ pub fn viewer_html(
     });
     surf.addEventListener('contextmenu', (e) => e.preventDefault());
     surf.addEventListener('wheel', (e) => {
-      if (!allowControl) return; e.preventDefault();
+      if (!allowControl || hostLimits.view_only) return; e.preventDefault();
       const mult = e.deltaMode === 1 ? 34 : (e.deltaMode === 2 ? 400 : 1);
       const dy = (e.deltaY || 0) * mult;
       if (dy === 0) return;
@@ -1937,7 +2019,7 @@ pub fn viewer_html(
       if (!hostLimits.view_only && !hostLimits.no_keyboard && allowControl && e.data) sendUnicodeText(e.data);
     });
     surf.addEventListener('touchstart', (e) => {
-      if (!allowControl) return; e.preventDefault(); const now = performance.now(); lastTouchMs = now; clearTimeout(lpTimer); lpTimer = 0;
+      if (!allowControl || hostLimits.view_only) { if (hostLimits.view_only) notifyLimited(T().viewOnly); return; } e.preventDefault(); const now = performance.now(); lastTouchMs = now; clearTimeout(lpTimer); lpTimer = 0;
       if (e.touches.length === 1) {
         const t = e.touches[0]; tStart = now; tMoved = false; tX = t.clientX; tY = t.clientY;
         const nearPrevTap = (now - lastTapMs <= 320) && (Math.hypot(t.clientX - lastTapX, t.clientY - lastTapY) <= 40);
@@ -1961,7 +2043,7 @@ pub fn viewer_html(
       }
     }, { passive: false });
     surf.addEventListener('touchmove', (e) => {
-      if (!allowControl) return; e.preventDefault();
+      if (!allowControl || hostLimits.view_only) return; e.preventDefault();
       if (e.touches.length === 1) {
         const t = e.touches[0];
         const dist = Math.hypot(t.clientX - tX, t.clientY - tY);
@@ -2007,20 +2089,21 @@ pub fn viewer_html(
         if (e.changedTouches && e.changedTouches.length) sendMovePt(e.changedTouches[0].clientX, e.changedTouches[0].clientY);
         else if (pendingMove) sendMovePt(pendingMove[0], pendingMove[1]);
       };
+      const canCtrl = allowControl && !hostLimits.view_only;
       if (tapDragging) {
         tapDragging = false;
         tapDragArmed = false;
-        if (allowControl) flushEndPt();
+        if (canCtrl) flushEndPt();
         if (heldBtns.has(0)) { heldBtns.delete(0); sendPacket(21, new Uint8Array([0, 0])); }
         return;
       }
       const wasArmed = tapDragArmed;
       tapDragArmed = false;
-      if (allowControl && !tMoved && now - tStart < 450) {
+      if (canCtrl && !tMoved && now - tStart < 450) {
         flushEndPt();
         sendPacket(21, new Uint8Array([0, 1])); sendPacket(21, new Uint8Array([0, 0]));
         if (!wasArmed) { lastTapMs = now; lastTapX = tX; lastTapY = tY; }
-      } else if (allowControl && pendingMove) {
+      } else if (canCtrl && pendingMove) {
         sendMovePt(pendingMove[0], pendingMove[1]);
       }
     });

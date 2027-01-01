@@ -269,7 +269,7 @@ priv fn bench_wire_framing() needs { std.sys.Stdio } fails { std.sys.IoError, bl
     tmp.clear()
     blooddesk.proto.encode_key_event(mut tmp, blooddesk.proto.KeyInputEvent { vk: 65, scan: 30, down: true, modifiers: 0 })
     tmp.clear()
-    blooddesk.proto.encode_file_offer(mut tmp, blooddesk.proto.FileOfferInfo { transfer_id: 1, total_bytes: 1024, chunk_size: 512, filename: "ping.bin" })
+    blooddesk.proto.encode_file_offer(mut tmp, blooddesk.proto.FileOfferInfo { transfer_id: 1, total_bytes: 1024, chunk_size: 512, filename: "ping.bin" })?
     let _ = blooddesk.proto.decode_file_offer(tmp.view_of())?
 
     let out = std.bytes.Bytes.with_capacity(64)

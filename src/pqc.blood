@@ -171,7 +171,7 @@ priv fn sample_ntt(rho: [u8], col_j: u8, row_i: u8) -> [u32; 256] {
     for idx in 0..32 { seed[idx] = rho[idx] }
     seed[32] = col_j
     seed[33] = row_i
-    // 672 bytes (4 SHAKE128 blocks) yields >256 accepted samples with overwhelming probability (>1 - 2^-128).
+    // 840 bytes (5 SHAKE128 blocks) yields >256 accepted samples with overwhelming probability (>1 - 2^-128).
     let stream = std.crypto.shake128(seed, 840)
     let a: [u32; 256] = [0; 256]
     let j: u64 = 0
@@ -502,6 +502,7 @@ pub fn mlkem768_decaps(dk: [u8], ct: [u8]) -> [u8; 32] fails { PqcError } {
     let ek_pke = dk[1152..2336]
     let h_ek = dk[2336..2368]
     let z = dk[2368..2400]
+    if !std.crypto.ct_eq(std.crypto.sha3_256(ek_pke), h_ek) { fail .InvalidPublicKey }
 
     let m_prime = kpke_decrypt(dk_pke, ct)?
     let mh: [u8; 64] = [0; 64]
@@ -533,13 +534,15 @@ pub fn mlkem768_decaps(dk: [u8], ct: [u8]) -> [u8; 32] fails { PqcError } {
 priv fn combine_hybrid_secrets(
     x25519_ss: [u8; 32],
     mlkem_ss: [u8; 32],
+    mlkem_ct: [u8],
     ct_x25519: [u8; 32],
     pk_x25519: [u8; 32],
 ) -> [u8; 32] {
-    let buf = Vec.with_capacity<u8>(160)
+    let buf = Vec.with_capacity<u8>(160 + mlkem_ct.len)
     buf.push_bytes(std.bytes.of_str("BDK1-X25519-MLKEM768-v1").view_of())
     buf.push_bytes(mlkem_ss)
     buf.push_bytes(x25519_ss)
+    buf.push_bytes(mlkem_ct)
     buf.push_bytes(ct_x25519)
     buf.push_bytes(pk_x25519)
     std.crypto.sha3_256(buf.view_of())
@@ -568,7 +571,7 @@ pub fn hybrid_encaps(
         _ => fail .KeyExchangeFailed
     }
     let (mlkem_ct, pq_ss) = mlkem768_encaps(host_mlkem_ek)?
-    let combined = combine_hybrid_secrets(x_ss, pq_ss, eph_pk, host_x25519_pk)
+    let combined = combine_hybrid_secrets(x_ss, pq_ss, mlkem_ct.view_of(), eph_pk, host_x25519_pk)
     HybridEncap {
         x25519_ephemeral_pk: eph_pk
         mlkem_ct
@@ -586,5 +589,5 @@ pub fn hybrid_decaps(
         _ => fail .KeyExchangeFailed
     }
     let pq_ss = mlkem768_decaps(host_kp.mlkem.dk.view_of(), mlkem_ct)?
-    combine_hybrid_secrets(x_ss, pq_ss, client_x25519_pk, host_kp.x25519_pk)
+    combine_hybrid_secrets(x_ss, pq_ss, mlkem_ct, client_x25519_pk, host_kp.x25519_pk)
 }

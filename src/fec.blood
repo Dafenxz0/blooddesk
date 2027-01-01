@@ -73,6 +73,13 @@ pub fn Gf256.encode_parity(
         shard_len: u64,
         mut parity_out: Vec<u8>,
     ) {
+        let max_u64: u64 = 0xffff_ffff_ffff_ffff
+        if k == 0 || m == 0 || m > 255 || k > 256 || k + m > 256 || shard_len == 0
+            || shard_len > max_u64 / m || shard_len > max_u64 / k
+        {
+            parity_out.clear()
+            return
+        }
         let out_need = m * shard_len
         if parity_out.len() != out_need {
             parity_out.clear()
@@ -80,7 +87,6 @@ pub fn Gf256.encode_parity(
         } else {
             for idx in 0..out_need { parity_out[idx] = 0 }
         }
-        if k == 0 || m == 0 || shard_len == 0 { return }
 
         let tbl = gf.mul_tbl.view_of()
         for p in 0..m {
@@ -114,8 +120,16 @@ priv fn rs_reconstruct(
         shard_len: u64,
         mut out: Vec<u8>,
     ) -> bool {
+        if k == 0 || m > 255 || k > 256 || k + m > 256 || shard_len == 0 {
+            return false
+        }
         let total = k + m
-        if k == 0 || shard_len == 0 || present.len < total || shards_flat.len < total * shard_len {
+        let max_u64: u64 = 0xffff_ffff_ffff_ffff
+        if shard_len > max_u64 / total {
+            return false
+        }
+        let total_bytes = total * shard_len
+        if present.len < total || shards_flat.len < total_bytes {
             return false
         }
         let need = k * shard_len
@@ -246,6 +260,7 @@ pub fn encode_udp_shard(
     shard_data: [u8],
 ) {
     dst.clear()
+    if shard_data.len > 65_535 { return }
     dst.push_byte(UDP_MAGIC_0)
     dst.push_byte(UDP_MAGIC_1)
     dst.push_byte(UDP_MAGIC_2)

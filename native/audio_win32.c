@@ -188,6 +188,10 @@ int32_t bd_audio_start(void) {
         const WAVEFORMATEXTENSIBLE *ex = (const WAVEFORMATEXTENSIBLE *)wfx;
         g_src_float = (memcmp(&ex->SubFormat, &BD_KSDATAFORMAT_SUBTYPE_IEEE_FLOAT, sizeof(GUID)) == 0);
     }
+    int fmt_ok = g_src_float
+        ? (g_src_bits == 32u)
+        : (g_src_bits == 16u || g_src_bits == 24u || g_src_bits == 32u);
+    if (!fmt_ok) { CoTaskMemFree(wfx); bd_audio_stop(); return -9; }
 
     if (rs_init(g_src_rate) != 0) { CoTaskMemFree(wfx); bd_audio_stop(); return -8; }
 
@@ -236,30 +240,34 @@ int32_t bd_audio_read_adpcm(uint8_t *out, size_t out_cap) {
             // Mix to mono and resample from g_src_rate (typically 48 kHz) down to 24 kHz.
             for (uint32_t si = 0; si < frames; si++) {
                 float mono = 0.0f;
-                if (g_src_float) {
+                if (g_src_float && g_src_bits == 32u) {
                     const float *fp = (const float *)data + (size_t)si * g_src_ch;
                     for (uint16_t c = 0; c < g_src_ch; c++) mono += fp[c];
                     mono /= (float)g_src_ch;
-                } else if (g_src_bits == 32u) {
+                } else if (!g_src_float && g_src_bits == 32u) {
                     const int32_t *ip = (const int32_t *)data + (size_t)si * g_src_ch;
                     for (uint16_t c = 0; c < g_src_ch; c++) mono += (float)ip[c] / 2147483648.0f;
                     mono /= (float)g_src_ch;
-                } else if (g_src_bits == 24u) {
+                } else if (!g_src_float && g_src_bits == 24u) {
                     const uint8_t *bp = (const uint8_t *)data + (size_t)si * g_src_ch * 3u;
                     for (uint16_t c = 0; c < g_src_ch; c++) {
                         int32_t v = ((int32_t)bp[c * 3u]) | ((int32_t)bp[c * 3u + 1u] << 8) | ((int32_t)(int8_t)bp[c * 3u + 2u] << 16);
                         mono += (float)v / 8388608.0f;
                     }
                     mono /= (float)g_src_ch;
-                } else {
+                } else if (!g_src_float && g_src_bits == 16u) {
                     const int16_t *sp = (const int16_t *)data + (size_t)si * g_src_ch;
                     for (uint16_t c = 0; c < g_src_ch; c++) mono += (float)sp[c] / 32768.0f;
                     mono /= (float)g_src_ch;
+                } else {
+                    break;
                 }
+                if (!(mono >= -16.0f && mono <= 16.0f)) mono = 0.0f;
                 float low[8];
                 size_t low_n = rs_push(mono, low, 8u);
                 for (size_t k = 0; k < low_n && pcm_n < 2048u; k++) {
                     float v = low[k];
+                    if (!(v >= -1.0f && v <= 1.0f)) v = 0.0f;
                     if (v > 0.999f) v = 0.999f;
                     if (v < -0.999f) v = -0.999f;
                     int16_t s16 = (int16_t)(v * 32767.0f);

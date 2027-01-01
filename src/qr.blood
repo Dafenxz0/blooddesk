@@ -215,6 +215,7 @@ pub fn clean_public_host(raw: str) -> str {
     for i in start..s.len() {
         let c = s.byte(i)
         if c == '/' || c == '?' || c == '#' { break }
+        if c == '@' || c <= 0x20 || c == 0x7f { return "" }
         out.push_byte(c)
     }
     out.to_str() ?? ""
@@ -240,13 +241,14 @@ pub fn format_wan_pair_code(public_host: str, pin: str) -> str {
     let suffix = ".trycloudflare.com"
     let is_cf = h.ends_with(suffix) && h.len() > suffix.len()
     let target = compact_wan_target(public_host)
+    if target.is_empty() || target.len() > 63 { return "" }
     let pin_val = parse_pin_digits(pin) & 0x000f_ffff
 
     // Check if Cloudflare slug fits compact 5-bit alphabet ([a-z-] only, len <= 63).
     let compact = is_cf && target.len() > 0 && target.len() <= 63 && is_cf_slug_5bit(target)
     let bits: Vec<u8> = Vec.with_capacity<u8>(512)
     push_bits(mut bits, if compact { 0 } else { 1 }, 1)
-    let tlen = if target.len() > 63 { 63 } else { target.len() }
+    let tlen = target.len()
     push_bits(mut bits, tlen.to_u32(), 6)
     push_bits(mut bits, pin_val, 20)
     if compact {

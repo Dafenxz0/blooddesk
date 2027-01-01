@@ -391,11 +391,13 @@ pub fn decode_key_event(src: [u8]) -> KeyInputEvent fails { ProtoError } {
 }
 
 /// Encodes a PeerRegistration payload.
-pub fn encode_peer_reg(mut out: std.bytes.Bytes, reg: PeerRegistration) {
-    out.push_u32_le(reg.device_id)
-    out.push_u16_le(reg.port)
+pub fn encode_peer_reg(mut out: std.bytes.Bytes, reg: PeerRegistration) fails { ProtoError } {
     let hb = std.bytes.of_str(reg.host)
     let pb = std.bytes.of_str(reg.pubkey_hex)
+    if hb.len() >= 65_536 { fail .PayloadTooLarge { len: hb.len() } }
+    if pb.len() >= 65_536 { fail .PayloadTooLarge { len: pb.len() } }
+    out.push_u32_le(reg.device_id)
+    out.push_u16_le(reg.port)
     out.push_u16_le(hb.len().to_u16())
     out.push_bytes(hb.view_of())
     out.push_u16_le(pb.len().to_u16())
@@ -418,11 +420,12 @@ pub fn decode_peer_reg(src: [u8]) -> PeerRegistration fails { ProtoError } {
 }
 
 /// Encodes a FileOfferInfo payload.
-pub fn encode_file_offer(mut out: std.bytes.Bytes, info: FileOfferInfo) {
+pub fn encode_file_offer(mut out: std.bytes.Bytes, info: FileOfferInfo) fails { ProtoError } {
+    let nb = std.bytes.of_str(info.filename)
+    if nb.len() >= 65_536 { fail .PayloadTooLarge { len: nb.len() } }
     out.push_u32_le(info.transfer_id)
     out.push_u64_le(info.total_bytes)
     out.push_u32_le(info.chunk_size)
-    let nb = std.bytes.of_str(info.filename)
     out.push_u16_le(nb.len().to_u16())
     out.push_bytes(nb.view_of())
 }
@@ -484,7 +487,7 @@ pub fn parse_device_id(raw: str) -> u32 fails { ProtoError } {
         acc = acc * 10 + (ch - '0').to_u64()
         digits += 1
     }
-    if digits != 9 { fail .MalformedPayload }
+    if digits != 9 || acc < 100_000_000 || acc > 999_999_999 { fail .MalformedPayload }
     acc.to_u32()
 }
 

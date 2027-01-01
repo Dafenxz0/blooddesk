@@ -58,3 +58,32 @@ test "adaptive FEC parity scales cleanly with live packet loss" {
     assert compute_fec_shards(10, 20) == 4
     assert compute_fec_shards(10, 50) == 5
 }
+
+test "RS FEC rejects invalid k/m bounds, overflow shard_len, and oversized UDP shard" {
+    let gf = Gf256.new()
+    let src: [u8; 16] = [1; 16]
+    let parity: Vec<u8> = [0xaa, 0xbb]
+    gf.encode_parity(src, 0, 2, 8, mut parity)
+    assert parity.len() == 0
+    gf.encode_parity(src, 200, 57, 8, mut parity)
+    assert parity.len() == 0
+    gf.encode_parity(src, 2, 256, 8, mut parity)
+    assert parity.len() == 0
+    gf.encode_parity(src, 2, 2, 0xffff_ffff_ffff_ffff, mut parity)
+    assert parity.len() == 0
+
+    let flat: [u8; 16] = [0; 16]
+    let pres: [bool; 4] = [true; 4]
+    let out: Vec<u8> = []
+    assert !rs_reconstruct(gf, flat, pres, 0, 2, 8, mut out)
+    assert !rs_reconstruct(gf, flat, pres, 200, 57, 8, mut out)
+    assert !rs_reconstruct(gf, flat, pres, 2, 256, 8, mut out)
+    assert !rs_reconstruct(gf, flat, pres, 2, 2, 0xffff_ffff_ffff_ffff, mut out)
+
+    let pkt = std.bytes.Bytes.with_capacity(64)
+    let big: Vec<u8> = Vec.filled<u8>(65_536, 0x55)
+    encode_udp_shard(mut pkt, 1, 0, 1, 1, 1, 1, 65_536, 0, big.view_of())
+    assert pkt.len() == 0
+    encode_udp_shard(mut pkt, 1, 0, 1, 1, 1, 1, 4, 0, [1, 2, 3, 4])
+    assert pkt.len() == 32
+}

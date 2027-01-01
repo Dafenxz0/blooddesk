@@ -62,7 +62,7 @@ static int is_window_cloaked(HWND hwnd) {
     static int tried = 0;
     if (!tried) {
         tried = 1;
-        HMODULE mod = LoadLibraryW(L"dwmapi.dll");
+        HMODULE mod = LoadLibraryExW(L"dwmapi.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
         if (mod) fn = (PFN_DwmGetWindowAttribute)GetProcAddress(mod, "DwmGetWindowAttribute");
     }
     if (!fn) return 0;
@@ -108,7 +108,7 @@ static void get_target_drawn_size(HWND hwnd, int ww, int wh, int *out_w, int *ou
     static int tried = 0;
     if (!tried) {
         tried = 1;
-        HMODULE u = GetModuleHandleW(L"user32.dll"), sc = LoadLibraryW(L"shcore.dll");
+        HMODULE u = GetModuleHandleW(L"user32.dll"), sc = LoadLibraryExW(L"shcore.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
         if (u) win_dpi = (PFN_GetDpiForWindow)GetProcAddress(u, "GetDpiForWindow");
         if (sc) mon_dpi = (PFN_GetDpiForMonitor)GetProcAddress(sc, "GetDpiForMonitor");
     }
@@ -175,6 +175,7 @@ static BOOL CALLBACK enum_list_cb(HWND hwnd, LPARAM lp) {
 
 int32_t bd_win_list_windows(uint8_t *dst, size_t cap) {
     if (!dst || cap < 2) return -1;
+    if (cap > (size_t)INT32_MAX) cap = (size_t)INT32_MAX;
     dst[0] = '\0';
     WinListCtx ctx = { dst, cap, 0 };
     EnumWindows(enum_list_cb, (LPARAM)&ctx);
@@ -714,7 +715,10 @@ int32_t bd_win_dxgi_read_gpu(
 static int32_t dxgi_capture_rgba(uint8_t *dst, size_t dst_cap, uint32_t *out_w, uint32_t *out_h) {
     if (g_target_hwnd) return -1;
     if (!dxgi_try_init()) return -1;
+    if (g_dxgi_w <= 0 || g_dxgi_h <= 0) return -1;
+    if ((size_t)g_dxgi_w > SIZE_MAX / 4u / (size_t)g_dxgi_h) return -1;
     size_t need = (size_t)g_dxgi_w * (size_t)g_dxgi_h * 4u;
+    if (need > (size_t)INT32_MAX) return -1;
     if (out_w) *out_w = (uint32_t)g_dxgi_w;
     if (out_h) *out_h = (uint32_t)g_dxgi_h;
     if (!dst || dst_cap < need) return -2;
@@ -1069,7 +1073,9 @@ int32_t bd_win_capture_rgba(uint8_t *dst, size_t dst_cap, uint32_t *out_w, uint3
     if (g_target_hwnd) {
         int ow = g_target_w, oh = g_target_h;
         if (ow < 2 || oh < 2) return -1;
+        if ((size_t)ow > SIZE_MAX / 4u / (size_t)oh) return -1;
         size_t need = (size_t)ow * (size_t)oh * 4u;
+        if (need > (size_t)INT32_MAX) return -1;
         if (out_w) *out_w = (uint32_t)ow;
         if (out_h) *out_h = (uint32_t)oh;
         if (!dst || dst_cap < need) return -2;
@@ -1157,7 +1163,9 @@ int32_t bd_win_capture_rgba(uint8_t *dst, size_t dst_cap, uint32_t *out_w, uint3
     int w = mr.right - mr.left;
     int h = mr.bottom - mr.top;
     if (w <= 0 || h <= 0) return -1;
+    if ((size_t)w > SIZE_MAX / 4u / (size_t)h) return -1;
     size_t need = (size_t)w * (size_t)h * 4u;
+    if (need > (size_t)INT32_MAX) return -1;
     if (out_w) *out_w = (uint32_t)w;
     if (out_h) *out_h = (uint32_t)h;
     if (!dst || dst_cap < need) return -2;
@@ -1331,15 +1339,17 @@ int32_t bd_win_key_unicode(uint16_t utf16, uint8_t down) {
     return SendInput(1, &inp, sizeof(INPUT)) == 1 ? 0 : -1;
 }
 
+static int win_clipboard_is_private(void) {
+    static UINT fmt_ignore = 0, fmt_excl = 0;
+    if (!fmt_ignore) fmt_ignore = RegisterClipboardFormatW(L"Clipboard Viewer Ignore");
+    if (!fmt_excl) fmt_excl = RegisterClipboardFormatW(L"ExcludeClipboardContentFromMonitorProcessing");
+    return (fmt_ignore && IsClipboardFormatAvailable(fmt_ignore)) ||
+           (fmt_excl && IsClipboardFormatAvailable(fmt_excl));
+}
+
 // Returns current clipboard sequence number (0 if clipboard is marked private by a password manager!).
 uint32_t bd_win_clipboard_seq(void) {
-    static UINT fmt_ignore = 0, fmt_excl = 0;
-    if (!fmt_ignore) {
-        fmt_ignore = RegisterClipboardFormatW(L"Clipboard Viewer Ignore");
-        fmt_excl = RegisterClipboardFormatW(L"ExcludeClipboardContentFromMonitorProcessing");
-    }
-    if ((fmt_ignore && IsClipboardFormatAvailable(fmt_ignore)) ||
-        (fmt_excl && IsClipboardFormatAvailable(fmt_excl))) {
+    if (win_clipboard_is_private()) {
         return 0u;
     }
     return (uint32_t)GetClipboardSequenceNumber();
@@ -1356,21 +1366,32 @@ static int win_open_clipboard_retry(void) {
 
 int32_t bd_win_clipboard_get(uint8_t *dst, size_t dst_cap) {
     if (!dst || dst_cap < 2u) return -1;
-    if (bd_win_clipboard_seq() == 0u) return 0; // Never exfiltrate password-manager entries!
     if (!win_open_clipboard_retry()) return -2;
+    if (win_clipboard_is_private()) { CloseClipboard(); return 0; } // Never exfiltrate password-manager entries!
     HANDLE hdata = GetClipboardData(CF_UNICODETEXT);
     if (!hdata) { CloseClipboard(); return 0; }
+    size_t hbytes = GlobalSize(hdata);
+    size_t max_wchars = hbytes / sizeof(wchar_t);
+    if (max_wchars == 0) { CloseClipboard(); return 0; }
     const wchar_t *wstr = (const wchar_t *)GlobalLock(hdata);
     if (!wstr) { CloseClipboard(); return -3; }
+    size_t wtotal = wcsnlen(wstr, max_wchars);
+    if (wtotal == 0) {
+        GlobalUnlock(hdata);
+        CloseClipboard();
+        dst[0] = '\0';
+        return 0;
+    }
+    if (wtotal > (size_t)INT32_MAX) wtotal = (size_t)INT32_MAX;
     size_t cap = dst_cap > (size_t)INT32_MAX ? (size_t)INT32_MAX : dst_cap;
-    int needed = WideCharToMultiByte(CP_UTF8, 0, wstr, -1, (char *)dst, (int)cap, NULL, NULL);
+    int needed = WideCharToMultiByte(CP_UTF8, 0, wstr, (int)wtotal, (char *)dst, (int)(cap - 1u), NULL, NULL);
     if (needed > 0) {
         GlobalUnlock(hdata);
         CloseClipboard();
-        return needed - 1;
+        dst[needed] = '\0';
+        return needed;
     }
     if (GetLastError() == ERROR_INSUFFICIENT_BUFFER) {
-        size_t wtotal = wcslen(wstr);
         size_t lo = 0, hi = wtotal;
         while (lo < hi) {
             size_t mid = lo + (hi - lo + 1u) / 2u;
@@ -1393,6 +1414,7 @@ int32_t bd_win_clipboard_get(uint8_t *dst, size_t dst_cap) {
 
 int32_t bd_win_clipboard_set(const uint8_t *src, size_t len) {
     if (!src && len > 0) return -1;
+    if (len > (size_t)INT32_MAX) return -2;
     if (len == 0) {
         if (!win_open_clipboard_retry()) return -5;
         EmptyClipboard();
@@ -1406,9 +1428,11 @@ int32_t bd_win_clipboard_set(const uint8_t *src, size_t len) {
     const uint8_t *utf8 = src;
     size_t utf8_len = len;
     uint8_t *norm = NULL;
+    size_t norm_cap = 0;
     if (extra_cr > 0) {
         if (len > (size_t)INT32_MAX - extra_cr) return -2;
-        norm = (uint8_t *)malloc(len + extra_cr);
+        norm_cap = len + extra_cr;
+        norm = (uint8_t *)malloc(norm_cap);
         if (!norm) return -3;
         size_t o = 0;
         for (size_t i = 0; i < len; i++) {
@@ -1419,13 +1443,23 @@ int32_t bd_win_clipboard_set(const uint8_t *src, size_t len) {
         utf8_len = o;
     }
     int wlen = MultiByteToWideChar(CP_UTF8, 0, (const char *)utf8, (int)utf8_len, NULL, 0);
-    if (wlen <= 0) { free(norm); return -2; }
+    if (wlen <= 0) {
+        if (norm) { SecureZeroMemory(norm, norm_cap); free(norm); }
+        return -2;
+    }
     HGLOBAL hmem = GlobalAlloc(GMEM_MOVEABLE, (size_t)(wlen + 1) * sizeof(wchar_t));
-    if (!hmem) { free(norm); return -3; }
+    if (!hmem) {
+        if (norm) { SecureZeroMemory(norm, norm_cap); free(norm); }
+        return -3;
+    }
     wchar_t *wbuf = (wchar_t *)GlobalLock(hmem);
-    if (!wbuf) { GlobalFree(hmem); free(norm); return -4; }
+    if (!wbuf) {
+        GlobalFree(hmem);
+        if (norm) { SecureZeroMemory(norm, norm_cap); free(norm); }
+        return -4;
+    }
     int conv = MultiByteToWideChar(CP_UTF8, 0, (const char *)utf8, (int)utf8_len, wbuf, wlen);
-    free(norm);
+    if (norm) { SecureZeroMemory(norm, norm_cap); free(norm); }
     if (conv <= 0) { GlobalUnlock(hmem); GlobalFree(hmem); return -2; }
     wbuf[conv] = L'\0';
     GlobalUnlock(hmem);
@@ -1436,20 +1470,28 @@ int32_t bd_win_clipboard_set(const uint8_t *src, size_t len) {
     return 0;
 }
 
-static void bd_win_config_path_w(const wchar_t *name, wchar_t out[MAX_PATH]) {
+static FILE *win_open_regular_nofollow(const wchar_t *path, int for_write, int truncate, const char *stdio_mode);
+
+static int bd_win_config_path_w(const wchar_t *name, wchar_t out[MAX_PATH]) {
     wchar_t lad[MAX_PATH] = {0};
-    if (!GetEnvironmentVariableW(L"LOCALAPPDATA", lad, MAX_PATH)) wcscpy(lad, L".");
+    DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", lad, MAX_PATH);
+    if (n == 0 || n >= MAX_PATH) return 0;
     wchar_t dir[MAX_PATH];
-    _snwprintf(dir, MAX_PATH, L"%ls\\BloodDesk", lad);
+    int nd = _snwprintf(dir, MAX_PATH, L"%ls\\BloodDesk", lad);
+    if (nd <= 0 || (size_t)nd >= MAX_PATH) return 0;
     CreateDirectoryW(dir, NULL);
-    _snwprintf(out, MAX_PATH, L"%ls\\%ls", dir, name);
+    DWORD attrs = GetFileAttributesW(dir);
+    if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0 ||
+        (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0) return 0;
+    int np = _snwprintf(out, MAX_PATH, L"%ls\\%ls", dir, name);
+    return (np > 0 && (size_t)np < MAX_PATH);
 }
 
 int32_t bd_win_load_identity(uint8_t *out_seed, size_t cap) {
     if (!out_seed || cap < 32u) return 0;
     wchar_t path[MAX_PATH];
-    bd_win_config_path_w(L"identity.bin", path);
-    FILE *f = _wfopen(path, L"rb");
+    if (!bd_win_config_path_w(L"identity.bin", path)) return 0;
+    FILE *f = win_open_regular_nofollow(path, 0, 0, "rb");
     if (!f) return 0;
     size_t n = fread(out_seed, 1, 32u, f);
     fclose(f);
@@ -1459,19 +1501,37 @@ int32_t bd_win_load_identity(uint8_t *out_seed, size_t cap) {
 int32_t bd_win_save_identity(const uint8_t *seed, size_t len) {
     if (!seed || len < 32u) return -1;
     wchar_t path[MAX_PATH];
-    bd_win_config_path_w(L"identity.bin", path);
-    FILE *f = _wfopen(path, L"wb");
-    if (!f) return -2;
+    if (!bd_win_config_path_w(L"identity.bin", path)) return -2;
+    wchar_t tmp[MAX_PATH + 32];
+    int nw = _snwprintf(tmp, MAX_PATH + 32, L"%ls.tmp.%lu.%llu", path,
+        (unsigned long)GetCurrentProcessId(), (unsigned long long)GetTickCount64());
+    if (nw <= 0 || (size_t)nw >= MAX_PATH + 32) return -2;
+    HANDLE ht = CreateFileW(tmp, GENERIC_WRITE, 0, NULL, CREATE_NEW,
+        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+    if (ht == INVALID_HANDLE_VALUE) return -2;
+    int fd = _open_osfhandle((intptr_t)ht, _O_BINARY);
+    if (fd < 0) { CloseHandle(ht); DeleteFileW(tmp); return -2; }
+    FILE *f = _fdopen(fd, "wb");
+    if (!f) { _close(fd); DeleteFileW(tmp); return -2; }
     size_t n = fwrite(seed, 1, 32u, f);
-    fclose(f);
-    return n == 32u ? 0 : -3;
+    int fl = fflush(f);
+    int cl = fclose(f);
+    if (n != 32u || fl != 0 || cl != 0) {
+        DeleteFileW(tmp);
+        return -3;
+    }
+    if (!MoveFileExW(tmp, path, MOVEFILE_REPLACE_EXISTING)) {
+        DeleteFileW(tmp);
+        return -4;
+    }
+    return 0;
 }
 
 int32_t bd_win_load_password_hash(uint8_t *dst, size_t cap) {
     if (!dst || cap < 16u) return 0;
     wchar_t path[MAX_PATH];
-    bd_win_config_path_w(L"config.ini", path);
-    FILE *f = _wfopen(path, L"r");
+    if (!bd_win_config_path_w(L"config.ini", path)) return 0;
+    FILE *f = win_open_regular_nofollow(path, 0, 0, "r");
     if (!f) return 0;
     char line[256];
     int32_t res = 0;
@@ -1481,13 +1541,15 @@ int32_t bd_win_load_password_hash(uint8_t *dst, size_t cap) {
             char *nl = strpbrk(val, "\r\n");
             if (nl) *nl = '\0';
             size_t len = strlen(val);
-            if (len > 0 && len <= cap) {
+            if (len > 0 && len <= cap && len <= (size_t)INT32_MAX) {
                 memcpy(dst, val, len);
                 res = (int32_t)len;
             }
+            SecureZeroMemory(line, sizeof(line));
             break;
         }
     }
+    SecureZeroMemory(line, sizeof(line));
     fclose(f);
     return res;
 }
@@ -1512,7 +1574,8 @@ static int win_is_reserved_name(const char *s, size_t len) {
 
 static int win_downloads_dir(wchar_t *dir_out, size_t dir_cap) {
     wchar_t prof[MAX_PATH] = {0}, dl[MAX_PATH];
-    if (!GetEnvironmentVariableW(L"USERPROFILE", prof, MAX_PATH)) wcscpy(prof, L".");
+    DWORD n = GetEnvironmentVariableW(L"USERPROFILE", prof, MAX_PATH);
+    if (n == 0 || n >= MAX_PATH) return 0;
     int n1 = _snwprintf(dl, MAX_PATH, L"%ls\\Downloads", prof);
     if (n1 <= 0 || (size_t)n1 >= MAX_PATH) return 0;
     CreateDirectoryW(dl, NULL);
@@ -1708,7 +1771,7 @@ int32_t bd_win_save_password_hash(const uint8_t *hash, size_t len) {
         }
     }
     wchar_t path[MAX_PATH];
-    bd_win_config_path_w(L"config.ini", path);
+    if (!bd_win_config_path_w(L"config.ini", path)) return -2;
     SetLastError(0);
     FILE *in = win_open_regular_nofollow(path, 0, 0, "rb");
     if (!in) {
@@ -1760,6 +1823,7 @@ int32_t bd_win_save_password_hash(const uint8_t *hash, size_t len) {
             at_bol = has_nl;
         }
         if (ferror(in)) ok = 0;
+        SecureZeroMemory(line, sizeof(line));
         fclose(in);
     }
     if (ok && len > 0) {
@@ -1848,7 +1912,7 @@ int32_t bd_win_file_write_chunk(
         return 0;
     }
     const uint64_t max_file = 4ull * 1024ull * 1024ull * 1024ull;
-    if (!name || name_len == 0 || offset > max_file || (uint64_t)data_len > max_file - offset) return -1;
+    if (!name || name_len == 0 || offset > max_file || (uint64_t)data_len > max_file - offset || data_len > (size_t)INT32_MAX) return -1;
     wchar_t full[MAX_PATH];
     if (!sanitize_download_path(name, name_len, full, MAX_PATH)) return -1;
 
@@ -1949,6 +2013,7 @@ int32_t bd_win_file_read_chunk(
         return 0;
     }
     if (!out_buf || out_cap == 0) return -1;
+    if (out_cap > (size_t)INT32_MAX) out_cap = (size_t)INT32_MAX;
     wchar_t full[MAX_PATH];
     if (!resolve_existing_download_win(name, name_len, full, MAX_PATH)) return -1;
     if (!g_rd_f || wcscmp(full, g_rd_path) != 0) {
@@ -2124,6 +2189,7 @@ int32_t bd_p256_sign(const uint8_t *hash32, size_t hash_len, uint8_t *der_out, s
 // ---- Display enumeration, live resolution switching, and signed Virtual Display Driver (MttVDD) control ----
 int32_t bd_display_list(uint8_t *dst, size_t cap) {
     if (!dst || cap < 64u) return -1;
+    if (cap > (size_t)INT32_MAX) cap = (size_t)INT32_MAX;
     size_t pos = 0;
     DISPLAY_DEVICEW dd;
     memset(&dd, 0, sizeof(dd));
@@ -2188,15 +2254,121 @@ int32_t bd_display_set_mode(int32_t mon_idx, uint32_t width, uint32_t height, ui
     return -3;
 }
 
-static int run_cmd_capture(const char *cmd, char *out, size_t cap) {
-    FILE *p = _popen(cmd, "r");
-    if (!p) return -1;
+static int is_valid_pnp_inst_id(const char *s) {
+    if (!s || !s[0]) return 0;
     size_t n = 0;
-    if (out && cap > 1u) {
-        n = fread(out, 1, cap - 1u, p);
-        out[n] = '\0';
+    for (; s[n]; n++) {
+        unsigned char c = (unsigned char)s[n];
+        int ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                 (c >= '0' && c <= '9') || c == '\\' || c == '_' || c == '&' || c == '-';
+        if (!ok) return 0;
     }
-    return _pclose(p);
+    return n > 0 && n < 160u;
+}
+
+static int run_pnputil(const wchar_t *args, char *out, size_t cap) {
+    wchar_t sysdir[MAX_PATH] = {0};
+    UINT sn = GetSystemDirectoryW(sysdir, MAX_PATH);
+    if (sn == 0 || sn >= MAX_PATH) return -1;
+    wchar_t exe[MAX_PATH + 16];
+    int ne = _snwprintf(exe, MAX_PATH + 16, L"%ls\\pnputil.exe", sysdir);
+    if (ne <= 0 || (size_t)ne >= MAX_PATH + 16) return -1;
+    wchar_t cmd[MAX_PATH + 256];
+    int nc = _snwprintf(cmd, MAX_PATH + 256, L"\"%ls\" %ls", exe, args);
+    if (nc <= 0 || (size_t)nc >= MAX_PATH + 256) return -1;
+
+    HANDLE out_r = NULL, out_w = NULL;
+    if (out && cap > 1u) {
+        out[0] = '\0';
+        SECURITY_ATTRIBUTES sa = { sizeof(sa), NULL, TRUE };
+        if (!CreatePipe(&out_r, &out_w, &sa, 0)) return -1;
+        SetHandleInformation(out_r, HANDLE_FLAG_INHERIT, 0);
+    }
+
+    STARTUPINFOW si;
+    PROCESS_INFORMATION pi;
+    memset(&si, 0, sizeof(si));
+    memset(&pi, 0, sizeof(pi));
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE;
+    BOOL inherit = FALSE;
+    SIZE_T attr_sz = 0;
+    LPPROC_THREAD_ATTRIBUTE_LIST attr_list = NULL;
+    STARTUPINFOEXW siex;
+    memset(&siex, 0, sizeof(siex));
+    STARTUPINFOW *use_si = &si;
+    DWORD flags = CREATE_NO_WINDOW;
+
+    if (out_w) {
+        si.dwFlags |= STARTF_USESTDHANDLES;
+        si.hStdOutput = out_w;
+        si.hStdError = GetStdHandle(STD_ERROR_HANDLE);
+        si.hStdInput = INVALID_HANDLE_VALUE;
+        InitializeProcThreadAttributeList(NULL, 1, 0, &attr_sz);
+        if (attr_sz > 0) {
+            attr_list = (LPPROC_THREAD_ATTRIBUTE_LIST)HeapAlloc(GetProcessHeap(), 0, attr_sz);
+            if (attr_list && InitializeProcThreadAttributeList(attr_list, 1, 0, &attr_sz)) {
+                HANDLE hlist[1] = { out_w };
+                if (UpdateProcThreadAttribute(attr_list, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+                        hlist, sizeof(hlist), NULL, NULL)) {
+                    siex.StartupInfo = si;
+                    siex.StartupInfo.cb = sizeof(siex);
+                    siex.lpAttributeList = attr_list;
+                    use_si = &siex.StartupInfo;
+                    flags |= EXTENDED_STARTUPINFO_PRESENT;
+                    inherit = TRUE;
+                }
+            }
+        }
+        if (!inherit) {
+            if (attr_list) {
+                DeleteProcThreadAttributeList(attr_list);
+                HeapFree(GetProcessHeap(), 0, attr_list);
+                attr_list = NULL;
+            }
+            inherit = TRUE;
+        }
+    }
+
+    BOOL ok = CreateProcessW(exe, cmd, NULL, NULL, inherit, flags, NULL, NULL, use_si, &pi);
+    if (attr_list) {
+        DeleteProcThreadAttributeList(attr_list);
+        HeapFree(GetProcessHeap(), 0, attr_list);
+    }
+    if (out_w) CloseHandle(out_w);
+    if (!ok) {
+        if (out_r) CloseHandle(out_r);
+        return -1;
+    }
+    CloseHandle(pi.hThread);
+
+    if (out_r) {
+        size_t pos = 0;
+        char discard[512];
+        for (;;) {
+            DWORD got = 0;
+            if (pos + 1u < cap) {
+                DWORD room = (DWORD)(cap - 1u - pos);
+                if (!ReadFile(out_r, out + pos, room, &got, NULL) || got == 0) break;
+                pos += (size_t)got;
+            } else {
+                if (!ReadFile(out_r, discard, sizeof(discard), &got, NULL) || got == 0) break;
+            }
+        }
+        out[pos] = '\0';
+        CloseHandle(out_r);
+    }
+
+    DWORD wait_rc = WaitForSingleObject(pi.hProcess, 10000u);
+    DWORD exit_code = 1;
+    if (wait_rc == WAIT_OBJECT_0) {
+        GetExitCodeProcess(pi.hProcess, &exit_code);
+    } else {
+        TerminateProcess(pi.hProcess, 1);
+    }
+    CloseHandle(pi.hProcess);
+    return (int)exit_code;
 }
 
 // action: 0 = status (returns 1 if installed & active, 2 if installed & disabled, 0 if not installed),
@@ -2205,7 +2377,7 @@ static int run_cmd_capture(const char *cmd, char *out, size_t cap) {
 int32_t bd_display_vdd_manage(int32_t action, uint32_t width, uint32_t height, uint32_t hz) {
     char buf[4096];
     memset(buf, 0, sizeof(buf));
-    run_cmd_capture("pnputil /enum-devices /class Display 2>nul", buf, sizeof(buf));
+    run_pnputil(L"/enum-devices /class Display", buf, sizeof(buf));
     const char *hit = strstr(buf, "MttVDD");
     if (!hit) hit = strstr(buf, "Virtual Display Driver");
     if (!hit) hit = strstr(buf, "ROOT\\MTTVDD");
@@ -2231,6 +2403,9 @@ int32_t bd_display_vdd_manage(int32_t action, uint32_t width, uint32_t height, u
             k++;
         }
         inst_id[k] = '\0';
+        if (!is_valid_pnp_inst_id(inst_id)) {
+            return -2;
+        }
     }
     if (action == 0) {
         // Check if disabled/stopped near the matched entry
@@ -2244,25 +2419,32 @@ int32_t bd_display_vdd_manage(int32_t action, uint32_t width, uint32_t height, u
         if (strstr(seg, "Disabled") || strstr(seg, "Deshabilitado") || strstr(seg, "Stopped")) return 2;
         return 1;
     }
+    wchar_t winst[160];
+    if (MultiByteToWideChar(CP_UTF8, 0, inst_id, -1, winst, 160) <= 0) return -2;
     if (action == 1) {
-        // Write requested custom resolution into MttVDD's C:\IddSampleDriver\option.txt if directory exists
+        // Write requested custom resolution into MttVDD's C:\IddSampleDriver\option.txt if directory exists (no reparse points)
         if (width >= 640u && height >= 480u) {
             if (hz < 30u || hz > 240u) hz = 60u;
-            FILE *f = fopen("C:\\IddSampleDriver\\option.txt", "w");
-            if (f) {
-                fprintf(f, "1\n%u, %u, %u\n", width, height, hz);
-                fclose(f);
+            DWORD dattrs = GetFileAttributesW(L"C:\\IddSampleDriver");
+            if (dattrs != INVALID_FILE_ATTRIBUTES &&
+                (dattrs & FILE_ATTRIBUTE_DIRECTORY) != 0 &&
+                (dattrs & FILE_ATTRIBUTE_REPARSE_POINT) == 0) {
+                FILE *f = win_open_regular_nofollow(L"C:\\IddSampleDriver\\option.txt", 1, 1, "w");
+                if (f) {
+                    fprintf(f, "1\n%u, %u, %u\n", width, height, hz);
+                    fclose(f);
+                }
             }
         }
-        char cmd[320];
-        snprintf(cmd, sizeof(cmd), "pnputil /enable-device \"%s\" >nul 2>&1", inst_id);
-        int rc = system(cmd);
+        wchar_t args[224];
+        if (_snwprintf(args, 224, L"/enable-device \"%ls\"", winst) <= 0) return -2;
+        int rc = run_pnputil(args, NULL, 0);
         return rc == 0 ? 1 : -2;
     }
     if (action == 2) {
-        char cmd[320];
-        snprintf(cmd, sizeof(cmd), "pnputil /disable-device \"%s\" >nul 2>&1", inst_id);
-        int rc = system(cmd);
+        wchar_t args[224];
+        if (_snwprintf(args, 224, L"/disable-device \"%ls\"", winst) <= 0) return -2;
+        int rc = run_pnputil(args, NULL, 0);
         return rc == 0 ? 1 : -2;
     }
     return -1;
@@ -2368,7 +2550,7 @@ int32_t bd_udp_wol(const uint8_t *mac6, uint32_t bcast_ip_be, uint16_t port) {
 typedef void (WINAPI *PFN_SendSAS)(BOOL AsUser);
 
 int32_t bd_send_sas(void) {
-    HMODULE mod = LoadLibraryW(L"sas.dll");
+    HMODULE mod = LoadLibraryExW(L"sas.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
     if (!mod) return -1;
     PFN_SendSAS pSendSAS = (PFN_SendSAS)(void *)GetProcAddress(mod, "SendSAS");
     if (!pSendSAS) { FreeLibrary(mod); return -2; }
@@ -2391,6 +2573,17 @@ static void WINAPI bd_svc_ctrl_handler(DWORD ctrl) {
     }
 }
 
+static int win_path_under_dir(const wchar_t *exe_full, const wchar_t *dir_env) {
+    wchar_t base[MAX_PATH] = {0}, base_full[MAX_PATH] = {0};
+    DWORD n = GetEnvironmentVariableW(dir_env, base, MAX_PATH);
+    if (n == 0 || n >= MAX_PATH) return 0;
+    DWORD nf = GetFullPathNameW(base, MAX_PATH, base_full, NULL);
+    if (nf == 0 || nf >= MAX_PATH) return 0;
+    while (nf > 0 && base_full[nf - 1] == L'\\') base_full[--nf] = L'\0';
+    if (nf == 0) return 0;
+    return (_wcsnicmp(exe_full, base_full, nf) == 0 && exe_full[nf] == L'\\');
+}
+
 static HANDLE spawn_system_console_host(DWORD sess_id) {
     HANDLE self_tok = NULL, dup_tok = NULL;
     if (!OpenProcessToken(GetCurrentProcess(), TOKEN_DUPLICATE | TOKEN_QUERY | TOKEN_ASSIGN_PRIMARY | TOKEN_ADJUST_SESSIONID, &self_tok)) {
@@ -2401,12 +2594,23 @@ static HANDLE spawn_system_console_host(DWORD sess_id) {
         return NULL;
     }
     CloseHandle(self_tok);
-    SetTokenInformation(dup_tok, TokenSessionId, &sess_id, sizeof(DWORD));
+    if (!SetTokenInformation(dup_tok, TokenSessionId, &sess_id, sizeof(DWORD))) {
+        CloseHandle(dup_tok);
+        return NULL;
+    }
 
     wchar_t exe[MAX_PATH] = {0};
-    GetModuleFileNameW(NULL, exe, MAX_PATH);
+    DWORD exen = GetModuleFileNameW(NULL, exe, MAX_PATH);
+    if (exen == 0 || exen >= MAX_PATH) {
+        CloseHandle(dup_tok);
+        return NULL;
+    }
     wchar_t cmd[MAX_PATH + 128];
-    _snwprintf(cmd, MAX_PATH + 128, L"\"%ls\" host --port 21118 --fps 60", exe);
+    int nc = _snwprintf(cmd, MAX_PATH + 128, L"\"%ls\" host --port 21118 --fps 60", exe);
+    if (nc <= 0 || (size_t)nc >= MAX_PATH + 128) {
+        CloseHandle(dup_tok);
+        return NULL;
+    }
 
     STARTUPINFOW si;
     PROCESS_INFORMATION pi;
@@ -2414,7 +2618,7 @@ static HANDLE spawn_system_console_host(DWORD sess_id) {
     memset(&pi, 0, sizeof(pi));
     si.cb = sizeof(si);
     si.lpDesktop = L"winsta0\\default";
-    BOOL ok = CreateProcessAsUserW(dup_tok, NULL, cmd, NULL, NULL, FALSE,
+    BOOL ok = CreateProcessAsUserW(dup_tok, exe, cmd, NULL, NULL, FALSE,
         CREATE_NO_WINDOW | NORMAL_PRIORITY_CLASS, NULL, NULL, &si, &pi);
     CloseHandle(dup_tok);
     if (!ok) return NULL;
@@ -2487,10 +2691,30 @@ int32_t bd_service_manage(int32_t action) {
         return res;
     }
     if (action == 1) {
-        wchar_t exe[MAX_PATH] = {0};
-        GetModuleFileNameW(NULL, exe, MAX_PATH);
+        wchar_t exe[MAX_PATH] = {0}, exe_full[MAX_PATH] = {0};
+        DWORD exen = GetModuleFileNameW(NULL, exe, MAX_PATH);
+        if (exen == 0 || exen >= MAX_PATH) {
+            fprintf(stderr, "[blooddesk] Refusing to install BloodDeskService: failed to resolve executable path.\n");
+            CloseServiceHandle(scm);
+            return -2;
+        }
+        DWORD fn = GetFullPathNameW(exe, MAX_PATH, exe_full, NULL);
+        if (fn == 0 || fn >= MAX_PATH) {
+            fprintf(stderr, "[blooddesk] Refusing to install BloodDeskService: failed to normalize executable path.\n");
+            CloseServiceHandle(scm);
+            return -2;
+        }
+        if (!win_path_under_dir(exe_full, L"ProgramFiles") && !win_path_under_dir(exe_full, L"ProgramW6432")) {
+            fprintf(stderr, "[blooddesk] Refusing to install LocalSystem service from '%ls'. Copy blooddesk.exe into %%ProgramFiles%%\\BloodDesk\\ and re-run service install from there.\n", exe_full);
+            CloseServiceHandle(scm);
+            return -2;
+        }
         wchar_t bin_path[MAX_PATH + 32];
-        _snwprintf(bin_path, MAX_PATH + 32, L"\"%ls\" service run", exe);
+        int nb = _snwprintf(bin_path, MAX_PATH + 32, L"\"%ls\" service run", exe_full);
+        if (nb <= 0 || (size_t)nb >= MAX_PATH + 32) {
+            CloseServiceHandle(scm);
+            return -2;
+        }
         SC_HANDLE svc = OpenServiceW(scm, BD_SVC_NAME, SERVICE_ALL_ACCESS);
         if (!svc) {
             svc = CreateServiceW(scm, BD_SVC_NAME, L"BloodDesk Remote Host (Lock Screen & UAC)",
@@ -2572,13 +2796,31 @@ int32_t bd_resolve_ipv4(const uint8_t *host, size_t host_len, uint8_t *out_ip4) 
 
 // Prompts the host user with a foreground modal Yes/No dialog when `--ask` is enabled.
 // The dialog runs on its own thread so the host can keep talking to the viewer while it is open.
-static wchar_t g_ask_msg[384];
-static HANDLE  g_ask_thread = NULL;
-static DWORD   g_ask_tid = 0;
+static INIT_ONCE        g_ask_once = INIT_ONCE_STATIC_INIT;
+static CRITICAL_SECTION g_ask_cs;
+static wchar_t          g_ask_msg[384];
+static HANDLE           g_ask_thread = NULL;
+static DWORD            g_ask_tid = 0;
+
+static BOOL CALLBACK ask_cs_init_cb(PINIT_ONCE once, PVOID param, PVOID *ctx) {
+    (void)once; (void)param; (void)ctx;
+    InitializeCriticalSection(&g_ask_cs);
+    return TRUE;
+}
+
+static void ask_cs_ensure(void) {
+    InitOnceExecuteOnce(&g_ask_once, ask_cs_init_cb, NULL, NULL);
+}
 
 static DWORD WINAPI ask_approval_thread(LPVOID param) {
     (void)param;
-    int ans = MessageBoxW(NULL, g_ask_msg, L"BloodDesk — Connection Request",
+    wchar_t local_msg[384];
+    ask_cs_ensure();
+    EnterCriticalSection(&g_ask_cs);
+    wcsncpy(local_msg, g_ask_msg, 383);
+    local_msg[383] = L'\0';
+    LeaveCriticalSection(&g_ask_cs);
+    int ans = MessageBoxW(NULL, local_msg, L"BloodDesk — Connection Request",
         MB_YESNO | MB_ICONQUESTION | MB_SYSTEMMODAL | MB_SETFOREGROUND);
     return (ans == IDYES) ? 1u : 0u;
 }
@@ -2591,6 +2833,8 @@ static BOOL CALLBACK ask_dismiss_cb(HWND h, LPARAM lp) {
 
 // Opens the dialog on the first call, then waits up to 1 s: 1 = allowed, 0 = refused, -1 = no answer yet.
 int32_t bd_ask_approval(const uint8_t *label, size_t label_len) {
+    ask_cs_ensure();
+    EnterCriticalSection(&g_ask_cs);
     if (!g_ask_thread) {
         wchar_t wlabel[256];
         wcscpy(wlabel, L"Remote viewer");
@@ -2600,38 +2844,67 @@ int32_t bd_ask_approval(const uint8_t *label, size_t label_len) {
             memcpy(tmp, label, take);
             tmp[take] = '\0';
             int n = MultiByteToWideChar(CP_UTF8, 0, tmp, -1, wlabel, 256);
-            if (n <= 0) wcscpy(wlabel, L"Remote viewer");
+            if (n <= 0) {
+                wcscpy(wlabel, L"Remote viewer");
+            } else {
+                for (int i = 0; wlabel[i]; i++) {
+                    if (wlabel[i] < 0x20u || wlabel[i] == 0x7Fu) wlabel[i] = L' ';
+                }
+            }
         }
         _snwprintf(g_ask_msg, 384, L"%ls has verified the PIN/password.\nAllow this remote session?", wlabel);
+        g_ask_msg[383] = L'\0';
         g_ask_thread = CreateThread(NULL, 0, ask_approval_thread, NULL, 0, &g_ask_tid);
-        if (!g_ask_thread) return 0;
+        if (!g_ask_thread) {
+            LeaveCriticalSection(&g_ask_cs);
+            return 0;
+        }
     }
+    HANDLE th = g_ask_thread;
+    LeaveCriticalSection(&g_ask_cs);
     DWORD code = 0;
-    if (WaitForSingleObject(g_ask_thread, 1000u) == WAIT_TIMEOUT) return -1;
-    GetExitCodeThread(g_ask_thread, &code);
-    CloseHandle(g_ask_thread);
-    g_ask_thread = NULL;
+    if (WaitForSingleObject(th, 1000u) == WAIT_TIMEOUT) return -1;
+    GetExitCodeThread(th, &code);
+    EnterCriticalSection(&g_ask_cs);
+    if (g_ask_thread == th) {
+        CloseHandle(g_ask_thread);
+        g_ask_thread = NULL;
+        g_ask_tid = 0;
+    }
+    LeaveCriticalSection(&g_ask_cs);
     return code == 1u ? 1 : 0;
 }
 
 // Closes a dialog whose viewer has already left.
 void bd_ask_approval_cancel(void) {
-    if (!g_ask_thread) return;
+    ask_cs_ensure();
+    EnterCriticalSection(&g_ask_cs);
+    HANDLE th = g_ask_thread;
+    DWORD tid = g_ask_tid;
+    LeaveCriticalSection(&g_ask_cs);
+    if (!th) return;
     do {
-        EnumThreadWindows(g_ask_tid, ask_dismiss_cb, 0);
-    } while (WaitForSingleObject(g_ask_thread, 100u) == WAIT_TIMEOUT);
-    CloseHandle(g_ask_thread);
-    g_ask_thread = NULL;
+        EnumThreadWindows(tid, ask_dismiss_cb, 0);
+    } while (WaitForSingleObject(th, 100u) == WAIT_TIMEOUT);
+    EnterCriticalSection(&g_ask_cs);
+    if (g_ask_thread == th) {
+        CloseHandle(g_ask_thread);
+        g_ask_thread = NULL;
+        g_ask_tid = 0;
+    }
+    LeaveCriticalSection(&g_ask_cs);
 }
 
-// ---- Pipe-backed headless remote shell (cmd.exe, non-blocking PeekNamedPipe, zero zombies) ----
+// ---- Pipe-backed headless remote shell (cmd.exe, Job Object cleanup, non-blocking pipes) ----
 static HANDLE g_sh_proc = NULL;
+static HANDLE g_sh_job  = NULL;
 static HANDLE g_sh_in_w = NULL;
 static HANDLE g_sh_out_r = NULL;
 
 void bd_shell_close(void) {
     if (g_sh_in_w)  { CloseHandle(g_sh_in_w);  g_sh_in_w = NULL; }
     if (g_sh_out_r) { CloseHandle(g_sh_out_r); g_sh_out_r = NULL; }
+    if (g_sh_job)   { CloseHandle(g_sh_job);   g_sh_job = NULL; }
     if (g_sh_proc) {
         if (WaitForSingleObject(g_sh_proc, 50u) == WAIT_TIMEOUT) {
             TerminateProcess(g_sh_proc, 0);
@@ -2645,6 +2918,16 @@ void bd_shell_close(void) {
 int32_t bd_shell_open(uint16_t cols, uint16_t rows) {
     (void)cols; (void)rows;
     bd_shell_close();
+    wchar_t sysdir[MAX_PATH] = {0};
+    UINT sn = GetSystemDirectoryW(sysdir, MAX_PATH);
+    if (sn == 0 || sn >= MAX_PATH) return -3;
+    wchar_t cmd_exe[MAX_PATH + 16];
+    int ne = _snwprintf(cmd_exe, MAX_PATH + 16, L"%ls\\cmd.exe", sysdir);
+    if (ne <= 0 || (size_t)ne >= MAX_PATH + 16) return -3;
+    wchar_t cmd_line[MAX_PATH + 32];
+    int nc = _snwprintf(cmd_line, MAX_PATH + 32, L"\"%ls\" /Q", cmd_exe);
+    if (nc <= 0 || (size_t)nc >= MAX_PATH + 32) return -3;
+
     SECURITY_ATTRIBUTES sa;
     sa.nLength = sizeof(sa);
     sa.lpSecurityDescriptor = NULL;
@@ -2658,29 +2941,70 @@ int32_t bd_shell_open(uint16_t cols, uint16_t rows) {
         return -2;
     }
     SetHandleInformation(out_r, HANDLE_FLAG_INHERIT, 0);
+    DWORD pipe_mode = PIPE_NOWAIT;
+    (void)SetNamedPipeHandleState(in_w, &pipe_mode, NULL, NULL);
 
-    STARTUPINFOW si;
-    memset(&si, 0, sizeof(si));
-    si.cb = sizeof(si);
-    si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
-    si.wShowWindow = SW_HIDE;
-    si.hStdInput = in_r;
-    si.hStdOutput = out_w;
-    si.hStdError = out_w;
+    HANDLE job = CreateJobObjectW(NULL, NULL);
+    if (job) {
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION jeli;
+        memset(&jeli, 0, sizeof(jeli));
+        jeli.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        if (!SetInformationJobObject(job, JobObjectExtendedLimitInformation, &jeli, sizeof(jeli))) {
+            CloseHandle(job);
+            job = NULL;
+        }
+    }
+
+    STARTUPINFOEXW siex;
+    memset(&siex, 0, sizeof(siex));
+    siex.StartupInfo.cb = sizeof(siex);
+    siex.StartupInfo.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
+    siex.StartupInfo.wShowWindow = SW_HIDE;
+    siex.StartupInfo.hStdInput = in_r;
+    siex.StartupInfo.hStdOutput = out_w;
+    siex.StartupInfo.hStdError = out_w;
+
+    SIZE_T attr_sz = 0;
+    InitializeProcThreadAttributeList(NULL, 1, 0, &attr_sz);
+    LPPROC_THREAD_ATTRIBUTE_LIST attr_list = attr_sz > 0
+        ? (LPPROC_THREAD_ATTRIBUTE_LIST)HeapAlloc(GetProcessHeap(), 0, attr_sz)
+        : NULL;
+    HANDLE hlist[2] = { in_r, out_w };
+    int have_attrs = 0;
+    if (attr_list && InitializeProcThreadAttributeList(attr_list, 1, 0, &attr_sz) &&
+        UpdateProcThreadAttribute(attr_list, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+            hlist, sizeof(hlist), NULL, NULL)) {
+        siex.lpAttributeList = attr_list;
+        have_attrs = 1;
+    }
 
     PROCESS_INFORMATION pi;
     memset(&pi, 0, sizeof(pi));
-    wchar_t cmd[] = L"cmd.exe /Q";
-    BOOL ok = CreateProcessW(NULL, cmd, NULL, NULL, TRUE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi);
+    DWORD cflags = CREATE_NO_WINDOW | CREATE_SUSPENDED | (have_attrs ? EXTENDED_STARTUPINFO_PRESENT : 0);
+    BOOL ok = CreateProcessW(cmd_exe, cmd_line, NULL, NULL, TRUE, cflags, NULL, NULL,
+        have_attrs ? &siex.StartupInfo : (siex.StartupInfo.cb = sizeof(STARTUPINFOW), &siex.StartupInfo), &pi);
+    if (attr_list) {
+        if (have_attrs) DeleteProcThreadAttributeList(attr_list);
+        HeapFree(GetProcessHeap(), 0, attr_list);
+    }
     CloseHandle(in_r);
     CloseHandle(out_w);
     if (!ok) {
+        if (job) CloseHandle(job);
         CloseHandle(in_w);
         CloseHandle(out_r);
         return -3;
     }
+    if (job) {
+        if (!AssignProcessToJobObject(job, pi.hProcess)) {
+            CloseHandle(job);
+            job = NULL;
+        }
+    }
+    ResumeThread(pi.hThread);
     CloseHandle(pi.hThread);
     g_sh_proc = pi.hProcess;
+    g_sh_job = job;
     g_sh_in_w = in_w;
     g_sh_out_r = out_r;
     return 0;
@@ -2702,9 +3026,33 @@ int32_t bd_shell_read(uint8_t *dst, size_t dst_cap) {
 
 int32_t bd_shell_write(const uint8_t *src, size_t len) {
     if (!g_sh_in_w || !src || len == 0) return -1;
-    DWORD wrote = 0;
-    if (!WriteFile(g_sh_in_w, src, (DWORD)(len > 65536u ? 65536u : len), &wrote, NULL)) return -1;
-    return (int32_t)wrote;
+    DWORD max_len = (DWORD)(len > 65536u ? 65536u : len);
+    ULONGLONG deadline = GetTickCount64() + 200u;
+    DWORD total = 0;
+    while (total < max_len) {
+        if (g_sh_proc && WaitForSingleObject(g_sh_proc, 0u) == WAIT_OBJECT_0) {
+            return total > 0 ? (int32_t)total : -1;
+        }
+        DWORD chunk = max_len - total;
+        if (chunk > 4096u) chunk = 4096u;
+        DWORD wrote = 0;
+        if (!WriteFile(g_sh_in_w, src + total, chunk, &wrote, NULL)) {
+            DWORD e = GetLastError();
+            if (e == ERROR_NO_DATA || e == ERROR_MORE_DATA) {
+                if (GetTickCount64() >= deadline) break;
+                Sleep(5u);
+                continue;
+            }
+            return total > 0 ? (int32_t)total : -1;
+        }
+        if (wrote == 0) {
+            if (GetTickCount64() >= deadline) break;
+            Sleep(5u);
+            continue;
+        }
+        total += wrote;
+    }
+    return (int32_t)total;
 }
 
 // Polls stdin up to timeout_ms: >0 bytes read, 0 timeout/no data, -1 EOF/error.

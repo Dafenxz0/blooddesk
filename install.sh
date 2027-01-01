@@ -72,6 +72,10 @@ fi
 
 REPO="https://github.com/Dafenxz0/blooddesk"
 if [ -n "$VERSION" ]; then
+  if ! printf '%s\n' "$VERSION" | grep -Eq '^v?[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.]+)?$'; then
+    echo "[blooddesk] Invalid version '$VERSION' (expected semver like v1.2.3)." >&2
+    exit 2
+  fi
   case "$VERSION" in
     v*) TAG="$VERSION" ;;
     *)  TAG="v$VERSION" ;;
@@ -87,14 +91,14 @@ case "$INSTALL_DIR" in
   *) INSTALL_DIR="$PWD/$INSTALL_DIR" ;;
 esac
 mkdir -p "$INSTALL_DIR"
-TMP="$INSTALL_DIR/.$ASSET.tmp.$$"
+TMP="$(mktemp "$INSTALL_DIR/.$ASSET.tmp.XXXXXX")"
 trap 'rm -f "$TMP"' EXIT
 
 echo "  Downloading BloodDesk ($ASSET)..."
 if command -v curl >/dev/null 2>&1; then
-  curl -fsSL --retry 3 --retry-delay 2 "$URL" -o "$TMP"
+  curl --proto '=https' --proto-redir '=https' -fsSL --retry 3 --retry-delay 2 "$URL" -o "$TMP"
 elif command -v wget >/dev/null 2>&1; then
-  wget -qO "$TMP" "$URL"
+  wget --https-only -qO "$TMP" "$URL"
 else
   echo "[blooddesk] curl or wget is required." >&2
   exit 1

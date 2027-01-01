@@ -11,6 +11,8 @@
 #include <bcrypt.h>
 #include <dwmapi.h>
 #include <shellapi.h>
+#include <shlobj.h>
+#include <objbase.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -61,7 +63,7 @@
 #define WM_UPD_DONE          (WM_USER + 4)
 #define WM_UPD_STOP_CHILDREN (WM_USER + 5)
 
-#define BD_CUR_VERSION  "3.5.1"
+#define BD_CUR_VERSION  "3.5.2"
 #define BD_REPO_SLUG    "Dafenxz0/blooddesk"
 
 extern int32_t bd_win_list_windows(uint8_t *dst, size_t cap);
@@ -124,6 +126,9 @@ typedef struct {
     const char *t_relay_cleared;
     const char *t_no_relay;
     const char *t_relay_fail;
+    const char *shortcut_btn;
+    const char *t_shortcut_ok;
+    const char *t_shortcut_fail;
 } LangPack;
 
 static const LangPack LANGS[LANG_COUNT] = {
@@ -143,7 +148,8 @@ static const LangPack LANGS[LANG_COUNT] = {
       "Actualizar %s", "Actualizando...", "Abriendo página de descarga...",
       "Fuente", "Pantalla completa",
       "Relay", "host:21116 (opcional)", "Relay guardado", "Relay quitado",
-      "Configura un servidor Relay para conectar por ID", "No se pudo abrir el túnel Relay" },
+      "Configura un servidor Relay para conectar por ID", "No se pudo abrir el túnel Relay",
+      "Acceso directo", "Acceso directo creado (%s)", "No se pudo crear el acceso directo" },
     // 1: English
     { "EN", "In session", "Online · 4G", "Tailscale P2P", "Starting...", "Ready · Wi-Fi",
       "Generating QR...", "Scan with BloodDesk Android", "Copy access code", "New",
@@ -160,7 +166,8 @@ static const LangPack LANGS[LANG_COUNT] = {
       "Update %s", "Updating...", "Opening release page...",
       "Source", "Full screen",
       "Relay", "host:21116 (optional)", "Relay saved", "Relay cleared",
-      "Set a Relay server to connect by Device ID", "Could not start Relay tunnel" },
+      "Set a Relay server to connect by Device ID", "Could not start Relay tunnel",
+      "Shortcut", "Shortcut created (%s)", "Could not create shortcut" },
     // 2: Français
     { "FR", "En session", "En ligne · 4G", "Tailscale P2P", "Connexion...", "Prêt",
       "Chargement QR...", "Scannez avec BloodDesk Android", "Copier le code d'accès", "Nouveau",
@@ -177,7 +184,8 @@ static const LangPack LANGS[LANG_COUNT] = {
       "MàJ %s", "Mise à jour...", "Ouverture de la page...",
       "Source", "Plein écran",
       "Relais", "hôte:21116 (optionnel)", "Relais enregistré", "Relais effacé",
-      "Configurez un serveur Relais pour l'ID", "Impossible de démarrer le tunnel Relais" },
+      "Configurez un serveur Relais pour l'ID", "Impossible de démarrer le tunnel Relais",
+      "Raccourci", "Raccourci créé (%s)", "Impossible de créer le raccourci" },
     // 3: Deutsch
     { "DE", "Verbunden", "Online · 4G", "Tailscale P2P", "Verbinde...", "Bereit",
       "QR wird geladen...", "Mit BloodDesk Android scannen", "Zugangscode kopieren", "Neu",
@@ -194,7 +202,8 @@ static const LangPack LANGS[LANG_COUNT] = {
       "Update %s", "Lade Update...", "Öffne Downloadseite...",
       "Quelle", "Vollbild",
       "Relay", "host:21116 (optional)", "Relay gespeichert", "Relay entfernt",
-      "Relay-Server für Geräte-ID festlegen", "Relay-Tunnel konnte nicht starten" },
+      "Relay-Server für Geräte-ID festlegen", "Relay-Tunnel konnte nicht starten",
+      "Verknüpfung", "Verknüpfung erstellt (%s)", "Verknüpfung fehlgeschlagen" },
     // 4: Português
     { "PT", "Em sessão", "Online · 4G", "Tailscale P2P", "Conectando...", "Pronto",
       "Carregando QR...", "Escaneie no BloodDesk Android", "Copiar código de acesso", "Novo",
@@ -211,7 +220,8 @@ static const LangPack LANGS[LANG_COUNT] = {
       "Atualizar %s", "Atualizando...", "Abrindo página de download...",
       "Fonte", "Tela cheia",
       "Relay", "host:21116 (opcional)", "Relay salvo", "Relay removido",
-      "Configure um servidor Relay para conectar por ID", "Não foi possível iniciar o túnel Relay" },
+      "Configure um servidor Relay para conectar por ID", "Não foi possível iniciar o túnel Relay",
+      "Atalho", "Atalho criado (%s)", "Não foi possível criar atalho" },
     // 5: Italiano
     { "IT", "In sessione", "Online · 4G", "Tailscale P2P", "Connessione...", "Pronto",
       "Caricamento QR...", "Scansiona con BloodDesk Android", "Copia codice di accesso", "Nuovo",
@@ -228,7 +238,8 @@ static const LangPack LANGS[LANG_COUNT] = {
       "Aggiorna %s", "Aggiorno...", "Apertura pagina download...",
       "Sorgente", "Schermo intero",
       "Relay", "host:21116 (opzionale)", "Relay salvato", "Relay rimosso",
-      "Imposta un server Relay per connetterti per ID", "Impossibile avviare il tunnel Relay" },
+      "Imposta un server Relay per connetterti per ID", "Impossibile avviare il tunnel Relay",
+      "Scorciatoia", "Scorciatoia creata (%s)", "Impossibile creare scorciatoia" },
     // 6: 日本語
     { "JA", "接続中", "オンライン · 4G", "Tailscale P2P", "接続中...", "待機中",
       "QR読込中...", "BloodDesk Androidでスキャン", "アクセスコードをコピー", "更新",
@@ -245,7 +256,8 @@ static const LangPack LANGS[LANG_COUNT] = {
       "更新 %s", "更新中...", "リリースページを開きます...",
       "画面", "フルスクリーン",
       "Relay", "host:21116 (任意)", "Relayを保存しました", "Relayを削除しました",
-      "ID接続にはRelayサーバーを設定してください", "Relayトンネルを開始できませんでした" },
+      "ID接続にはRelayサーバーを設定してください", "Relayトンネルを開始できませんでした",
+      "ショートカット", "作成済み (%s)", "作成できませんでした" },
     // 7: 中文
     { "ZH", "会话中", "在线 · 4G", "Tailscale 直连", "连接中...", "就绪",
       "正在生成二维码...", "使用 BloodDesk Android 扫码", "复制访问码", "刷新",
@@ -262,7 +274,8 @@ static const LangPack LANGS[LANG_COUNT] = {
       "更新 %s", "更新中...", "正在打开下载页...",
       "画面源", "全屏",
       "中继", "host:21116 (可选)", "中继已保存", "中继已清除",
-      "请先配置中继服务器以通过 ID 连接", "无法启动中继隧道" }
+      "请先配置中继服务器以通过 ID 连接", "无法启动中继隧道",
+      "快捷方式", "已创建 (%s)", "无法创建快捷方式" }
 };
 
 // ==================== COMPACT PURE-C FIPS 180-4 SHA-256 ====================
@@ -346,6 +359,7 @@ typedef enum {
     ACT_COPY_TS,
     ACT_OPEN_WEB,
     ACT_COPY_URL,
+    ACT_CREATE_SHORTCUT,
     ACT_UPDATE,
     ACT_RECENT_BASE = 100,
     ACT_RECENT_DEL_BASE = 200,
@@ -416,7 +430,7 @@ typedef struct {
     char wan_host[160];
     char ts_ip[48];
     char ts_code[64];
-    char toast_msg[128];
+    char toast_msg[MAX_PATH + 64];
     DWORD toast_until;
 
     int qr_size;
@@ -939,13 +953,67 @@ static int set_autostart_registry(int enable) {
     return rc == ERROR_SUCCESS;
 }
 
+static int get_system_curl_path(wchar_t out[MAX_PATH]) {
+    UINT n = GetSystemDirectoryW(out, MAX_PATH);
+    if (n == 0 || n + 10 >= MAX_PATH) return 0;
+    wcscat(out, L"\\curl.exe");
+    return 1;
+}
+
+static int create_desktop_shortcut(char exe_utf8[MAX_PATH]) {
+    static const GUID BD_CLSID_ShellLink = {
+        0x00021401, 0x0000, 0x0000, { 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46 }
+    };
+    static const GUID BD_IID_IShellLinkW = {
+        0x000214F9, 0x0000, 0x0000, { 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46 }
+    };
+    static const GUID BD_IID_IPersistFile = {
+        0x0000010b, 0x0000, 0x0000, { 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46 }
+    };
+
+    wchar_t exe[MAX_PATH] = {0}, desk[MAX_PATH] = {0}, lnk[MAX_PATH] = {0}, dir[MAX_PATH] = {0};
+    if (GetModuleFileNameW(NULL, exe, MAX_PATH) == 0) return 0;
+    if (FAILED(SHGetFolderPathW(NULL, CSIDL_DESKTOPDIRECTORY, NULL, 0, desk))) return 0;
+    if (_snwprintf(lnk, MAX_PATH, L"%ls\\BloodDesk.lnk", desk) < 0) return 0;
+
+    wcsncpy(dir, exe, MAX_PATH - 1);
+    wchar_t *sl = wcsrchr(dir, L'\\');
+    if (sl) *sl = L'\0';
+
+    HRESULT ci = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
+    int did_init = (ci == S_OK || ci == S_FALSE);
+    int ok = 0;
+    if (SUCCEEDED(ci) || ci == RPC_E_CHANGED_MODE) {
+        IShellLinkW *psl = NULL;
+        if (SUCCEEDED(CoCreateInstance(&BD_CLSID_ShellLink, NULL, CLSCTX_INPROC_SERVER,
+                &BD_IID_IShellLinkW, (void **)&psl)) && psl) {
+            psl->lpVtbl->SetPath(psl, exe);
+            psl->lpVtbl->SetArguments(psl, L"ui");
+            if (dir[0]) psl->lpVtbl->SetWorkingDirectory(psl, dir);
+            psl->lpVtbl->SetDescription(psl, L"BloodDesk Remote Desktop");
+            psl->lpVtbl->SetIconLocation(psl, exe, 0);
+            IPersistFile *ppf = NULL;
+            if (SUCCEEDED(psl->lpVtbl->QueryInterface(psl, &BD_IID_IPersistFile, (void **)&ppf)) && ppf) {
+                if (SUCCEEDED(ppf->lpVtbl->Save(ppf, lnk, TRUE))) ok = 1;
+                ppf->lpVtbl->Release(ppf);
+            }
+            psl->lpVtbl->Release(psl);
+        }
+    }
+    if (did_init) CoUninitialize();
+    if (ok && exe_utf8) {
+        WideCharToMultiByte(CP_UTF8, 0, exe, -1, exe_utf8, MAX_PATH, NULL, NULL);
+    }
+    return ok;
+}
+
 static void sanitize_cli_arg(char *dst, size_t cap, const char *src) {
     size_t o = 0;
     if (!dst || cap == 0) return;
     if (src) {
         for (size_t i = 0; src[i] && o + 1 < cap; i++) {
             unsigned char c = (unsigned char)src[i];
-            if (c < 0x20u || c == 0x7Fu || c == '"') continue;
+            if (c < 0x20u || c == 0x7Fu || c == '"' || c == '\\') continue;
             dst[o++] = (char)c;
         }
     }
@@ -1279,13 +1347,17 @@ static int verify_pe_file(const wchar_t *path, long long min_size) {
 
 static DWORD WINAPI download_cf_thread(LPVOID param) {
     HWND target = (HWND)param;
-    wchar_t cf_path[MAX_PATH], tmp_path[MAX_PATH], cmd[768];
+    wchar_t curl_exe[MAX_PATH], cf_path[MAX_PATH], tmp_path[MAX_PATH], cmd[768];
+    if (!get_system_curl_path(curl_exe)) {
+        if (IsWindow(target)) PostMessageW(target, WM_CF_READY, 0, 0);
+        return 0;
+    }
     get_data_path_w(L"cloudflared.exe", cf_path);
     get_data_path_w(L"cloudflared.tmp", tmp_path);
     DeleteFileW(tmp_path);
     _snwprintf(cmd, 768,
-        L"curl.exe -fsSL --max-time 55 -o \"%ls\" https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-windows-amd64.exe",
-        tmp_path);
+        L"\"%ls\" --proto =https --proto-redir =https -fsSL --max-time 55 -o \"%ls\" https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-windows-amd64.exe",
+        curl_exe, tmp_path);
 
     STARTUPINFOW si;
     PROCESS_INFORMATION pi;
@@ -1294,7 +1366,7 @@ static DWORD WINAPI download_cf_thread(LPVOID param) {
     si.cb = sizeof(si);
     si.dwFlags = STARTF_USESHOWWINDOW;
     si.wShowWindow = SW_HIDE;
-    if (CreateProcessW(NULL, cmd, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
+    if (CreateProcessW(curl_exe, cmd, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
         DWORD wr = WaitForSingleObject(pi.hProcess, 58000);
         DWORD code = 1;
         if (wr == WAIT_TIMEOUT) {
@@ -1516,10 +1588,11 @@ static DWORD WINAPI check_update_thread(LPVOID param) {
     if (!CreatePipe(&r, &w, &sa, 0)) return 0;
     SetHandleInformation(r, HANDLE_FLAG_INHERIT, 0);
 
-    wchar_t cmd[512];
-    _snwprintf(cmd, 512,
-        L"curl.exe -fsSL --max-time 6 -H \"User-Agent: BloodDesk/%hs\" https://api.github.com/repos/%hs/releases/latest",
-        BD_CUR_VERSION, BD_REPO_SLUG);
+    wchar_t curl_exe[MAX_PATH], cmd[640];
+    if (!get_system_curl_path(curl_exe)) { CloseHandle(r); CloseHandle(w); return 0; }
+    _snwprintf(cmd, 640,
+        L"\"%ls\" --proto =https --proto-redir =https -fsSL --max-time 6 -H \"User-Agent: BloodDesk/%hs\" https://api.github.com/repos/%hs/releases/latest",
+        curl_exe, BD_CUR_VERSION, BD_REPO_SLUG);
 
     STARTUPINFOW si;
     PROCESS_INFORMATION pi;
@@ -1533,7 +1606,7 @@ static DWORD WINAPI check_update_thread(LPVOID param) {
 
     char buf[8192];
     size_t total = 0;
-    if (CreateProcessW(NULL, cmd, NULL, NULL, TRUE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
+    if (CreateProcessW(curl_exe, cmd, NULL, NULL, TRUE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
         CloseHandle(w);
         w = NULL;
         DWORD got = 0;
@@ -1593,10 +1666,14 @@ static DWORD WINAPI apply_update_thread(LPVOID param) {
     _snwprintf(old_exe, MAX_PATH, L"%ls.old", cur_exe);
     DeleteFileW(new_exe);
 
-    wchar_t cmd[768];
-    _snwprintf(cmd, 768,
-        L"curl.exe -fsSL --max-time 90 -o \"%ls\" https://github.com/%hs/releases/download/%hs/blooddesk-windows-x86_64.exe",
-        new_exe, BD_REPO_SLUG, tag);
+    wchar_t curl_exe[MAX_PATH], cmd[896];
+    if (!get_system_curl_path(curl_exe)) {
+        if (IsWindow(target)) PostMessageW(target, WM_UPD_DONE, 0, 0);
+        return 0;
+    }
+    _snwprintf(cmd, 896,
+        L"\"%ls\" --proto =https --proto-redir =https -fsSL --max-time 90 -o \"%ls\" https://github.com/%hs/releases/download/%hs/blooddesk-windows-x86_64.exe",
+        curl_exe, new_exe, BD_REPO_SLUG, tag);
 
     STARTUPINFOW si;
     PROCESS_INFORMATION pi;
@@ -1607,7 +1684,7 @@ static DWORD WINAPI apply_update_thread(LPVOID param) {
     si.wShowWindow = SW_HIDE;
 
     int ok = 0;
-    if (CreateProcessW(NULL, cmd, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
+    if (CreateProcessW(curl_exe, cmd, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
         DWORD wr = WaitForSingleObject(pi.hProcess, 95000);
         DWORD code = 1;
         if (wr == WAIT_TIMEOUT) {
@@ -2374,12 +2451,14 @@ static void paint_app(HDC hdc) {
     g_app.src_btn_rc.left = src_bx; g_app.src_btn_rc.top = src_by;
     g_app.src_btn_rc.right = src_bx + src_bw; g_app.src_btn_rc.bottom = src_by + dp(24);
 
-    // Quiet darkroom footer anchored to sidebar bottom
+    // Quiet darkroom footer anchored to sidebar bottom + optional Desktop shortcut button (Issue #166)
     {
+        int sc_w = dp(96);
         char foot[64];
-        snprintf(foot, sizeof(foot), "v%s \xC2\xB7 E2EE X25519%s",
+        snprintf(foot, sizeof(foot), "v%s \xC2\xB7 E2EE%s",
             BD_CUR_VERSION, (!g_app.wan_ready && g_app.wan_connecting) ? " \xC2\xB7 4G..." : "");
-        draw_text_utf8(foot, sx, H - dp(28), sw, dp(18), g_app.f_mono_sm, C_MUTED, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        draw_text_utf8(foot, sx, H - dp(29), sw - sc_w - dp(6), dp(20), g_app.f_mono_sm, C_MUTED, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        draw_button(sx + sw - sc_w, H - dp(32), sc_w, dp(24), lp->shortcut_btn, ACT_CREATE_SHORTCUT, 0, g_app.f_tiny);
     }
 
     // ==================== RIGHT PANEL: CONNECT + ACCESS + RECENTS ====================
@@ -2740,7 +2819,18 @@ static void on_action(ActionId id) {
         copy_to_clipboard(g_app.ts_code);
         show_toast(lp->t_ts_copied);
     } else if (id == ACT_OPEN_WEB && g_app.web_url[0]) {
-        ShellExecuteA(NULL, "open", g_app.web_url, NULL, NULL, SW_SHOWNORMAL);
+        if (_strnicmp(g_app.web_url, "http://", 7) == 0 || _strnicmp(g_app.web_url, "https://", 8) == 0) {
+            ShellExecuteA(NULL, "open", g_app.web_url, NULL, NULL, SW_SHOWNORMAL);
+        }
+    } else if (id == ACT_CREATE_SHORTCUT) {
+        char exe_utf8[MAX_PATH] = {0};
+        if (create_desktop_shortcut(exe_utf8)) {
+            char msg[MAX_PATH + 64];
+            snprintf(msg, sizeof(msg), lp->t_shortcut_ok, exe_utf8);
+            show_toast(msg);
+        } else {
+            show_toast(lp->t_shortcut_fail);
+        }
     } else if (id == ACT_COPY_URL && g_app.web_url[0]) {
         copy_to_clipboard(g_app.web_url);
         show_toast(lp->t_link_copied);

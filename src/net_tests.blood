@@ -9,7 +9,7 @@ test "rendezvous handler register lookup relay and ping end-to-end" {
         host: "10.0.0.5"
         pubkey_hex: "0123456789abcdef"
     }
-    blooddesk.proto.encode_peer_reg(mut reg_bytes, reg)
+    blooddesk.proto.encode_peer_reg(mut reg_bytes, reg)?
 
     let reply = std.bytes.Bytes.with_capacity(128)
     let hdr_reg = blooddesk.proto.FrameHeader {
@@ -18,14 +18,14 @@ test "rendezvous handler register lookup relay and ping end-to-end" {
         seq: 1
         payload_len: reg_bytes.len().to_u32()
     }
-    let k1 = handle_rendezvous_message(mut dir, hdr_reg, reg_bytes.view_of(), 1000, mut reply)?
+    let k1 = handle_rendezvous_message(mut dir, hdr_reg, reg_bytes.view_of(), 1000, 0, mut reply)?
     assert k1 is .HelloAck
 
     // Lookup registered peer.
     let lookup_pl = std.bytes.Bytes.with_capacity(4)
     lookup_pl.push_u32_le(512_345_678)
     let hdr_lkp = blooddesk.proto.FrameHeader { kind: .RendezvousLookup, flags: 0, seq: 2, payload_len: 4 }
-    let k2 = handle_rendezvous_message(mut dir, hdr_lkp, lookup_pl.view_of(), 2000, mut reply)?
+    let k2 = handle_rendezvous_message(mut dir, hdr_lkp, lookup_pl.view_of(), 2000, 0, mut reply)?
     assert k2 is .RendezvousFound
     let found = blooddesk.proto.decode_peer_reg(reply.view_of())?
     assert found.host == "10.0.0.5" && found.port == 21118
@@ -35,10 +35,10 @@ test "rendezvous handler register lookup relay and ping end-to-end" {
     bind_pl.push_u32_le(512_345_678)
     bind_pl.push_u32_le(999_111_222)
     let hdr_bind = blooddesk.proto.FrameHeader { kind: .RelayBind, flags: 0, seq: 3, payload_len: 8 }
-    let k3 = handle_rendezvous_message(mut dir, hdr_bind, bind_pl.view_of(), 3000, mut reply)?
+    let k3 = handle_rendezvous_message(mut dir, hdr_bind, bind_pl.view_of(), 3000, 0x9988_7766_5544_3322, mut reply)?
     assert k3 is .RelayReady
     let token = blooddesk.proto.read_u64_le(reply.view_of(), 0)?
-    assert token >= 1000
+    assert token == 0x9988_7766_5544_3322
 }
 
 test "simulated socket pair streams BDK1 packet end-to-end" {
@@ -126,12 +126,21 @@ test "ws_origin_allowed rejects spoofed loopback prefixes and missing Host" {
     assert !ws_origin_allowed("GET /ws HTTP/1.1\r\nHost: demo.trycloudflare.com\r\nOrigin: http://demo.trycloudflare.com:443\r\n\r\n")
     assert !ws_origin_allowed("GET /ws HTTP/1.1\r\nHost: demo.trycloudflare.com\r\nOrigin: https://demo.trycloudflare.com:8443\r\n\r\n")
 
-    // Valid loopback origins (bare or with valid numeric port) are allowed.
-    assert ws_origin_allowed("GET /ws HTTP/1.1\r\nHost: 192.168.1.10:21118\r\nOrigin: http://localhost\r\n\r\n")
-    assert ws_origin_allowed("GET /ws HTTP/1.1\r\nHost: 192.168.1.10:21118\r\nOrigin: http://localhost:21118\r\n\r\n")
-    assert ws_origin_allowed("GET /ws HTTP/1.1\r\nHost: 192.168.1.10:21118\r\nOrigin: http://127.0.0.1\r\n\r\n")
-    assert ws_origin_allowed("GET /ws HTTP/1.1\r\nHost: 192.168.1.10:21118\r\nOrigin: http://127.0.0.1:21118\r\n\r\n")
-    assert ws_origin_allowed("GET /ws HTTP/1.1\r\nHost: 192.168.1.10:21118\r\nOrigin: http://[::1]:21118\r\n\r\n")
+    // Cross-origin loopback origins must be rejected when Host is a different host or port.
+    assert !ws_origin_allowed("GET /ws HTTP/1.1\r\nHost: 192.168.1.10:21118\r\nOrigin: http://localhost\r\n\r\n")
+    assert !ws_origin_allowed("GET /ws HTTP/1.1\r\nHost: 192.168.1.10:21118\r\nOrigin: http://localhost:21118\r\n\r\n")
+    assert !ws_origin_allowed("GET /ws HTTP/1.1\r\nHost: 192.168.1.10:21118\r\nOrigin: http://127.0.0.1\r\n\r\n")
+    assert !ws_origin_allowed("GET /ws HTTP/1.1\r\nHost: 192.168.1.10:21118\r\nOrigin: http://127.0.0.1:21118\r\n\r\n")
+    assert !ws_origin_allowed("GET /ws HTTP/1.1\r\nHost: 192.168.1.10:21118\r\nOrigin: http://[::1]:21118\r\n\r\n")
+    assert !ws_origin_allowed("GET /ws HTTP/1.1\r\nHost: 127.0.0.1:21118\r\nOrigin: http://127.0.0.1:9999\r\n\r\n")
+    assert ws_origin_allowed("GET /ws HTTP/1.1\r\nHost: 127.0.0.1:21118\r\nOrigin: http://127.0.0.1:21118\r\n\r\n")
+    assert ws_origin_allowed("GET /ws HTTP/1.1\r\nHost: [::1]:21118\r\nOrigin: http://[::1]:21118\r\n\r\n")
+
+    assert is_valid_ws_upgrade("GET /ws HTTP/1.1\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\n\r\n")
+    assert is_valid_ws_upgrade("GET /ws?a=1 HTTP/1.1\r\nUpgrade: WebSocket\r\nSec-WebSocket-Version: 13\r\n\r\n")
+    assert !is_valid_ws_upgrade("GET /wsfoo HTTP/1.1\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\n\r\n")
+    assert !is_valid_ws_upgrade("GET /ws HTTP/1.1\r\nSec-WebSocket-Version: 13\r\n\r\n")
+    assert !is_valid_ws_upgrade("GET /ws HTTP/1.1\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 12\r\n\r\n")
 
     // Spoofed loopback prefixes, userinfo, invalid ports, null origin, and missing Host are rejected.
     assert !ws_origin_allowed("GET /ws HTTP/1.1\r\nHost: 192.168.1.10:21118\r\nOrigin: http://localhost.evil.com\r\n\r\n")
@@ -227,6 +236,16 @@ test "GET /api/status requires bearer token instead of Host loopback header" {
         let resp3 = rx3.to_str()?
         assert resp3.starts_with("HTTP/1.1 200 OK")
         assert resp3.contains("\"device_id\":\"482 917 304\"")
+        assert resp3.contains("\"no_shell\":false")
+
+        // Header-based token authentication (X-BloodDesk-Token and Authorization: Bearer).
+        assert check_http_token("GET /api/files HTTP/1.1\r\nX-BloodDesk-Token: secret-tok-123\r\n\r\n", "GET /api/files HTTP/1.1", "secret-tok-123")
+        assert check_http_token("GET /api/files HTTP/1.1\r\nAuthorization: Bearer secret-tok-123\r\n\r\n", "GET /api/files HTTP/1.1", "secret-tok-123")
+        assert !check_http_token("GET /api/files?token= HTTP/1.1\r\nX-BloodDesk-Token: \r\n\r\n", "GET /api/files?token= HTTP/1.1", "")
+        // Unauthenticated GET / HTML helper strips pairing code and QR SVG (keeps only brand logo SVG).
+        let stripped = blooddesk.web.viewer_html("482 917 304", 1920, 1080, "", "")
+        assert stripped.contains("<div class=\"qr-frame\"></div>")
+        assert stripped.contains("id=\"pairCodeText\"></div>")
     }
 }
 
@@ -280,6 +299,8 @@ test "parse_upload_content_length and try_start_active_upload enforce bounds and
     assert parse_upload_content_length("POST /api/upload HTTP/1.1\r\nContent-Length: 0\r\n\r\n") is .Some(0)
     assert parse_upload_content_length("POST /api/upload HTTP/1.1\r\nContent-Length: 4294967296\r\n\r\n") is .Some(4_294_967_296)
     assert parse_upload_content_length("POST /api/upload HTTP/1.1\r\nContent-Length: 4294967297\r\n\r\n") is .None
+    assert parse_upload_content_length("POST /api/upload HTTP/1.1\r\nContent-Length: 4\r\nContent-Length: 4\r\n\r\n") is .None
+    assert parse_upload_content_length("POST /api/upload HTTP/1.1\r\nContent-Length: 4\r\nTransfer-Encoding: chunked\r\n\r\n") is .None
     assert parse_upload_content_length("POST /api/upload HTTP/1.1\r\nContent-Length: abc\r\n\r\n") is .None
     assert parse_upload_content_length("POST /api/upload HTTP/1.1\r\n\r\n") is .None
 
@@ -401,7 +422,7 @@ test "RendezvousPunch echo, loss-aware bitrate adaptation, and shell target pars
     let dir = blooddesk.session.RendezvousDirectory.new()
     let reply = std.bytes.Bytes.with_capacity(64)
     let hdr_p = blooddesk.proto.FrameHeader { kind: .RendezvousPunch, flags: 0, seq: 9, payload_len: 5 }
-    let kp = handle_rendezvous_message(mut dir, hdr_p, std.bytes.of_str("probe").view_of(), 1000, mut reply)?
+    let kp = handle_rendezvous_message(mut dir, hdr_p, std.bytes.of_str("probe").view_of(), 1000, 0, mut reply)?
     assert kp is .RendezvousPunch
     assert reply.to_str()? == "probe"
 

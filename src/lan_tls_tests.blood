@@ -53,3 +53,25 @@ test "multi-ip leaf cert passes strict tls verification for lan tailscale and lo
         }
     }
 }
+
+test "der_push_len rejects >= 65536 and extract_ca_subject_and_ski rejects truncated extensions" {
+    let out = std.bytes.Bytes.with_capacity(8)
+    assert der_push_len(mut out, 65_535)
+    assert out.len() == 3
+    out.clear()
+    assert !der_push_len(mut out, 65_536)
+    assert out.len() == 0
+
+    // Truncated CA DER claiming an oversized extension sequence must return None cleanly.
+    let bad: [u8; 24] = [
+        0x30, 0x16, 0x30, 0x14,
+        0x02, 0x01, 0x01, // serial
+        0x30, 0x00,       // sigAlg
+        0x30, 0x00,       // issuer
+        0x30, 0x00,       // validity
+        0x30, 0x00,       // subject
+        0x30, 0x00,       // spki
+        0xa3, 0x04, 0x30, 0x02, 0x30, 0x7f, 0x06,
+    ]
+    assert extract_ca_subject_and_ski(bad) is .None
+}

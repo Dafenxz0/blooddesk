@@ -227,13 +227,10 @@ static int mg_start_host(const char *self_exe, pid_t *out_pid, int *out_fd) {
 static void mg_launch_viewer(const char *self_exe, const char *target, const char *pin) {
     pid_t pid = fork();
     if (pid == 0) {
-        if (pin && pin[0]) {
-            char *const argv[] = { (char *)self_exe, "view", (char *)target, "--pin", (char *)pin, NULL };
-            execv(self_exe, argv);
-        } else {
-            char *const argv[] = { (char *)self_exe, "view", (char *)target, NULL };
-            execv(self_exe, argv);
-        }
+        if (pin && pin[0]) setenv("BDK_PIN", pin, 1);
+        else unsetenv("BDK_PIN");
+        char *const argv[] = { (char *)self_exe, "view", "--", (char *)target, NULL };
+        execv(self_exe, argv);
         _exit(127);
     }
 }

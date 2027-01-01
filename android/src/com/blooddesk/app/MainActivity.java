@@ -472,7 +472,32 @@ public final class MainActivity extends Activity implements BdkClient.Listener,
         if (intent == null) return;
         Uri data = intent.getData();
         if (data != null && "blooddesk".equalsIgnoreCase(data.getScheme())) {
-            connectWithCodeOrUri(data.toString());
+            final String raw = data.toString();
+            final PairingCodec.Parsed p = PairingCodec.parseAny(raw);
+            if (p == null) {
+                showHomeError(I18n.t("Enlace no reconocido.", "Unrecognized link."));
+                return;
+            }
+            if (isFinishing() || isDestroyed()) return;
+            String tlsLabel = p.tls
+                    ? I18n.t("TLS (cifrado)", "TLS (encrypted)")
+                    : I18n.t("Sin TLS (texto plano)", "No TLS (plaintext)");
+            String detail = p.host + ":" + p.port + "\n" + tlsLabel;
+            if (client != null && client.isConnected()) {
+                detail += "\n\n" + I18n.t("Se desconectará la sesión actual.", "Current session will be disconnected.");
+            }
+            new android.app.AlertDialog.Builder(this)
+                    .setTitle(I18n.t("¿Conectar desde enlace externo?", "Connect from external link?"))
+                    .setMessage(detail)
+                    .setNegativeButton(I18n.t("Cancelar", "Cancel"), null)
+                    .setPositiveButton(I18n.t("Conectar", "Connect"), (d, w) -> {
+                        String label = p.deviceId.contains(".")
+                                ? I18n.t("Mi PC remoto", "My Remote PC")
+                                : ("PC " + p.deviceId);
+                        connectSavedDevice(new DeviceStore.SavedDevice(
+                                p.deviceId, label, p.host, p.port, p.pin, System.currentTimeMillis(), p.tls));
+                    })
+                    .show();
         }
     }
 

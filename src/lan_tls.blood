@@ -5,8 +5,11 @@ namespace blooddesk.lan_tls
 // without breaking plain http:// tunnels (cloudflared), Android E2EE, or Native Viewers on the same port.
 
 priv const TLS_RECORD_CHUNK: u64 = 16_384
+priv const MAX_TLS_RX_RAW: u64 = 32_768
+priv const MAX_TLS_HANDLED_RECORDS: u32 = 8
 
-priv fn der_push_len(mut out: std.bytes.Bytes, n: u64) {
+priv fn der_push_len(mut out: std.bytes.Bytes, n: u64) -> bool {
+    if n >= 65_536 { return false }
     if n < 128 {
         out.push_byte(n.to_u8())
     } else if n < 256 {
@@ -17,12 +20,14 @@ priv fn der_push_len(mut out: std.bytes.Bytes, n: u64) {
         out.push_byte(((n >> 8) & 0xff).to_u8())
         out.push_byte((n & 0xff).to_u8())
     }
+    true
 }
 
-priv fn der_push_tlv(mut out: std.bytes.Bytes, tag: u8, body: [u8]) {
+priv fn der_push_tlv(mut out: std.bytes.Bytes, tag: u8, body: [u8]) -> bool {
     out.push_byte(tag)
-    der_push_len(mut out, body.len)
+    if !der_push_len(mut out, body.len) { return false }
     if body.len > 0 { out.push_bytes(body) }
+    true
 }
 
 priv fn push_two_digits(mut buf: [u8; 15], at: u64, v: i64) {
@@ -62,7 +67,7 @@ priv fn der_push_time(mut out: std.bytes.Bytes, ts: std.time.Timestamp) {
     push_two_digits(mut buf, p + 8, min)
     push_two_digits(mut buf, p + 10, sec)
     buf[p + 12] = 'Z'
-    der_push_tlv(mut out, if utc { 0x17 } else { 0x18 }, buf[0..(p + 13)])
+    let _ = der_push_tlv(mut out, if utc { 0x17 } else { 0x18 }, buf[0..(p + 13)])
 }
 
 priv fn parse_ipv4_octets(s: str) -> Option<[u8; 4]> {
@@ -132,17 +137,22 @@ priv fn extract_ca_subject_and_ski(ca_der: [u8]) -> Option<(Vec<u8>, Vec<u8>)> {
         let (list_l, list_b) = der_read_len(ca_der, wrap_b + 1)?
         let ep = list_b
         let list_end = list_b + list_l
+        if list_end > tbs_end || list_end > ca_der.len { return .None }
         while ep < list_end && ep < tbs_end {
             let (el, eb) = der_read_len(ca_der, ep + 1)?
             let e_end = eb + el
+            if e_end > ca_der.len || e_end > list_end { return .None }
             let (ol, ob) = der_read_len(ca_der, eb + 1)?
-            let is_ski = ol == 3 && ca_der[ob] == 0x55 && ca_der[ob + 1] == 0x1d && ca_der[ob + 2] == 0x0e
+            if ob + ol > e_end || ob + ol > ca_der.len { return .None }
+            let is_ski = ol == 3 && ob + 3 <= ca_der.len && ca_der[ob] == 0x55 && ca_der[ob + 1] == 0x1d && ca_der[ob + 2] == 0x0e
             if is_ski {
                 let fp = ob + ol
                 if fp < e_end && ca_der[fp] == 0x01 { fp = der_skip_elem(ca_der, fp)? }
+                if fp >= e_end { return .None }
                 let (_, oct_b) = der_read_len(ca_der, fp + 1)?
+                if oct_b >= e_end { return .None }
                 let (kid_l, kid_b) = der_read_len(ca_der, oct_b + 1)?
-                if kid_b + kid_l <= e_end {
+                if kid_b + kid_l <= e_end && kid_b + kid_l <= ca_der.len {
                     ski_out.push_bytes(ca_der[kid_b..(kid_b + kid_l)])
                 }
                 break
@@ -162,7 +172,7 @@ pub fn build_multi_ip_leaf_p256(
     leaf_key: [u8; 32],
     serial: [u8; 16],
 ) -> Option<Vec<u8>> {
-    if ips.len() == 0 { return .None }
+    if ips.len() == 0 || ips.len() > 8000 { return .None }
     let (issuer_tlv, ca_ski) = extract_ca_subject_and_ski(ca_der)?
 
     let sig_alg: [u8; 12] = [0x30, 0x0a, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02]
@@ -183,18 +193,18 @@ pub fn build_multi_ip_leaf_p256(
     let bit_pub = std.bytes.Bytes.with_capacity(66)
     bit_pub.push_byte(0)
     bit_pub.push_bytes(pub_b.view_of())
-    der_push_tlv(mut spki_inner, 0x03, bit_pub.view_of())
+    if !der_push_tlv(mut spki_inner, 0x03, bit_pub.view_of()) { return .None }
 
     let exts = std.bytes.Bytes.with_capacity(160)
     if ca_ski.len() > 0 {
         let aki_seq = std.bytes.Bytes.with_capacity(ca_ski.len() + 4)
-        der_push_tlv(mut aki_seq, 0x80, ca_ski.view_of())
+        if !der_push_tlv(mut aki_seq, 0x80, ca_ski.view_of()) { return .None }
         let aki_oct = std.bytes.Bytes.with_capacity(aki_seq.len() + 4)
-        der_push_tlv(mut aki_oct, 0x30, aki_seq.view_of())
+        if !der_push_tlv(mut aki_oct, 0x30, aki_seq.view_of()) { return .None }
         let aki_ext = std.bytes.Bytes.with_capacity(aki_oct.len() + 12)
-        der_push_tlv(mut aki_ext, 0x06, [0x55, 0x1d, 0x23])
-        der_push_tlv(mut aki_ext, 0x04, aki_oct.view_of())
-        der_push_tlv(mut exts, 0x30, aki_ext.view_of())
+        if !der_push_tlv(mut aki_ext, 0x06, [0x55, 0x1d, 0x23]) { return .None }
+        if !der_push_tlv(mut aki_ext, 0x04, aki_oct.view_of()) { return .None }
+        if !der_push_tlv(mut exts, 0x30, aki_ext.view_of()) { return .None }
     }
     // basicConstraints (critical, CA=FALSE)
     exts.push_bytes([0x30, 0x0c, 0x06, 0x03, 0x55, 0x1d, 0x13, 0x01, 0x01, 0xff, 0x04, 0x02, 0x30, 0x00])
@@ -205,31 +215,31 @@ pub fn build_multi_ip_leaf_p256(
     // Critical subjectAltName listing ALL IPv4 addresses (RFC 5280 iPAddress tag 0x87).
     let san_seq = std.bytes.Bytes.with_capacity(ips.len() * 6)
     for i in 0..ips.len() {
-        der_push_tlv(mut san_seq, 0x87, ips[i])
+        if !der_push_tlv(mut san_seq, 0x87, ips[i]) { return .None }
     }
     let san_oct = std.bytes.Bytes.with_capacity(san_seq.len() + 4)
-    der_push_tlv(mut san_oct, 0x30, san_seq.view_of())
+    if !der_push_tlv(mut san_oct, 0x30, san_seq.view_of()) { return .None }
     let san_ext = std.bytes.Bytes.with_capacity(san_oct.len() + 16)
-    der_push_tlv(mut san_ext, 0x06, [0x55, 0x1d, 0x11])
+    if !der_push_tlv(mut san_ext, 0x06, [0x55, 0x1d, 0x11]) { return .None }
     san_ext.push_bytes([0x01, 0x01, 0xff])
-    der_push_tlv(mut san_ext, 0x04, san_oct.view_of())
-    der_push_tlv(mut exts, 0x30, san_ext.view_of())
+    if !der_push_tlv(mut san_ext, 0x04, san_oct.view_of()) { return .None }
+    if !der_push_tlv(mut exts, 0x30, san_ext.view_of()) { return .None }
 
     let ext_seq = std.bytes.Bytes.with_capacity(exts.len() + 4)
-    der_push_tlv(mut ext_seq, 0x30, exts.view_of())
+    if !der_push_tlv(mut ext_seq, 0x30, exts.view_of()) { return .None }
 
     let tbs_body = std.bytes.Bytes.with_capacity(384 + ips.len() * 6)
     tbs_body.push_bytes([0xa0, 0x03, 0x02, 0x01, 0x02]) // v3
-    der_push_tlv(mut tbs_body, 0x02, serial)
+    if !der_push_tlv(mut tbs_body, 0x02, serial) { return .None }
     tbs_body.push_bytes(sig_alg)
     tbs_body.push_bytes(issuer_tlv.view_of())
-    der_push_tlv(mut tbs_body, 0x30, val_b.view_of())
+    if !der_push_tlv(mut tbs_body, 0x30, val_b.view_of()) { return .None }
     tbs_body.push_bytes([0x30, 0x00]) // empty subject -> critical SAN
-    der_push_tlv(mut tbs_body, 0x30, spki_inner.view_of())
-    der_push_tlv(mut tbs_body, 0xa3, ext_seq.view_of())
+    if !der_push_tlv(mut tbs_body, 0x30, spki_inner.view_of()) { return .None }
+    if !der_push_tlv(mut tbs_body, 0xa3, ext_seq.view_of()) { return .None }
 
     let tbs_der = std.bytes.Bytes.with_capacity(tbs_body.len() + 4)
-    der_push_tlv(mut tbs_der, 0x30, tbs_body.view_of())
+    if !der_push_tlv(mut tbs_der, 0x30, tbs_body.view_of()) { return .None }
     let digest = std.crypto.sha256(tbs_der.view_of())
     let sig_der = tls.ecdsa_p256_sign(ca_key, digest)
 
@@ -240,10 +250,10 @@ pub fn build_multi_ip_leaf_p256(
     let cert_body = std.bytes.Bytes.with_capacity(tbs_der.len() + 12 + sig_bits.len() + 4)
     cert_body.push_bytes(tbs_der.view_of())
     cert_body.push_bytes(sig_alg)
-    der_push_tlv(mut cert_body, 0x03, sig_bits.view_of())
+    if !der_push_tlv(mut cert_body, 0x03, sig_bits.view_of()) { return .None }
 
     let cert_der = std.bytes.Bytes.with_capacity(cert_body.len() + 4)
-    der_push_tlv(mut cert_der, 0x30, cert_body.view_of())
+    if !der_push_tlv(mut cert_der, 0x30, cert_body.view_of()) { return .None }
     .Some(cert_der.into_vec())
 }
 
@@ -511,6 +521,17 @@ priv fn drain_plain_buf(mut c: Conn, mut dst: std.bytes.Bytes, max: u64) -> u64 
     take
 }
 
+priv fn mark_conn_failed(mut c: Conn) {
+    match move c.sess {
+        .Some(s) => {
+            s.mark_failed()
+            c.sess = .Some(move s)
+        }
+        .None => { c.sess = .None }
+    }
+    c.peer_eof = true
+}
+
 /// Reads up to `max` decrypted bytes into `dst`. Propagates `WouldBlock` cleanly in non-blocking mode.
 pub fn Conn.recv_upto(
     mut c: Conn,
@@ -524,7 +545,12 @@ pub fn Conn.recv_upto(
         return std.sys.Net.recv_upto(c.fd, mut dst, max)?
     }
     if c.peer_eof { return 0 }
+    if c.rx_raw.len() > MAX_TLS_RX_RAW {
+        mark_conn_failed(mut c)
+        return 0
+    }
 
+    let handled_n: u32 = 0
     while true {
         // First decrypt any complete TLS 1.3 record(s) already sitting in `rx_raw`.
         let need_more_wire = false
@@ -534,11 +560,20 @@ pub fn Conn.recv_upto(
                     let open_r = try s.open(mut c.rx_raw, mut c.plain_buf, mut c.tx_raw)
                     c.sess = .Some(move s)
                     if c.tx_raw.len() > 0 {
-                        let _ = flush_tls_tx(c.fd, mut c.tx_raw)
+                        if !flush_tls_tx(c.fd, mut c.tx_raw) {
+                            mark_conn_failed(mut c)
+                            return 0
+                        }
                     }
                     match open_r {
-                        .Ok(.Data) => {}
-                        .Ok(.Handled) => {}
+                        .Ok(.Data) => { handled_n = 0 }
+                        .Ok(.Handled) => {
+                            handled_n += 1
+                            if handled_n >= MAX_TLS_HANDLED_RECORDS {
+                                mark_conn_failed(mut c)
+                                return 0
+                            }
+                        }
                         .Ok(.NeedMore) => { need_more_wire = true }
                         .Ok(.PeerClosed) => {
                             c.peer_eof = true
@@ -565,14 +600,11 @@ pub fn Conn.recv_upto(
         c.rx_tmp.clear()
         let got = std.sys.Net.recv_upto(c.fd, mut c.rx_tmp, 16_384)?
         if got == 0 {
-            match move c.sess {
-                .Some(s) => {
-                    s.mark_failed()
-                    c.sess = .Some(move s)
-                }
-                .None => { c.sess = .None }
-            }
-            c.peer_eof = true
+            mark_conn_failed(mut c)
+            return 0
+        }
+        if c.rx_raw.len() + c.rx_tmp.len() > MAX_TLS_RX_RAW {
+            mark_conn_failed(mut c)
             return 0
         }
         c.rx_raw.push_bytes(c.rx_tmp.view_of())
@@ -583,10 +615,15 @@ pub fn Conn.recv_upto(
 /// Sends all bytes of `data` over plain TCP or TLS 1.3 records.
 pub fn Conn.send_all(mut c: Conn, data: [u8]) -> bool needs { std.sys.Net, std.sys.Clock } {
     if data.len == 0 { return true }
+    if c.peer_eof { return false }
     if !c.is_tls {
         c.tx_raw.clear()
         c.tx_raw.push_bytes(data)
-        return flush_tls_tx(c.fd, mut c.tx_raw)
+        if !flush_tls_tx(c.fd, mut c.tx_raw) {
+            c.peer_eof = true
+            return false
+        }
+        return true
     }
     let off: u64 = 0
     while off < data.len {
@@ -609,8 +646,14 @@ pub fn Conn.send_all(mut c: Conn, data: [u8]) -> bool needs { std.sys.Net, std.s
                 false
             }
         }
-        if !sealed_ok { return false }
-        if !flush_tls_tx(c.fd, mut c.tx_raw) { return false }
+        if !sealed_ok {
+            mark_conn_failed(mut c)
+            return false
+        }
+        if !flush_tls_tx(c.fd, mut c.tx_raw) {
+            mark_conn_failed(mut c)
+            return false
+        }
         off += chunk_len
     }
     true
@@ -782,7 +825,7 @@ priv fn step_tls_stage(
             }
         }
     }
-    if rx_raw.len() > 32_768 {
+    if rx_raw.len() > MAX_TLS_RX_RAW {
         let _ = hs.abort()
         std.sys.Net.close_quiet(move fd)
         return .Closed

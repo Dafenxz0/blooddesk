@@ -6,6 +6,14 @@ pub const MAX_AUTH_ATTEMPTS: u8 = 3
 /// Default peer registration TTL on the rendezvous server (60 seconds in nanoseconds).
 pub const PEER_TTL_NS: u64 = 60_000_000_000
 
+/// Relay ticket expiry TTL (30 seconds in nanoseconds).
+pub const TICKET_TTL_NS: u64 = 30_000_000_000
+
+/// Bounds on rendezvous directory size and peer string fields.
+pub const MAX_PEERS: u64 = 4096
+pub const MAX_TICKETS: u64 = 4096
+pub const MAX_PEER_FIELD_LEN: u64 = 256
+
 /// Formal lifecycle phases of a BloodDesk remote desktop session.
 @derive(Copy, Eq, Hash, Show)
 pub enum Phase {
@@ -150,18 +158,16 @@ pub struct RelayTicket {
 pub struct RendezvousDirectory {
     priv peers: Map<u32, PeerRecord>
     priv tickets: Map<u64, RelayTicket>
-    priv next_token: u64
 }
 
 pub fn RendezvousDirectory.new() -> RendezvousDirectory {
     RendezvousDirectory {
         peers: Map.new()
         tickets: Map.new()
-        next_token: 1000
     }
 }
 
-/// Registers or refreshes a peer heartbeat.
+/// Registers or refreshes a peer heartbeat; returns false when directory is full or fields exceed bounds.
 pub fn RendezvousDirectory.register(
     mut dir: RendezvousDirectory,
     device_id: u32,
@@ -169,7 +175,13 @@ pub fn RendezvousDirectory.register(
     port: u16,
     pubkey_hex: str,
     now_ns: u64,
-) {
+) -> bool {
+    if host.len() > MAX_PEER_FIELD_LEN || pubkey_hex.len() > MAX_PEER_FIELD_LEN {
+        return false
+    }
+    if dir.peers.get_view(device_id) is .None && dir.peers.len() >= MAX_PEERS {
+        return false
+    }
     let rec = PeerRecord {
         device_id
         host: host.clone()
@@ -179,6 +191,7 @@ pub fn RendezvousDirectory.register(
         relay_ready: true
     }
     dir.peers.insert(device_id, move rec)
+    true
 }
 
 /// Looks up an active, non-expired peer by its 9-digit Device ID.
@@ -195,29 +208,44 @@ pub fn RendezvousDirectory.lookup(dir: RendezvousDirectory, device_id: u32, now_
     }
 }
 
-/// Issues a one-time relay pairing ticket between a connecting client and an online host.
+/// Issues a one-time relay pairing ticket with a caller-supplied random non-zero token.
 pub fn RendezvousDirectory.allocate_relay(
     mut dir: RendezvousDirectory,
     host_id: u32,
     client_id: u32,
     now_ns: u64,
+    token: u64,
 ) -> Option<RelayTicket> {
+    if token == 0 || dir.tickets.len() >= MAX_TICKETS {
+        return .None
+    }
     if dir.lookup(host_id, now_ns) is .None {
         return .None
     }
-    let token = dir.next_token
-    dir.next_token += 1
+    if dir.tickets.get_view(token) is .Some(_) {
+        return .None
+    }
     let ticket = RelayTicket { token, host_id, client_id, issued_at_ns: now_ns }
     dir.tickets.insert(token, ticket)
     .Some(ticket)
 }
 
-/// Consumes a relay ticket once both peers have bound to the relay bridge.
-pub fn RendezvousDirectory.claim_relay(mut dir: RendezvousDirectory, token: u64) -> Option<RelayTicket> {
-    dir.tickets.remove(token)
+/// Consumes a non-expired relay ticket once both peers have bound to the relay bridge.
+pub fn RendezvousDirectory.claim_relay(mut dir: RendezvousDirectory, token: u64, now_ns: u64) -> Option<RelayTicket> {
+    match dir.tickets.remove(token) {
+        .Some(tk) => {
+            if now_ns >= tk.issued_at_ns && (now_ns - tk.issued_at_ns) <= TICKET_TTL_NS {
+                .Some(tk)
+            } else {
+                .None
+            }
+        }
+        .None => .None
+    }
 }
 
-/// Evicts stale peers whose heartbeat exceeded `PEER_TTL_NS`, returning the number removed.
+/// Evicts stale peers (exceeding `PEER_TTL_NS`) and expired relay tickets (exceeding `TICKET_TTL_NS`).
+/// Returns the number of evicted peers.
 pub fn RendezvousDirectory.evict_stale(mut dir: RendezvousDirectory, now_ns: u64) -> u64 {
     let expired: Vec<u32> = []
     dir.peers.for_each { id, rec =>
@@ -227,6 +255,15 @@ pub fn RendezvousDirectory.evict_stale(mut dir: RendezvousDirectory, now_ns: u64
     }
     for i in 0..expired.len() {
         let _ = dir.peers.remove(expired[i])
+    }
+    let expired_tickets: Vec<u64> = []
+    dir.tickets.for_each { tok, tk =>
+        if now_ns >= tk.issued_at_ns && (now_ns - tk.issued_at_ns) > TICKET_TTL_NS {
+            expired_tickets.push(tok)
+        }
+    }
+    for i in 0..expired_tickets.len() {
+        let _ = dir.tickets.remove(expired_tickets[i])
     }
     expired.len()
 }

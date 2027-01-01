@@ -49,8 +49,22 @@ test "http header lookup and embedded viewer html" {
     assert html.contains("window.addEventListener('mouseup'")
     assert html.contains("window.addEventListener('paste'")
     assert html.contains("document.execCommand('copy')")
-    assert html.contains("/api/files?token=")
-    assert html.contains("/api/status?token=")
+    assert html.contains("X-BloodDesk-Token")
+    assert !html.contains("?token=")
+    assert !html.contains("&token=")
+    assert html.contains("URL.createObjectURL")
+    assert html.contains("location.hash")
+    assert !html.contains("location.search")
+    assert html.contains("try { storedLang = localStorage.getItem('bdk_lang')")
+    assert html.contains("16 + plen > dv.byteLength")
+    assert html.contains("dv.getUint8(0) !== 66")
+    assert html.contains("MAX_DEC_W = 7680, MAX_DEC_H = 4320")
+    assert html.contains("vdec.decodeQueueSize > 8")
+    assert html.contains("Promise.allSettled(jobs)")
+    assert html.contains("for (const ch of txt)")
+    assert html.contains("pasteSeq")
+    assert html.contains("new Set([16, 17, 18, 91, 92, 93, 160, 161, 162, 163, 164, 165, 224])")
+    assert html.contains("if (!allowControl || hostLimits.view_only) return; e.preventDefault();")
     assert html.contains("view_only")
     assert html.contains("moveTimer = 0;")
     assert html.contains("webkitdirectory")
@@ -115,4 +129,24 @@ test "http header lookup and embedded viewer html" {
     assert html.contains("kind === 17 && plen === 0")
     assert html.contains("showToast(T().audioUnavail)")
     assert viewer_manifest().contains("\"name\":\"BloodDesk\"")
+}
+
+test "websocket decoder rejects RSV bits and oversized/fragmented control frames" {
+    let rsv: [u8; 2] = [0xc2, 0x00] // RSV1 set
+    assert (try ws_decode_frame(rsv, 1024)) is .Err(.InvalidFrame)
+    let frag_ping: [u8; 2] = [0x09, 0x00] // FIN=0 PING
+    assert (try ws_decode_frame(frag_ping, 1024)) is .Err(.InvalidFrame)
+    let big_ping: [u8; 4] = [0x89, 126, 0, 126] // PING > 125 bytes
+    assert (try ws_decode_frame(big_ping, 1024)) is .Err(.InvalidFrame)
+}
+
+test "viewer_html escapes untrusted labels, validates qr_svg, and CSP is tightened" {
+    let xss = viewer_html("<script>alert(1)</script>", 1920, 1080, "\"'&<b>", "<img src=x onerror=alert(1)>")
+    assert !xss.contains("<script>alert(1)</script>")
+    assert xss.contains("&lt;script&gt;alert(1)&lt;/script&gt;")
+    assert xss.contains("&quot;&#39;&amp;&lt;b&gt;")
+    assert !xss.contains("<img src=x onerror=alert(1)>")
+
+    let http = build_http_response("200 OK", "text/html", "ok")
+    assert http.contains("connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'")
 }

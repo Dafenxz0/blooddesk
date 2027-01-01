@@ -96,6 +96,39 @@ test "unattended persistent password salted sha256 and challenge-response proof"
     let empty_salt = ":0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0"
     assert extract_password_hash(empty_salt).is_empty()
     assert extract_password_salt(empty_salt).is_empty()
+    // Non-hex characters in salt or hash must be rejected.
+    let bad_salt_hex = "0123zzzz:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    let bad_hash_hex = "01234567:g123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    assert extract_password_salt(bad_salt_hex).is_empty()
+    assert extract_password_hash(bad_salt_hex).is_empty()
+    assert extract_password_salt(bad_hash_hex).is_empty()
+    assert extract_password_hash(bad_hash_hex).is_empty()
+}
+
+test "aead open rejects u64 max sequence to prevent wraparound" {
+    let secret = std.bytes.of_str("shared-ephemeral-secret-32-bytes")
+    let hn = std.bytes.of_str("host-nonce-aaaa")
+    let cn = std.bytes.of_str("client-nonce-bb")
+    let keys = derive_session_keys(secret.view_of(), "482917", hn.view_of(), cn.view_of())?
+    let ch1 = AeadChannel.for_client(keys)
+    let ch2 = AesGcmChannel.from_keys(keys, false)?
+    let out = std.bytes.Bytes.with_capacity(64)
+    let dummy: [u8; 16] = [0; 16]
+    assert (try ch1.open(1, 0xffff_ffff_ffff_ffff, [], dummy, mut out)) is .Err(.ReplayDetected { .. })
+    assert (try ch2.open(0xffff_ffff_ffff_ffff, [], dummy, mut out)) is .Err(.ReplayDetected { .. })
+}
+
+test "mlkem768_decaps rejects tampered h_ek in decapsulation key" {
+    let d: [u8; 32] = [0x11; 32]
+    let z: [u8; 32] = [0x22; 32]
+    let m: [u8; 32] = [0x33; 32]
+    let kp = blooddesk.pqc.mlkem768_keygen_internal(d, z)
+    let (ct, ss_enc) = blooddesk.pqc.mlkem768_encaps_internal(kp.ek.view_of(), m)?
+    let ss_ok = blooddesk.pqc.mlkem768_decaps(kp.dk.view_of(), ct.view_of())?
+    assert std.crypto.ct_eq(ss_enc, ss_ok)
+    let bad_dk = kp.dk.clone()
+    bad_dk[2336] = bad_dk[2336] ^ 0x01
+    assert (try blooddesk.pqc.mlkem768_decaps(bad_dk.view_of(), ct.view_of())) is .Err(.InvalidPublicKey)
 }
 
 test "e2ee v2 x25519 challenge-response and aes-256-gcm channel with anti-replay" {

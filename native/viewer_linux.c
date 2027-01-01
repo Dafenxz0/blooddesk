@@ -633,6 +633,54 @@ static uint16_t lv_crc16_ccitt(const uint8_t *data, size_t len) {
     return crc;
 }
 
+static int lv_host_is_safe(const char *h) {
+    if (!h || !h[0]) return 0;
+    for (const unsigned char *p = (const unsigned char *)h; *p; p++) {
+        if (*p <= 0x20u || *p >= 0x7Fu || *p == '/' || *p == '\\' ||
+            *p == '@' || *p == '?' || *p == '#') return 0;
+    }
+    return 1;
+}
+
+static inline uint32_t lv_rotl32(uint32_t x, int n) { return (x << n) | (x >> (32 - n)); }
+
+static void lv_sha1(const uint8_t *data, size_t len, uint8_t out[20]) {
+    uint32_t h[5] = { 0x67452301u, 0xEFCDAB89u, 0x98BADCFEu, 0x10325476u, 0xC3D2E1F0u };
+    uint64_t bits = (uint64_t)len * 8u;
+    size_t total = ((len + 9u + 63u) / 64u) * 64u;
+    uint8_t sbuf[256];
+    uint8_t *buf = total <= sizeof(sbuf) ? sbuf : (uint8_t *)malloc(total);
+    if (!buf) { memset(out, 0, 20); return; }
+    if (len > 0) memcpy(buf, data, len);
+    buf[len] = 0x80u;
+    memset(buf + len + 1, 0, total - len - 1);
+    for (int i = 0; i < 8; i++) buf[total - 1 - i] = (uint8_t)(bits >> (i * 8));
+    for (size_t off = 0; off < total; off += 64) {
+        uint32_t w[80];
+        for (int i = 0; i < 16; i++) {
+            const uint8_t *p = buf + off + i * 4;
+            w[i] = ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3];
+        }
+        for (int i = 16; i < 80; i++) w[i] = lv_rotl32(w[i-3] ^ w[i-8] ^ w[i-14] ^ w[i-16], 1);
+        uint32_t a=h[0], b=h[1], c=h[2], d=h[3], e=h[4];
+        for (int i = 0; i < 80; i++) {
+            uint32_t f, k;
+            if (i < 20)      { f = (b & c) | ((~b) & d); k = 0x5A827999u; }
+            else if (i < 40) { f = b ^ c ^ d;            k = 0x6ED9EBA1u; }
+            else if (i < 60) { f = (b & c) | (b & d) | (c & d); k = 0x8F1BBCDCu; }
+            else             { f = b ^ c ^ d;            k = 0xCA62C1D6u; }
+            uint32_t tmp = lv_rotl32(a, 5) + f + e + k + w[i];
+            e = d; d = c; c = lv_rotl32(b, 30); b = a; a = tmp;
+        }
+        h[0]+=a; h[1]+=b; h[2]+=c; h[3]+=d; h[4]+=e;
+    }
+    if (buf != sbuf) free(buf);
+    for (int i = 0; i < 5; i++) {
+        out[i*4+0] = (uint8_t)(h[i] >> 24); out[i*4+1] = (uint8_t)(h[i] >> 16);
+        out[i*4+2] = (uint8_t)(h[i] >> 8);  out[i*4+3] = (uint8_t)(h[i]);
+    }
+}
+
 static int lv_parse_port(const char *s, uint16_t *out) {
     if (!s || !s[0]) return -1;
     unsigned long v = 0;
@@ -760,7 +808,7 @@ static int lv_parse_target(const char *raw, const char *opt_pin, LvTarget *out) 
         }
         char *sl = strchr(rest, '/'); if (sl) *sl = '\0';
         if (lv_split_host_port(rest, out->host, sizeof(out->host), &out->port) != 0) return -1;
-        return out->host[0] ? 0 : -1;
+        return lv_host_is_safe(out->host) ? 0 : -1;
     }
     if (strncasecmp(p, "blooddesk://w/", 14) == 0) {
         char *rest = p + 14;
@@ -770,7 +818,7 @@ static int lv_parse_target(const char *raw, const char *opt_pin, LvTarget *out) 
         if (*sl && !out->pin[0]) snprintf(out->pin, sizeof(out->pin), "%s", sl);
         out->tls = 1; out->port = 443;
         if (lv_set_wan_host(rest, out) != 0) return -1;
-        return out->host[0] ? 0 : -1;
+        return lv_host_is_safe(out->host) ? 0 : -1;
     }
     if (strncasecmp(p, "blooddesk://p/", 14) == 0) {
         p += 14;
@@ -782,7 +830,7 @@ static int lv_parse_target(const char *raw, const char *opt_pin, LvTarget *out) 
         if (hash) { *hash++ = '\0'; if (*hash && !out->pin[0]) snprintf(out->pin, sizeof(out->pin), "%s", hash); }
         out->tls = 1; out->port = 443;
         if (lv_set_wan_host(rest, out) != 0) return -1;
-        return out->host[0] ? 0 : -1;
+        return lv_host_is_safe(out->host) ? 0 : -1;
     }
     char clean[140]; int cn = 0;
     for (size_t i = 0; i < len && cn < 132; i++) {
@@ -828,11 +876,11 @@ static int lv_parse_target(const char *raw, const char *opt_pin, LvTarget *out) 
             }
         }
     }
-    if (!strchr(p, '.') && !strchr(p, ':') && lv_parse_wan_code(clean, cn, out)) return 0;
+    if (!strchr(p, '.') && !strchr(p, ':') && lv_parse_wan_code(clean, cn, out)) return lv_host_is_safe(out->host) ? 0 : -1;
 
     if (lv_split_host_port(p, out->host, sizeof(out->host), &out->port) != 0) return -1;
     if (out->port == 443) out->tls = 1;
-    return out->host[0] ? 0 : -1;
+    return lv_host_is_safe(out->host) ? 0 : -1;
 }
 
 static void lv_b64_encode(const uint8_t *in, size_t len, char *out) {
@@ -1020,12 +1068,43 @@ static int lv_connect_timeout(int fd, const struct sockaddr *sa, socklen_t len, 
     return rc;
 }
 
+static int lv_ws_accept_ok(const char *resp, const char *ws_key) {
+    if (!resp || !ws_key) return 0;
+    if (strncmp(resp, "HTTP/1.1 101", 12) != 0 || (resp[12] != ' ' && resp[12] != '\r')) return 0;
+    char concat[128];
+    int n = snprintf(concat, sizeof(concat), "%s258EAFA5-E914-47DA-95CA-C5AB0DC85B11", ws_key);
+    if (n <= 0 || (size_t)n >= sizeof(concat)) return 0;
+    uint8_t dig[20];
+    char want[32];
+    lv_sha1((const uint8_t *)concat, (size_t)n, dig);
+    lv_b64_encode(dig, 20, want);
+    size_t wlen = strlen(want);
+    const char *line = strstr(resp, "\r\n");
+    while (line) {
+        line += 2;
+        if (line[0] == '\r' && line[1] == '\n') break;
+        const char *eol = strstr(line, "\r\n");
+        if (!eol) break;
+        if (strncasecmp(line, "Sec-WebSocket-Accept:", 21) == 0) {
+            const char *v = line + 21;
+            while (v < eol && (*v == ' ' || *v == '\t')) v++;
+            const char *e = eol;
+            while (e > v && (e[-1] == ' ' || e[-1] == '\t')) e--;
+            if ((size_t)(e - v) == wlen && memcmp(v, want, wlen) == 0) return 1;
+            return 0;
+        }
+        line = eol;
+    }
+    return 0;
+}
+
 static int lv_ws_connect(LvConn *c, const LvTarget *t) {
     // Preserve initialized c->ssl_mu across reconnects.
     c->fd = -1;
     c->nonblock = 0;
     c->sctx = NULL;
     c->ssl = NULL;
+    if (!lv_host_is_safe(t->host)) return -1;
     struct addrinfo hints, *res = NULL;
     memset(&hints, 0, sizeof(hints));
     hints.ai_family = AF_UNSPEC;
@@ -1050,7 +1129,7 @@ static int lv_ws_connect(LvConn *c, const LvTarget *t) {
 
     if (t->tls) {
         int ip_ver = lv_ip_version(t->host);
-        int allow_self_signed = lv_is_private_or_local_ip(t->host);
+        int allow_self_signed = (ip_ver != 0) && lv_is_private_or_local_ip(t->host);
         if (!g_ossl.fTlsMethod || !g_ossl.fSslCtxNew || !g_ossl.fSslNew ||
             !g_ossl.fSslSetFd || !g_ossl.fSslConn || !g_ossl.fSslRead || !g_ossl.fSslWrite)
             return -3;
@@ -1116,7 +1195,7 @@ static int lv_ws_connect(LvConn *c, const LvTarget *t) {
         if (hp >= 4 && memcmp(hdr + hp - 4, "\r\n\r\n", 4) == 0) break;
     }
     hdr[hp] = '\0';
-    if (hp < 12 || strncmp(hdr, "HTTP/1.1 101", 12) != 0 || (hdr[12] != ' ' && hdr[12] != '\r')) return -9;
+    if (!lv_ws_accept_ok(hdr, ws_key)) return -9;
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &no_tv, sizeof(no_tv));
     int fl = fcntl(fd, F_GETFL, 0);
     if (fl < 0 || fcntl(fd, F_SETFL, fl | O_NONBLOCK) < 0) return -10;
@@ -1532,6 +1611,7 @@ static void *lv_rx_thread(void *arg) {
     uint8_t *frag = (uint8_t *)malloc(2 * 1024 * 1024);
     uint8_t *dec_b = (uint8_t *)malloc(2 * 1024 * 1024);
     int in_frag = 0;
+    int challenged = 0;
     size_t frag_len = 0;
     while (a->running && buf && frag && dec_b) {
         uint8_t hdr[2];
@@ -1616,9 +1696,23 @@ static void *lv_rx_thread(void *arg) {
             kind = dec_b[4]; flags = dec_b[5]; seq = lv_u32le(dec_b + 8); plen = lv_u32le(dec_b + 12);
             if (16u + (size_t)plen > (size_t)dl) continue;
             pl = dec_b + 16;
+        } else {
+            int e2ee_on;
+            pthread_mutex_lock(&a->tx_mu);
+            e2ee_on = a->gcm.active;
+            pthread_mutex_unlock(&a->tx_mu);
+            if (e2ee_on) {
+                fprintf(stderr, "[blooddesk] Rejected unencrypted packet after E2EE started\n");
+                break;
+            }
         }
 
         if (kind == LV_KIND_AUTH_CHALLENGE && plen >= 65) {
+            if (a->authed || challenged || a->gcm.active || a->has_pin) {
+                fprintf(stderr, "[blooddesk] Rejected duplicate auth challenge\n");
+                break;
+            }
+            challenged = 1;
             uint8_t csk[32], cpk[32], sh[32], base[32] = {9};
             lv_rand_bytes(csk, 32);
             lv_x25519(cpk, csk, base);
@@ -1643,9 +1737,15 @@ static void *lv_rx_thread(void *arg) {
             pthread_mutex_unlock(&a->tx_mu);
             uint8_t outp[96]; memcpy(outp, cpk, 32); memcpy(outp + 32, p1, 32); memcpy(outp + 64, p2, 32);
             lv_send_bdk(a, LV_KIND_AUTH_PROOF, 2, outp, 96);
-        } else if (kind == LV_KIND_AUTH_OK && (flags & 1) == 0) {
-            a->authed = 1;
-            uint8_t q = 1; lv_send_bdk(a, LV_KIND_SET_QUALITY, 0, &q, 1);
+        } else if (kind == LV_KIND_AUTH_OK) {
+            if ((flags & 1) == 0 || !a->has_pin) {
+                snprintf(a->auth_err, sizeof(a->auth_err), "Host refused E2EE encryption");
+                fprintf(stderr, "[blooddesk] %s\n", a->auth_err);
+                __atomic_store_n(&a->auth_rejected, 1, __ATOMIC_RELEASE);
+                a->running = 0;
+                break;
+            }
+            // Wait for the first encrypted packet to promote pend_pin/pend_pass into gcm and set authed=1.
         } else if (kind == LV_KIND_AUTH_REJECT) {
             size_t cl = plen < sizeof(a->auth_err) - 1 ? plen : sizeof(a->auth_err) - 1;
             if (cl > 0 && pl) memcpy(a->auth_err, pl, cl);

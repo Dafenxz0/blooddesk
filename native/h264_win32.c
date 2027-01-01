@@ -65,6 +65,7 @@ static uint64_t                g_frame_idx     = 0;
 static uint8_t                *g_nv12_cur      = NULL;
 static uint8_t                *g_nv12_prev     = NULL;
 static size_t                  g_nv12_cap      = 0;
+static size_t                  g_nv12_prev_cap = 0;
 static int                     g_has_prev      = 0;
 static uint64_t                g_last_win_gen  = 0;
 static const uint8_t          *g_last_rgba_ptr = NULL;
@@ -185,6 +186,7 @@ void bd_h264_close(void) {
     if (g_nv12_cur)  { free(g_nv12_cur);  g_nv12_cur = NULL; }
     if (g_nv12_prev) { free(g_nv12_prev); g_nv12_prev = NULL; }
     g_nv12_cap = 0;
+    g_nv12_prev_cap = 0;
     if (g_mf_started) {
         MFShutdown();
         g_mf_started = 0;
@@ -312,6 +314,7 @@ static void rgba_to_nv12(
 }
 
 static void capi_set_bitrate(ICodecAPI *capi, uint32_t bitrate_bps) {
+    if (bitrate_bps > 0x7FFFFFFFu) bitrate_bps = 0x7FFFFFFFu;
     VARIANT v;
     v.vt = VT_UI4; v.ulVal = (ULONG)bitrate_bps;
     ICodecAPI_SetValue(capi, &CODECAPI_AVEncCommonMeanBitRate, &v);
@@ -567,7 +570,7 @@ static int probe_async_mft(void) {
 static int32_t init_video_mft(int is_hevc, int is_hdr10, uint32_t w, uint32_t h, uint32_t fps, uint32_t bitrate_bps) {
     w &= ~1u;
     h &= ~1u;
-    if (w < 64u || h < 64u) return -1;
+    if (w < 64u || h < 64u || w > 8192u || h > 8192u) return -1;
     if (fps < 5u) fps = 30u;
     if (fps > 120u) fps = 120u;
     if (bitrate_bps < 400000u) bitrate_bps = 400000u;
@@ -771,7 +774,7 @@ int32_t bd_h264_encode_rgba(
     size_t out_cap,
     uint32_t *out_flags
 ) {
-    if (!g_mft || !rgba || !out_buf || out_cap < 1024u) return -1;
+    if (!g_mft || !rgba || !out_buf || out_cap < 1024u || src_w < 2u || src_h < 2u) return -1;
     if (out_flags) *out_flags = 0;
 
     // Ultra-fast idle skip when live DXGI capture confirms neither desktop pixels nor cursor changed!
@@ -781,21 +784,19 @@ int32_t bd_h264_encode_rgba(
     }
 
     size_t nv12_sz = (size_t)g_enc_w * (size_t)g_enc_h * 3u / 2u;
-    if (nv12_sz > g_nv12_cap) {
-        uint8_t *c = (uint8_t *)realloc(g_nv12_cur, nv12_sz);
-        uint8_t *p = (uint8_t *)realloc(g_nv12_prev, nv12_sz);
-        if (!c || !p) {
-            if (c) g_nv12_cur = c;
-            if (p) g_nv12_prev = p;
-            return -3;
+    if (nv12_sz > g_nv12_cap || nv12_sz > g_nv12_prev_cap || !g_nv12_cur || !g_nv12_prev) {
+        uint8_t *c = (nv12_sz > g_nv12_cap || !g_nv12_cur) ? (uint8_t *)realloc(g_nv12_cur, nv12_sz) : g_nv12_cur;
+        if (c) { g_nv12_cur = c; if (nv12_sz > g_nv12_cap) g_nv12_cap = nv12_sz; }
+        uint8_t *p = (nv12_sz > g_nv12_prev_cap || !g_nv12_prev) ? (uint8_t *)realloc(g_nv12_prev, nv12_sz) : g_nv12_prev;
+        if (p) {
+            g_nv12_prev = p;
+            if (nv12_sz > g_nv12_prev_cap) { g_nv12_prev_cap = nv12_sz; g_has_prev = 0; }
         }
-        g_nv12_cur = c;
-        g_nv12_prev = p;
-        g_nv12_cap = nv12_sz;
+        if (!c || !p) return -3;
     }
     rgba_to_nv12(rgba, src_w, src_h, g_nv12_cur, g_enc_w, g_enc_h);
 
-    if (!force_key && g_has_prev && memcmp(g_nv12_cur, g_nv12_prev, nv12_sz) == 0) {
+    if (!force_key && g_has_prev && g_nv12_prev_cap >= nv12_sz && memcmp(g_nv12_cur, g_nv12_prev, nv12_sz) == 0) {
         g_last_win_gen = g_bd_win_frame_gen;
         g_last_rgba_ptr = rgba;
         g_last_src_w = src_w;
@@ -1498,11 +1499,19 @@ static int32_t on_dxgi_bgra(
         return -1;
     }
     if (g_is_hdr10) {
-        if (nv12_sz > g_nv12_cap) {
+        if (nv12_sz > g_nv12_cap || !g_nv12_cur) {
             uint8_t *c = (uint8_t *)realloc(g_nv12_cur, nv12_sz);
             if (!c) { IMFMediaBuffer_Unlock(buf); IMFMediaBuffer_Release(buf); return -1; }
             g_nv12_cur = c;
             g_nv12_cap = nv12_sz;
+        }
+        if (nv12_sz > g_nv12_prev_cap || !g_nv12_prev) {
+            uint8_t *p = (uint8_t *)realloc(g_nv12_prev, nv12_sz);
+            if (p) {
+                g_nv12_prev = p;
+                g_nv12_prev_cap = nv12_sz;
+            }
+            g_has_prev = 0;
         }
         bgra_to_nv12(bgra, pitch, sw, sh, g_nv12_cur, ctx->dw, ctx->dh);
         draw_cursor_nv12(g_nv12_cur, ctx->dw, ctx->dh, sw, sh, cur_x, cur_y, cur_vis);

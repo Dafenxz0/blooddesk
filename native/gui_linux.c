@@ -24,7 +24,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
-#define BD_LINUX_CUR_VER "3.5.1"
+#define BD_LINUX_CUR_VER "3.5.2"
 #define BD_LINUX_REPO    "Dafenxz0/blooddesk"
 // The release binary that replaces this one in an update.
 #if defined(__aarch64__)
@@ -187,7 +187,7 @@ typedef struct {
 
 static void *check_update_linux_thread(void *arg) {
     UpdateCheckCtx *uctx = (UpdateCheckCtx *)arg;
-    FILE *p = popen("curl -fsSL --max-time 6 -H 'User-Agent: BloodDesk/3.1.0' https://api.github.com/repos/Dafenxz0/blooddesk/releases/latest 2>/dev/null", "r");
+    FILE *p = popen("curl --proto '=https' --proto-redir '=https' -fsSL --max-time 6 -H 'User-Agent: BloodDesk/3.1.0' https://api.github.com/repos/Dafenxz0/blooddesk/releases/latest 2>/dev/null", "r");
     if (p) {
         char buf[8192];
         size_t n = fread(buf, 1, sizeof(buf) - 1, p);
@@ -238,51 +238,57 @@ static int apply_update_linux_now(GuiState *st, char *self_path, size_t self_cap
     }
     self_path[n] = '\0';
     char tmp[520];
-    int tn = snprintf(tmp, sizeof(tmp), "%s.new", self_path);
+    int tn = snprintf(tmp, sizeof(tmp), "%s.XXXXXX", self_path);
     char url[256];
     int un = snprintf(url, sizeof(url),
         "https://github.com/%s/releases/download/%s/" BD_LINUX_ASSET,
         BD_LINUX_REPO, st->update_tag);
     int rc = -1;
+    int have_tmp = 0;
     if (tn > 0 && (size_t)tn < sizeof(tmp) && un > 0 && (size_t)un < sizeof(url)) {
-        pid_t pid = fork();
-        if (pid == 0) {
-            int dn = open("/dev/null", O_RDWR);
-            if (dn >= 0) {
-                dup2(dn, STDIN_FILENO);
-                dup2(dn, STDOUT_FILENO);
-                dup2(dn, STDERR_FILENO);
-                close(dn);
+        int tfd = mkstemp(tmp);
+        if (tfd >= 0) {
+            have_tmp = 1;
+            close(tfd);
+            pid_t pid = fork();
+            if (pid == 0) {
+                int dn = open("/dev/null", O_RDWR);
+                if (dn >= 0) {
+                    dup2(dn, STDIN_FILENO);
+                    dup2(dn, STDOUT_FILENO);
+                    dup2(dn, STDERR_FILENO);
+                    close(dn);
+                }
+                char *argv[] = { "curl", "--proto", "=https", "--proto-redir", "=https", "-fsSL", "--max-time", "60", "-o", tmp, url, NULL };
+                execvp("curl", argv);
+                _exit(127);
+            } else if (pid > 0) {
+                int status = 0;
+                pid_t wr;
+                do { wr = waitpid(pid, &status, 0); } while (wr < 0 && errno == EINTR);
+                if (wr == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0) rc = 0;
             }
-            char *argv[] = { "curl", "-fsSL", "--max-time", "60", "-o", tmp, url, NULL };
-            execvp("curl", argv);
-            _exit(127);
-        } else if (pid > 0) {
-            int status = 0;
-            pid_t wr;
-            do { wr = waitpid(pid, &status, 0); } while (wr < 0 && errno == EINTR);
-            if (wr == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0) rc = 0;
         }
     }
     int ok = 0;
-    if (rc == 0) {
-        FILE *f = fopen(tmp, "rb");
-        if (f) {
+    if (rc == 0 && have_tmp) {
+        int rfd = open(tmp, O_RDONLY | O_NOFOLLOW);
+        if (rfd >= 0) {
+            struct stat sbuf;
             uint8_t elf[4] = {0};
-            size_t rd = fread(elf, 1, 4, f);
-            fseek(f, 0, SEEK_END);
-            long sz = ftell(f);
-            fclose(f);
-            if (rd == 4 && elf[0] == 0x7F && elf[1] == 'E' && elf[2] == 'L' && elf[3] == 'F' && sz >= 400000) {
-                chmod(tmp, 0755);
-                ok = 1;
+            ssize_t rd = read(rfd, elf, 4);
+            if (fstat(rfd, &sbuf) == 0 && S_ISREG(sbuf.st_mode) && rd == 4 &&
+                elf[0] == 0x7F && elf[1] == 'E' && elf[2] == 'L' && elf[3] == 'F' &&
+                sbuf.st_size >= 400000) {
+                if (fchmod(rfd, 0755) == 0) ok = 1;
             }
+            close(rfd);
         }
     }
     if (ok && rename(tmp, self_path) == 0) {
         return 1;
     }
-    unlink(tmp);
+    if (have_tmp) unlink(tmp);
     char rel[160];
     snprintf(rel, sizeof(rel), "https://github.com/%s/releases/tag/%s", BD_LINUX_REPO, st->update_tag);
     open_browser_url(rel);
@@ -472,6 +478,7 @@ static void poll_host_ipc(GuiState *st) {
 
 static void open_browser_url(const char *url) {
     if (!url || !url[0]) return;
+    if (strncasecmp(url, "http://", 7) != 0 && strncasecmp(url, "https://", 8) != 0) return;
     pid_t pid = fork();
     if (pid == 0) {
         // Double-fork so xdg-open is reaped immediately without altering global SIGCHLD.
@@ -484,7 +491,7 @@ static void open_browser_url(const char *url) {
                 dup2(devnull, STDERR_FILENO);
                 close(devnull);
             }
-            char *argv[] = { "xdg-open", (char *)url, NULL };
+            char *argv[] = { "xdg-open", "--", (char *)url, NULL };
             execvp("xdg-open", argv);
             _exit(127);
         }

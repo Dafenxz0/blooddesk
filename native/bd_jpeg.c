@@ -282,7 +282,17 @@ static int encode_block(
     int zz[64];
     fdct_and_quant(block, fdt, zz);
 
+    if (zz[0] > 2047) zz[0] = 2047;
+    else if (zz[0] < -2047) zz[0] = -2047;
+    for (int k = 1; k < 64; k++) {
+        if (zz[k] > 1023) zz[k] = 1023;
+        else if (zz[k] < -1023) zz[k] = -1023;
+    }
+
     int diff = zz[0] - prev_dc;
+    if (diff > 2047) diff = 2047;
+    else if (diff < -2047) diff = -2047;
+    int new_dc = prev_dc + diff;
     if (diff == 0) {
         jw_bits(w, dc_tbl[0].code, dc_tbl[0].len);
     } else {
@@ -296,7 +306,7 @@ static int encode_block(
     while (last_nz > 0 && zz[last_nz] == 0) last_nz--;
     if (last_nz == 0) {
         jw_bits(w, ac_tbl[0x00].code, ac_tbl[0x00].len); // EOB
-        return zz[0];
+        return new_dc;
     }
 
     int i = 1;
@@ -317,7 +327,7 @@ static int encode_block(
     if (last_nz < 63) {
         jw_bits(w, ac_tbl[0x00].code, ac_tbl[0x00].len); // EOB
     }
-    return zz[0];
+    return new_dc;
 }
 
 static void write_dht(JpgWriter *w, uint8_t cls_id, const uint8_t nrcodes[16], const uint8_t *vals, int nvals) {
@@ -342,7 +352,9 @@ int32_t bd_jpeg_encode_rect_rgba(
     uint8_t *restrict out_buf,
     size_t out_cap
 ) {
-    if (!rgba || !out_buf || rw == 0 || rh == 0 || rx + rw > img_w || ry + rh > img_h || out_cap < 1024) {
+    if (!rgba || !out_buf || rw == 0 || rh == 0 ||
+        rx >= img_w || ry >= img_h || rw > img_w - rx || rh > img_h - ry ||
+        rw > 65535u || rh > 65535u || out_cap < 1024) {
         return -1;
     }
     init_tables(quality);

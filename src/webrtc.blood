@@ -11,6 +11,13 @@ namespace blooddesk.webrtc
 priv const STUN_MAGIC: u32 = 0x2112a442
 priv const RTP_MAX_PAYLOAD: u64 = 1200
 priv const NACK_RING_SZ: u64 = 2048
+priv const MAX_SDP_OFFER_BYTES: u64 = 65_536
+priv const DTLS_RETRY_MIN_NS: u64 = 500_000_000
+priv const DTLS_MAX_RETRIES: u8 = 8
+priv const DTLS_HS_TIMEOUT_NS: u64 = 10_000_000_000
+priv const STUN_RATE_MAX_PER_SEC: u32 = 20
+priv const NACK_MAX_PER_SRTCP: u32 = 64
+priv const NACK_COOLDOWN_NS: u64 = 20_000_000
 
 // ==================== AES-128/256 SINGLE-BLOCK ECB (FOR RFC 7714 SRTP KDF ONLY) ====================
 
@@ -208,7 +215,7 @@ priv fn build_ephemeral_x509_der(pub65: [u8]) -> Option<Vec<u8>> needs { bloodde
     let validity: [u8; 32] = [
         0x30, 0x1e,
         0x17, 0x0d, '2', '5', '0', '1', '0', '1', '0', '0', '0', '0', '0', '0', 'Z',
-        0x17, 0x0d, '3', '5', '0', '1', '0', '1', '0', '0', '0', '0', '0', '0', 'Z',
+        0x17, 0x0d, '4', '5', '0', '1', '0', '1', '0', '0', '0', '0', '0', '0', 'Z',
     ]
     let spki_hdr: [u8; 26] = [
         0x30, 0x59, 0x30, 0x13,
@@ -216,9 +223,16 @@ priv fn build_ephemeral_x509_der(pub65: [u8]) -> Option<Vec<u8>> needs { bloodde
         0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07,
         0x03, 0x42, 0x00,
     ]
+    let pub_hash = std.crypto.sha256(pub65)
     let tbs_body = std.bytes.Bytes.with_capacity(256)
     let ver_v3: [u8; 5] = [0xa0, 0x03, 0x02, 0x01, 0x02]
-    let serial: [u8; 6] = [0x02, 0x04, 0x42, 0x44, 0x4b, 0x20]
+    // Positive 63-bit serial derived from the ephemeral public key so certs never reuse a fixed serial.
+    let serial: [u8; 10] = [
+        0x02, 0x08,
+        (pub_hash[0] & 0x7f) | 0x01,
+        pub_hash[1], pub_hash[2], pub_hash[3],
+        pub_hash[4], pub_hash[5], pub_hash[6], pub_hash[7],
+    ]
     tbs_body.push_bytes(ver_v3)
     tbs_body.push_bytes(serial)
     tbs_body.push_bytes(alg_ecdsa_sha256)
@@ -285,6 +299,21 @@ pub struct ParsedOffer {
 
 /// Parses browser SDP offer to pick H.265/HEVC (profile-id=1 SDR & profile-id=2 HDR10), H.264, FlexFEC-03, RTX & TWCC.
 pub fn parse_sdp_offer(sdp: str) -> ParsedOffer {
+    if sdp.len() > MAX_SDP_OFFER_BYTES {
+        return ParsedOffer {
+            video_pt: 0
+            hevc_pt: 0
+            hevc10_pt: 0
+            flexfec_pt: 0
+            rtx_video_pt: 0
+            rtx_hevc_pt: 0
+            rtx_hevc10_pt: 0
+            twcc_ext_id: 0
+            has_h264: false
+            has_hevc: false
+            has_hevc10: false
+        }
+    }
     let h264_pts: Vec<u8> = []
     let hevc_pts: Vec<u8> = []
     let rtx_pts: Vec<u8> = []
@@ -347,6 +376,7 @@ pub fn parse_sdp_offer(sdp: str) -> ParsedOffer {
                     std.Malformed => 0
                     std.Overflow => 0
                 }
+                if pt_v < 1 || pt_v > 127 { continue }
                 let pt8 = pt_v.to_u8()
                 let is_h264 = for j in 0..h264_pts.len() {
                     if h264_pts[j] == pt8 { break true }
@@ -394,6 +424,7 @@ pub fn parse_sdp_offer(sdp: str) -> ParsedOffer {
                     std.Malformed => 0
                     std.Overflow => 0
                 }
+                if pt_v < 1 || pt_v > 127 { continue }
                 let pt8 = pt_v.to_u8()
                 let is_rtx = for j in 0..rtx_pts.len() {
                     if rtx_pts[j] == pt8 { break true }
@@ -433,24 +464,55 @@ pub fn parse_sdp_offer(sdp: str) -> ParsedOffer {
     }
 }
 
+priv fn is_sdp_token_char(c: u8) -> bool {
+    (c >= 'a' && c <= 'z')
+        || (c >= 'A' && c <= 'Z')
+        || (c >= '0' && c <= '9')
+        || c == '!' || c == '#' || c == '$' || c == '%' || c == '&' || c == '\''
+        || c == '*' || c == '+' || c == '-' || c == '.' || c == '^' || c == '_'
+        || c == '`' || c == '{' || c == '|' || c == '}' || c == '~'
+}
+
+priv fn sanitize_sdp_fmtp(raw: str) -> str {
+    let lim = if raw.len() > 512 { 512 } else { raw.len() }
+    let out = std.bytes.Bytes.with_capacity(lim)
+    for i in 0..lim {
+        let c = raw.byte(i)
+        if c >= 0x20 && c != 0x7f {
+            out.push_byte(c)
+        }
+    }
+    out.to_str() ?? ""
+}
+
 priv fn extract_sdp_mid(sdp: str) -> str {
+    if sdp.len() > MAX_SDP_OFFER_BYTES { return "0" }
     let lines = sdp.split("\n")
     for i in 0..lines.len() {
         let l = lines[i].trim()
         if l.starts_with("a=mid:") {
-            return l[6..l.len()].clone()
+            let cand = l[6..l.len()]
+            if cand.is_empty() || cand.len() > 64 { return "0" }
+            for j in 0..cand.len() {
+                if !is_sdp_token_char(cand.byte(j)) { return "0" }
+            }
+            return cand.clone()
         }
     }
     "0"
 }
 
 priv fn extract_fmtp_for_pt(sdp: str, pt: u8) -> str {
-    let prefix = "a=fmtp:${pt.to_u64()} "
-    let lines = sdp.split("\n")
-    for i in 0..lines.len() {
-        let l = lines[i].trim()
-        if l.starts_with(prefix) {
-            return l[prefix.len()..l.len()].clone()
+    if sdp.len() <= MAX_SDP_OFFER_BYTES {
+        let prefix = "a=fmtp:${pt.to_u64()} "
+        let lines = sdp.split("\n")
+        for i in 0..lines.len() {
+            let l = lines[i].trim()
+            if l.starts_with(prefix) {
+                let clean = sanitize_sdp_fmtp(l[prefix.len()..l.len()])
+                if !clean.is_empty() { return clean }
+                break
+            }
         }
     }
     "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f"
@@ -475,6 +537,7 @@ pub fn build_sdp_answer(
     udp_port: u16,
     cand_ips: Vec<str>,
 ) -> str {
+    if offer_sdp.len() > MAX_SDP_OFFER_BYTES { return "" }
     let mid = extract_sdp_mid(offer_sdp)
     let pick_hdr10 = (codec_pref is .HevcHdr10) && parsed.has_hevc10
     let pick_hevc = !(codec_pref is .H264) && (pick_hdr10 || parsed.has_hevc)
@@ -569,6 +632,41 @@ pub fn is_stun_packet(pkt: [u8]) -> bool {
     pkt.len >= 20 && (pkt[0] & 0xc0) == 0 && read_u32_be(pkt, 4) == STUN_MAGIC
 }
 
+priv fn stun_check_attrs(req: [u8], local_ufrag: str) -> bool {
+    if !is_stun_packet(req) { return false }
+    let msg_len = read_u16_be(req, 2).to_u64()
+    if (msg_len & 3) != 0 || 20 + msg_len > req.len { return false }
+    let end = 20 + msg_len
+    let off: u64 = 20
+    let saw_username = false
+    while off + 4 <= end {
+        let atype = read_u16_be(req, off)
+        let alen = read_u16_be(req, off + 2).to_u64()
+        let rem = alen & 3
+        let padded = if rem == 0 { alen } else { alen + (4 - rem) }
+        if off + 4 + padded > end { return false }
+        if atype == 0x0006 {
+            if !local_ufrag.is_empty() {
+                let uvb = std.bytes.of_str(local_ufrag).view_of()
+                if alen <= uvb.len { return false }
+                let val = req[(off + 4)..(off + 4 + alen)]
+                if val[uvb.len] != ':' || !blooddesk.crypto.ct_eq_bytes(val[0..uvb.len], uvb) {
+                    return false
+                }
+            }
+            saw_username = true
+        }
+        off = off + 4 + padded
+    }
+    if off != end { return false }
+    if !local_ufrag.is_empty() { return saw_username }
+    true
+}
+
+pub fn stun_matches_ufrag(req: [u8], local_ufrag: str) -> bool {
+    read_u16_be(req, 0) == 0x0001 && stun_check_attrs(req, local_ufrag)
+}
+
 pub fn build_stun_binding_response(
     req: [u8],
     peer_ip_be: u32,
@@ -577,6 +675,7 @@ pub fn build_stun_binding_response(
     mut out: std.bytes.Bytes,
 ) -> bool {
     if !is_stun_packet(req) || read_u16_be(req, 0) != 0x0001 { return false }
+    if !stun_check_attrs(req, "") { return false }
     out.clear()
     // Header: 0x0101 Binding Success Response, initial len = 12 (XMA) + 24 (MI) = 36
     push_u16_be(mut out, 0x0101)
@@ -660,6 +759,7 @@ pub struct NackEntry {
     pub ts: u32
     pub raw_payload: Vec<u8>
     pub srtp_pkt: Vec<u8>
+    pub last_rtx_ns: u64
 }
 
 /// Complete per-viewer BloodRTC session (ICE-Lite + DTLS 1.2 + SRTP-GCM + H.264/RED/ULPFEC).
@@ -712,6 +812,10 @@ pub struct WebRtcSession {
     priv flight1_pkts: Vec<Vec<u8>>
     priv cached_flight2: Vec<u8>
     priv last_flight_ns: u64
+    priv dtls_retries: u8
+    priv dtls_hs_start_ns: u64
+    priv stun_win_start_ns: u64
+    priv stun_win_cnt: u32
 
     // Fragmented ClientHello reassembly buffer
     priv ch_buf: Vec<u8>
@@ -816,6 +920,10 @@ pub fn WebRtcSession.new_inactive() -> WebRtcSession {
         flight1_pkts: []
         cached_flight2: []
         last_flight_ns: 0
+        dtls_retries: 0
+        dtls_hs_start_ns: 0
+        stun_win_start_ns: 0
+        stun_win_cnt: 0
         ch_buf: []
         ch_got: []
         ch_total: 0
@@ -873,6 +981,7 @@ pub fn WebRtcSession.init_from_offer(
     cand_ips: Vec<str>,
     codec_pref: VideoCodecPref,
 ) -> Option<str> needs { std.sys.Random, blooddesk.platform.DeskPlatform } {
+    if offer_sdp.is_empty() || offer_sdp.len() > MAX_SDP_OFFER_BYTES { return .None }
     let parsed = parse_sdp_offer(offer_sdp)
     let use_hdr10 = (codec_pref is .HevcHdr10) && parsed.has_hevc10
     let use_hevc = !(codec_pref is .H264) && (use_hdr10 || parsed.has_hevc)
@@ -941,6 +1050,10 @@ pub fn WebRtcSession.init_from_offer(
     s.flight1_pkts = []
     s.cached_flight2 = []
     s.last_flight_ns = 0
+    s.dtls_retries = 0
+    s.dtls_hs_start_ns = 0
+    s.stun_win_start_ns = 0
+    s.stun_win_cnt = 0
     s.ch_buf = []
     s.ch_got = []
     s.ch_total = 0
@@ -971,12 +1084,21 @@ pub fn WebRtcSession.init_from_offer(
     s.nack_seen = 0
     s.nack_ring = []
     for _ in 0..NACK_RING_SZ {
-        s.nack_ring.push(NackEntry { seq: 0, twcc_seq: 0, valid: false, marker: false, outer_pt: 0, ts: 0, raw_payload: [], srtp_pkt: [] })
+        s.nack_ring.push(NackEntry { seq: 0, twcc_seq: 0, valid: false, marker: false, outer_pt: 0, ts: 0, raw_payload: [], srtp_pkt: [], last_rtx_ns: 0 })
     }
 
     let chosen_pref: VideoCodecPref = if use_hdr10 { .HevcHdr10 } else if use_hevc { .HevcSdr } else { .H264 }
     let ans = build_sdp_answer(offer_sdp, parsed, chosen_pref, ufrag, pwd, fp, ssrc, s.udp_port, cand_ips)
     .Some(ans)
+}
+
+priv fn is_valid_dtls_datagram(pkt: [u8]) -> bool {
+    if pkt.len < 13 { return false }
+    let ctype = pkt[0]
+    if ctype < 20 || ctype > 23 { return false }
+    if pkt[1] != 0xfe || (pkt[2] != 0xfd && pkt[2] != 0xff) { return false }
+    let rec_len = read_u16_be(pkt, 11).to_u64()
+    13 + rec_len <= pkt.len
 }
 
 /// Processes one incoming UDP datagram demultiplexed per RFC 7983 (STUN / DTLS / SRTCP).
@@ -989,24 +1111,29 @@ pub fn WebRtcSession.on_udp_packet(
     if !s.active || pkt.len < 4 { return }
     let b0 = pkt[0]
     if b0 <= 3 {
-        // STUN (RFC 5389) — lock peer endpoint once DTLS reaches stage 3.
-        if s.dtls_stage >= 3 && (peer_ip != s.peer_ip || peer_port != s.peer_port) { return }
+        // STUN (RFC 5389) — validate attrs/USERNAME, pin first valid peer, and rate-limit replies.
+        if !is_stun_packet(pkt) || !stun_matches_ufrag(pkt, s.ice_ufrag) { return }
+        if s.peer_port != 0 && (peer_ip != s.peer_ip || peer_port != s.peer_port) { return }
+        let now_s = std.perf.now_ns()
+        if s.stun_win_start_ns == 0 || now_s >= s.stun_win_start_ns + 1_000_000_000 {
+            s.stun_win_start_ns = now_s
+            s.stun_win_cnt = 0
+        }
+        if s.stun_win_cnt >= STUN_RATE_MAX_PER_SEC { return }
         let resp = std.bytes.Bytes.with_capacity(80)
         if build_stun_binding_response(pkt, peer_ip, peer_port, s.ice_pwd, mut resp) {
-            if s.dtls_stage < 3 {
+            if s.peer_port == 0 {
                 s.peer_ip = peer_ip
                 s.peer_port = peer_port
             }
+            s.stun_win_cnt += 1
             let _ = blooddesk.platform.DeskPlatform.udp_send(peer_ip, peer_port, resp.view_of())
         }
     } else if b0 >= 20 && b0 <= 63 {
-        // DTLS 1.2 (RFC 6347) — lock peer endpoint once DTLS reaches stage 3.
-        if s.dtls_stage >= 3 && (peer_ip != s.peer_ip || peer_port != s.peer_port) { return }
-        if s.dtls_stage < 3 {
-            s.peer_ip = peer_ip
-            s.peer_port = peer_port
-        }
-        handle_dtls_datagram(mut s, pkt)
+        // DTLS 1.2 (RFC 6347) — validate record header and keep first valid peer pinned.
+        if !is_valid_dtls_datagram(pkt) { return }
+        if s.peer_port != 0 && (peer_ip != s.peer_ip || peer_port != s.peer_port) { return }
+        handle_dtls_datagram(mut s, pkt, peer_ip, peer_port)
     } else if b0 >= 128 && b0 <= 191 && s.ready {
         // SRTCP (NACK / PLI / FIR / RR)
         if peer_ip != s.peer_ip || peer_port != s.peer_port { return }
@@ -1039,9 +1166,17 @@ priv fn resend_dtls_flight1(mut s: WebRtcSession) needs { blooddesk.platform.Des
 pub fn WebRtcSession.tick(mut s: WebRtcSession) needs { blooddesk.platform.DeskPlatform } {
     if !s.active || s.peer_port == 0 { return }
     let now = std.perf.now_ns()
-    if !s.ready && s.dtls_stage == 1 && s.flight1_pkts.len() > 0 && now > s.last_flight_ns + 1_000_000_000 {
-        s.last_flight_ns = now
-        resend_dtls_flight1(mut s)
+    if !s.ready && s.dtls_stage == 1 && s.flight1_pkts.len() > 0 {
+        if (s.dtls_hs_start_ns != 0 && now >= s.dtls_hs_start_ns + DTLS_HS_TIMEOUT_NS) || s.dtls_retries >= DTLS_MAX_RETRIES {
+            s.active = false
+            s.flight1_pkts = []
+            return
+        }
+        if now >= s.last_flight_ns + 1_000_000_000 {
+            s.dtls_retries += 1
+            s.last_flight_ns = now
+            resend_dtls_flight1(mut s)
+        }
     }
     if s.ready && now > s.last_sr_ns + 500_000_000 {
         s.last_sr_ns = now
@@ -1080,7 +1215,7 @@ priv fn build_dtls_hs_msg(mtype: u8, mseq: u16, body: [u8]) -> Vec<u8> {
     out
 }
 
-priv fn handle_dtls_datagram(mut s: WebRtcSession, dgram: [u8]) needs { blooddesk.platform.DeskPlatform } {
+priv fn handle_dtls_datagram(mut s: WebRtcSession, dgram: [u8], peer_ip: u32, peer_port: u16) needs { blooddesk.platform.DeskPlatform } {
     let off: u64 = 0
     while off + 13 <= dgram.len {
         let ctype = dgram[off]
@@ -1109,7 +1244,7 @@ priv fn handle_dtls_datagram(mut s: WebRtcSession, dgram: [u8]) needs { blooddes
                 // ClientHello (supports fragmented ClientHello reassembly!)
                 if s.dtls_stage == 0 {
                     if foff == 0 && flen == mlen {
-                        process_client_hello(mut s, rec_body[0..(12 + mlen)], mseq)
+                        process_client_hello(mut s, rec_body[0..(12 + mlen)], mseq, peer_ip, peer_port)
                     } else if mlen <= 8192 {
                         if s.ch_msg_seq != mseq || s.ch_total != mlen {
                             s.ch_msg_seq = mseq
@@ -1128,13 +1263,22 @@ priv fn handle_dtls_datagram(mut s: WebRtcSession, dgram: [u8]) needs { blooddes
                         }
                         if s.ch_recv == s.ch_total {
                             let full_ch = build_dtls_hs_msg(1, mseq, s.ch_buf.view_of())
-                            process_client_hello(mut s, full_ch.view_of(), mseq)
+                            process_client_hello(mut s, full_ch.view_of(), mseq, peer_ip, peer_port)
                         }
                     }
                 } else if s.dtls_stage == 1 {
-                    // Retransmitted ClientHello -> resend flight 1 with fresh record seqs (RFC 6347)
-                    s.last_flight_ns = std.perf.now_ns()
-                    resend_dtls_flight1(mut s)
+                    // Retransmitted ClientHello -> rate-limit flight 1 resends (>= 500 ms, max 8 retries / 10 s).
+                    let now_f1 = std.perf.now_ns()
+                    if (s.dtls_hs_start_ns != 0 && now_f1 >= s.dtls_hs_start_ns + DTLS_HS_TIMEOUT_NS) || s.dtls_retries >= DTLS_MAX_RETRIES {
+                        s.active = false
+                        s.flight1_pkts = []
+                        return
+                    }
+                    if now_f1 >= s.last_flight_ns + DTLS_RETRY_MIN_NS {
+                        s.dtls_retries += 1
+                        s.last_flight_ns = now_f1
+                        resend_dtls_flight1(mut s)
+                    }
                 }
             } else if mtype == 16 && s.dtls_stage == 1 && foff == 0 && flen == mlen {
                 // ClientKeyExchange (32-byte X25519 peer public key)
@@ -1158,7 +1302,7 @@ priv fn handle_dtls_datagram(mut s: WebRtcSession, dgram: [u8]) needs { blooddes
     }
 }
 
-priv fn process_client_hello(mut s: WebRtcSession, ch_hs: [u8], _mseq: u16) needs { blooddesk.platform.DeskPlatform } {
+priv fn process_client_hello(mut s: WebRtcSession, ch_hs: [u8], _mseq: u16, peer_ip: u32, peer_port: u16) needs { blooddesk.platform.DeskPlatform } {
     if ch_hs.len < 12 + 38 { return }
     let body = ch_hs[12..ch_hs.len]
     // ClientRandom at body[2..34]
@@ -1312,10 +1456,17 @@ priv fn process_client_hello(mut s: WebRtcSession, ch_hs: [u8], _mseq: u16) need
     let fvec: Vec<u8> = Vec.filled<u8>(fv.len, 0)
     for i in 0..fv.len { fvec[i] = fv[i] }
 
+    if s.peer_port == 0 {
+        s.peer_ip = peer_ip
+        s.peer_port = peer_port
+    }
+    let now_hs = std.perf.now_ns()
     s.flight1_pkts = []
     let _ = blooddesk.platform.DeskPlatform.udp_send(s.peer_ip, s.peer_port, fvec.view_of())
     s.flight1_pkts.push(move fvec)
-    s.last_flight_ns = std.perf.now_ns()
+    s.last_flight_ns = now_hs
+    s.dtls_hs_start_ns = now_hs
+    s.dtls_retries = 0
     s.dtls_stage = 1
 }
 
@@ -1326,7 +1477,17 @@ priv fn process_client_key_exchange(mut s: WebRtcSession, cke_hs: [u8]) {
 
     let cli_pk: [u8; 32] = [0; 32]
     for i in 0..32 { cli_pk[i] = body[1 + i] }
-    let pms = std.crypto.x25519(s.srv_x25519_sk, cli_pk)
+    let pms = match try std.crypto.x25519_shared(s.srv_x25519_sk, cli_pk) {
+        .Ok(ss) => ss
+        .Err(_) => {
+            s.active = false
+            s.ready = false
+            s.dtls_stage = 0
+            s.flight1_pkts = []
+            s.transcript.clear()
+            return
+        }
+    }
 
     s.transcript.push_bytes(cke_hs)
 
@@ -1648,6 +1809,7 @@ priv fn send_srtp_and_cache(
             s.nack_ring[slot].marker = marker
             s.nack_ring[slot].outer_pt = outer_pt
             s.nack_ring[slot].ts = ts
+            s.nack_ring[slot].last_rtx_ns = 0
         }
     }
     seq
@@ -2125,6 +2287,8 @@ priv fn handle_srtcp_packet(mut s: WebRtcSession, pkt: [u8]) needs { blooddesk.p
     s.stat_rtcp_ok += 1
 
     // Walk compound RTCP packets to handle PLI (206/fmt=1), FIR (206/fmt=4), and NACK (205/fmt=1)
+    let now_ns = std.perf.now_ns()
+    let nack_checked: u32 = 0
     let rv = plain.view_of()
     let off: u64 = 0
     while off + 8 <= rv.len {
@@ -2153,15 +2317,18 @@ priv fn handle_srtcp_packet(mut s: WebRtcSession, pkt: [u8]) needs { blooddesk.p
                 }
             }
         } else if rpt == 205 && fmt == 1 && next >= off + 16 {
-            // RFC 4585 Generic NACK: FCI entries start at off + 12 (pid: u16, blp: u16)
+            // RFC 4585 Generic NACK: cap total lookups/RTX per SRTCP packet to 64 (blocks amplification!).
             let fci = off + 12
-            while fci + 4 <= next {
+            while fci + 4 <= next && nack_checked < NACK_MAX_PER_SRTCP {
                 let pid = read_u16_be(rv, fci)
                 let blp = read_u16_be(rv, fci + 2)
-                retransmit_seq(mut s, pid)
+                nack_checked += 1
+                retransmit_seq(mut s, pid, now_ns)
                 for bit in 0..16 {
+                    if nack_checked >= NACK_MAX_PER_SRTCP { break }
                     if ((blp >> bit.to_u16()) & 1) != 0 {
-                        retransmit_seq(mut s, (pid + 1 + bit.to_u16()) & 0xffff)
+                        nack_checked += 1
+                        retransmit_seq(mut s, (pid + 1 + bit.to_u16()) & 0xffff, now_ns)
                     }
                 }
                 s.nack_seen += 1
@@ -2212,10 +2379,13 @@ pub fn parse_twcc_feedback(rtcp: [u8]) -> (u32, u32) {
     (pkt_cnt, lost)
 }
 
-priv fn retransmit_seq(mut s: WebRtcSession, seq: u16) needs { blooddesk.platform.DeskPlatform } {
+priv fn retransmit_seq(mut s: WebRtcSession, seq: u16, now_ns: u64) needs { blooddesk.platform.DeskPlatform } {
     if s.nack_ring.len() != NACK_RING_SZ { return }
     let slot = seq.to_u64() & (NACK_RING_SZ - 1)
     if s.nack_ring[slot].valid && s.nack_ring[slot].seq == seq {
+        let last = s.nack_ring[slot].last_rtx_ns
+        if last != 0 && now_ns < last + NACK_COOLDOWN_NS { return }
+        s.nack_ring[slot].last_rtx_ns = now_ns
         if s.use_rtx {
             let rtx_pt = s.rtx_video_pt
             let marker = s.nack_ring[slot].marker

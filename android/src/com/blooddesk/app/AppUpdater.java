@@ -103,23 +103,44 @@ public final class AppUpdater {
         t.start();
     }
 
+    private static final long MAX_APK_BYTES = 20L * 1024L * 1024L;
+
+    private static boolean isAllowedDownloadUrl(String raw) {
+        try {
+            URL u = new URL(raw);
+            if (!"https".equalsIgnoreCase(u.getProtocol())) return false;
+            String h = u.getHost();
+            if (h == null) return false;
+            String hl = h.toLowerCase(java.util.Locale.US);
+            return "github.com".equals(hl) || hl.endsWith(".githubusercontent.com");
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
     public static void downloadApkAsync(final String apkUrl, final File destFile, final DownloadCallback cb) {
         Thread t = new Thread(() -> {
             HttpURLConnection conn = null;
             File tmp = new File(destFile.getParentFile(), destFile.getName() + ".part");
             try {
+                if (!isAllowedDownloadUrl(apkUrl)) {
+                    cb.onError("Disallowed download URL");
+                    return;
+                }
                 String target = apkUrl;
+                boolean got200 = false;
                 for (int hop = 0; hop < 5; hop++) {
                     conn = (HttpURLConnection) new URL(target).openConnection();
                     conn.setConnectTimeout(10000);
                     conn.setReadTimeout(30000);
-                    conn.setInstanceFollowRedirects(true);
+                    conn.setInstanceFollowRedirects(false);
                     conn.setRequestProperty("User-Agent", "BloodDesk-Android");
                     int code = conn.getResponseCode();
                     if (code >= 300 && code < 400) {
                         String loc = conn.getHeaderField("Location");
                         conn.disconnect();
-                        if (loc == null || !loc.startsWith("https://")) {
+                        conn = null;
+                        if (loc == null || !isAllowedDownloadUrl(loc)) {
                             cb.onError("Invalid redirect");
                             return;
                         }
@@ -130,9 +151,18 @@ public final class AppUpdater {
                         cb.onError("HTTP " + code);
                         return;
                     }
+                    got200 = true;
                     break;
                 }
+                if (!got200 || conn == null) {
+                    cb.onError("Too many redirects");
+                    return;
+                }
                 long total = conn.getContentLengthLong();
+                if (total > MAX_APK_BYTES) {
+                    cb.onError("APK exceeds 20 MiB limit");
+                    return;
+                }
                 long got = 0;
                 int lastPct = -1;
                 byte[] head = new byte[4];
@@ -141,13 +171,18 @@ public final class AppUpdater {
                     byte[] buf = new byte[16384];
                     int n;
                     while ((n = is.read(buf)) > 0) {
+                        got += n;
+                        if (got > MAX_APK_BYTES) {
+                            tmp.delete();
+                            cb.onError("APK exceeds 20 MiB limit");
+                            return;
+                        }
                         if (headLen < 4) {
                             int cp = Math.min(4 - headLen, n);
                             System.arraycopy(buf, 0, head, headLen, cp);
                             headLen += cp;
                         }
                         fos.write(buf, 0, n);
-                        got += n;
                         if (total > 0) {
                             int pct = (int) Math.min(99L, (got * 100L) / total);
                             if (pct != lastPct) {

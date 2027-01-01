@@ -173,8 +173,15 @@ test "security: lockout blocks valid auth after 3 invalid attempts" {
 
 test "rendezvous directory registration lookup relay and ttl eviction" {
     let dir = RendezvousDirectory.new()
-    dir.register(482_917_304, "192.168.1.10", 21118, "abcdef01", 1_000)
+    assert dir.register(482_917_304, "192.168.1.10", 21118, "abcdef01", 1_000)
     assert dir.active_count() == 1
+
+    // Reject oversized peer fields (> 256 bytes).
+    let long_s = std.bytes.Bytes.with_capacity(257)
+    for _ in 0..257 { long_s.push_byte('a') }
+    let too_long = long_s.to_str()?
+    assert !dir.register(100_000_001, too_long.clone(), 21118, "ab", 1_000)
+    assert !dir.register(100_000_001, "10.0.0.1", 21118, too_long, 1_000)
 
     let found = dir.lookup(482_917_304, 10_000)
     assert found is .Some(_)
@@ -182,19 +189,28 @@ test "rendezvous directory registration lookup relay and ttl eviction" {
         assert rec.relay_ready
     }
 
-    let ticket = dir.allocate_relay(482_917_304, 901_234_567, 10_000)
+    assert dir.allocate_relay(482_917_304, 901_234_567, 10_000, 0) is .None
+    let ticket = dir.allocate_relay(482_917_304, 901_234_567, 10_000, 0xdead_beef_1234_5678)
     assert ticket is .Some(_)
     if ticket is .Some(tk) {
-        let claimed = dir.claim_relay(tk.token)
+        assert dir.allocate_relay(482_917_304, 901_234_567, 10_000, tk.token) is .None
+        let claimed = dir.claim_relay(tk.token, 15_000)
         assert claimed is .Some(_)
         // One-time relay tickets cannot be claimed twice.
-        assert dir.claim_relay(tk.token) is .None
+        assert dir.claim_relay(tk.token, 15_000) is .None
     }
 
-    // After PEER_TTL_NS passes, peer expires and is evicted.
+    // Expired tickets are rejected by claim_relay and removed by evict_stale.
+    let exp_tk = dir.allocate_relay(482_917_304, 901_234_567, 10_000, 0x1111_2222_3333_4444)
+    assert exp_tk is .Some(_)
+    assert dir.claim_relay(0x1111_2222_3333_4444, 10_000 + TICKET_TTL_NS + 1) is .None
+    assert dir.allocate_relay(482_917_304, 901_234_567, 10_000, 0x5555_6666_7777_8888) is .Some(_)
+
+    // After PEER_TTL_NS passes, peer expires and is evicted (along with expired tickets).
     let future = 1_000 + PEER_TTL_NS + 1
     assert dir.lookup(482_917_304, future) is .None
     let evicted = dir.evict_stale(future)
     assert evicted == 1
     assert dir.active_count() == 0
+    assert dir.claim_relay(0x5555_6666_7777_8888, future) is .None
 }

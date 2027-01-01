@@ -298,23 +298,54 @@ static void init_token_path(void) {
     if (nt <= 0 || (size_t)nt >= sizeof(P.token_path)) P.token_path[0] = '\0';
 }
 
+static void portal_wipe(void *p, size_t n) {
+    volatile unsigned char *v = (volatile unsigned char *)p;
+    while (n--) *v++ = 0;
+}
+
 static void keep_token(void) {
     if (!P.token_path[0] || !P.token[0]) return;
-    int fd = open(P.token_path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0600);
+    char tmp[544];
+    int nt = snprintf(tmp, sizeof(tmp), "%s.tmp.XXXXXX", P.token_path);
+    if (nt <= 0 || (size_t)nt >= sizeof(tmp)) return;
+    int fd = mkstemp(tmp);
     if (fd < 0) return;
-    size_t len = strlen(P.token);
-    if (write(fd, P.token, len) < 0) {}
-    close(fd);
+    if (fchmod(fd, 0600) != 0) {
+        close(fd);
+        unlink(tmp);
+        return;
+    }
+    const char *p = P.token;
+    size_t rem = strlen(P.token);
+    int ok = 1;
+    while (rem > 0) {
+        ssize_t w = write(fd, p, rem);
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            ok = 0;
+            break;
+        }
+        p += (size_t)w;
+        rem -= (size_t)w;
+    }
+    if (close(fd) != 0) ok = 0;
+    if (!ok || rename(tmp, P.token_path) != 0) unlink(tmp);
 }
 
 static void find_token(void) {
-    P.token[0] = '\0';
+    portal_wipe(P.token, sizeof(P.token));
     if (!P.token_path[0]) return;
-    int fd = open(P.token_path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    int fd = open(P.token_path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
     if (fd < 0) return;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        close(fd);
+        return;
+    }
     ssize_t n = read(fd, P.token, sizeof(P.token) - 1u);
     close(fd);
     if (n > 0) P.token[n] = '\0';
+    else portal_wipe(P.token, sizeof(P.token));
 }
 
 /* ------------------------------------------------------------------------- */
@@ -464,7 +495,9 @@ static int cast_stream(struct spa_loop *l, bool async, uint32_t seq, const void 
     if (r->fd < 0) return 0;
 
     P.core = p_pw_context_connect_fd(P.ctx, r->fd, NULL, 0);
-    if (P.core) {
+    if (!P.core) {
+        close(r->fd);
+    } else {
         P.stream = p_pw_stream_new(
             P.core, "blooddesk-screen",
             p_pw_properties_new(
@@ -497,10 +530,15 @@ static int cast_stream(struct spa_loop *l, bool async, uint32_t seq, const void 
     return 0;
 }
 
-static void set_pictures_fd(int fd) {
-    if (!P.loop) return;
+static int set_pictures_fd(int fd) {
+    if (!P.loop) {
+        if (fd >= 0) close(fd);
+        return -1;
+    }
     BdRemoteTarget r = { .fd = fd, .node = P.node };
-    pw_loop_invoke(p_pw_thread_loop_get_loop(P.loop), cast_stream, 0u, &r, sizeof(r), false, NULL);
+    int rc = pw_loop_invoke(p_pw_thread_loop_get_loop(P.loop), cast_stream, 0u, &r, sizeof(r), false, NULL);
+    if (rc < 0 && fd >= 0) close(fd);
+    return rc;
 }
 
 /* ------------------------------------------------------------------------- */
@@ -693,9 +731,12 @@ static int open_pictures(void) {
     }
     int ok = 0;
     if (fd >= 0) {
-        P.casting = 1;
-        set_pictures_fd(fd);
-        ok = 1;
+        if (set_pictures_fd(fd) >= 0) {
+            P.casting = 1;
+            ok = 1;
+        } else {
+            fprintf(stderr, "[blooddesk] portal PipeWire dispatch failed\n");
+        }
     } else {
         fprintf(stderr, "[blooddesk] portal OpenPipeWireRemote failed: %s\n", e.message ? e.message : "no fd");
     }
@@ -777,7 +818,7 @@ retry_open:
     if (used_token && has_remote && (P.devices & 3u) != 3u && !P.input_retry) {
         P.input_retry = 1;
         fprintf(stderr, "[blooddesk] portal restored screen-only permission (devices=0x%x); re-requesting remote interaction...\n", P.devices);
-        P.token[0] = '\0';
+        portal_wipe(P.token, sizeof(P.token));
         if (P.token_path[0]) unlink(P.token_path);
         shut_session();
         goto retry_open;
@@ -1009,6 +1050,7 @@ static void *portal_thread(void *arg) {
     }
 
     shut_session();
+    portal_wipe(P.token, sizeof(P.token));
     atomic_store(&P.active, 0);
     return NULL;
 }

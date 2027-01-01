@@ -176,6 +176,7 @@ pub fn AeadChannel.seal(
     plaintext: [u8],
     mut out: std.bytes.Bytes,
 ) -> u64 fails { CryptoError } {
+    if ch.tx_seq == 0xffff_ffff_ffff_ffff { fail .PacketTooLarge }
     let seq = ch.tx_seq
     let nonce = make_nonce(direction, seq)
     std.crypto.chacha20_poly1305_seal(ch.tx_key, nonce, aad, plaintext, mut out) catch {
@@ -194,7 +195,7 @@ pub fn AeadChannel.open(
     sealed: [u8],
     mut out: std.bytes.Bytes,
 ) fails { CryptoError } {
-    if seq < ch.rx_next_seq {
+    if seq < ch.rx_next_seq || seq == 0xffff_ffff_ffff_ffff {
         fail .ReplayDetected { got_seq: seq, min_seq: ch.rx_next_seq }
     }
     let nonce = make_nonce(direction, seq)
@@ -236,11 +237,32 @@ pub fn compute_auth_challenge_proof(host_nonce: [u8], secret: [u8]) -> [u8; 32] 
     std.crypto.sha256(msg.view_of())
 }
 
+priv fn is_hex_range(s: str, start: u64, end: u64) -> bool {
+    if start >= end { return false }
+    for i in start..end {
+        let c = s.byte(i)
+        let ok = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn password_spec_colon(stored_spec: str) -> Option<u64> {
+    if stored_spec.len() < 66 { return .None }
+    let colon = stored_spec.find(":") catch { std.NotFound => return .None }
+    if colon == 0 || stored_spec.len() - colon - 1 != 64 { return .None }
+    if !is_hex_range(stored_spec, 0, colon) || !is_hex_range(stored_spec, colon + 1, stored_spec.len()) {
+        return .None
+    }
+    .Some(colon)
+}
+
 /// Extracts the hex salt portion from `salt_hex:sha256_hex` (or empty string if malformed).
 pub fn extract_password_salt(stored_spec: str) -> str {
-    if stored_spec.len() < 66 { return "" }
-    let colon = stored_spec.find(":") catch { std.NotFound => return "" }
-    if colon == 0 || stored_spec.len() - colon - 1 != 64 { return "" }
+    let colon = match password_spec_colon(stored_spec) {
+        .Some(c) => c
+        .None => return ""
+    }
     let out = std.bytes.Bytes.with_capacity(colon)
     for i in 0..colon { out.push_byte(stored_spec.byte(i)) }
     out.to_str() ?? ""
@@ -248,9 +270,10 @@ pub fn extract_password_salt(stored_spec: str) -> str {
 
 /// Extracts the 64-char hex digest portion from `salt_hex:sha256_hex` (or empty string if malformed).
 pub fn extract_password_hash(stored_spec: str) -> str {
-    if stored_spec.len() < 66 { return "" }
-    let colon = stored_spec.find(":") catch { std.NotFound => return "" }
-    if colon == 0 || stored_spec.len() - colon - 1 != 64 { return "" }
+    let colon = match password_spec_colon(stored_spec) {
+        .Some(c) => c
+        .None => return ""
+    }
     let start = colon + 1
     let out = std.bytes.Bytes.with_capacity(64)
     for i in start..stored_spec.len() { out.push_byte(stored_spec.byte(i)) }
@@ -338,6 +361,7 @@ pub fn AesGcmChannel.seal(
     plaintext: [u8],
     mut out: std.bytes.Bytes,
 ) -> u64 fails { CryptoError } {
+    if ch.tx_seq > 0xffff_ffff { fail .PacketTooLarge }
     let seq = ch.tx_seq
     let nonce = make_nonce_v2(ch.tx_dir, seq)
     ch.tx.seal(nonce, aad, plaintext, mut out) catch { _ => fail .PacketTooLarge }
@@ -352,7 +376,7 @@ pub fn AesGcmChannel.open(
     sealed: [u8],
     mut out: std.bytes.Bytes,
 ) fails { CryptoError } {
-    if seq < ch.rx_next_seq {
+    if seq < ch.rx_next_seq || seq == 0xffff_ffff_ffff_ffff {
         fail .ReplayDetected { got_seq: seq, min_seq: ch.rx_next_seq }
     }
     let nonce = make_nonce_v2(ch.rx_dir, seq)

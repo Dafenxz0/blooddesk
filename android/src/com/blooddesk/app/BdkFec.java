@@ -65,11 +65,12 @@ public final class BdkFec {
      */
     public static byte[] reconstruct(byte[][] shards, int k, int m, int shardLen, int totalLen) {
         int total = k + m;
-        if (k <= 0 || shardLen <= 0 || totalLen <= 0 || shards == null || shards.length < total) return null;
+        if (k <= 0 || m < 0 || total > 255 || shardLen <= 0 || totalLen <= 0 || shards == null || shards.length < total) return null;
 
         boolean allData = true;
         for (int i = 0; i < k; i++) {
-            if (shards[i] == null) { allData = false; break; }
+            if (shards[i] == null) { allData = false; continue; }
+            if (shards[i].length < shardLen) return null;
         }
         byte[] out = new byte[totalLen];
         if (allData) {
@@ -84,7 +85,10 @@ public final class BdkFec {
         int[] pick = new int[k];
         int pc = 0;
         for (int s = 0; s < total && pc < k; s++) {
-            if (shards[s] != null) pick[pc++] = s;
+            if (shards[s] != null) {
+                if (shards[s].length < shardLen) return null;
+                pick[pc++] = s;
+            }
         }
         if (pc < k) return null;
 

@@ -31,29 +31,56 @@
 #include <malloc.h>
 #endif
 
-static void bd_posix_config_path(const char *name, char out[512]) {
+static void posix_wipe(void *p, size_t n) {
+    volatile unsigned char *v = (volatile unsigned char *)p;
+    while (n--) *v++ = 0;
+}
+
+static FILE *bd_open_regular_nofollow(const char *path, int flags, mode_t mode, const char *stdio_mode) {
+    int fd = open(path, flags | O_NOFOLLOW | O_NONBLOCK, mode);
+    if (fd < 0) return NULL;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        close(fd);
+        errno = ELOOP;
+        return NULL;
+    }
+    int fl = fcntl(fd, F_GETFL, 0);
+    if (fl >= 0 && (fl & O_NONBLOCK) != 0) (void)fcntl(fd, F_SETFL, fl & ~O_NONBLOCK);
+    FILE *fp = fdopen(fd, stdio_mode);
+    if (!fp) close(fd);
+    return fp;
+}
+
+static int bd_posix_config_path(const char *name, char out[512]) {
     const char *xdg = getenv("XDG_CONFIG_HOME");
     const char *home = getenv("HOME");
     char dir[448];
     if (xdg && xdg[0]) {
-        snprintf(dir, sizeof(dir), "%s/blooddesk", xdg);
+        int n = snprintf(dir, sizeof(dir), "%s/blooddesk", xdg);
+        if (n <= 0 || (size_t)n >= sizeof(dir)) return 0;
     } else if (home && home[0]) {
         char base[400];
-        snprintf(base, sizeof(base), "%s/.config", home);
+        int nb = snprintf(base, sizeof(base), "%s/.config", home);
+        if (nb <= 0 || (size_t)nb >= sizeof(base)) return 0;
         mkdir(base, 0700);
-        snprintf(dir, sizeof(dir), "%s/blooddesk", base);
+        int n = snprintf(dir, sizeof(dir), "%s/blooddesk", base);
+        if (n <= 0 || (size_t)n >= sizeof(dir)) return 0;
     } else {
-        snprintf(dir, sizeof(dir), ".blooddesk");
+        return 0;
     }
     mkdir(dir, 0700);
-    snprintf(out, 512, "%s/%s", dir, name);
+    struct stat st;
+    if (lstat(dir, &st) != 0 || !S_ISDIR(st.st_mode)) return 0;
+    int np = snprintf(out, 512, "%s/%s", dir, name);
+    return (np > 0 && (size_t)np < 512);
 }
 
 int32_t bd_win_load_identity(uint8_t *out_seed, size_t cap) {
     if (!out_seed || cap < 32u) return 0;
     char path[512];
-    bd_posix_config_path("identity.bin", path);
-    FILE *f = fopen(path, "rb");
+    if (!bd_posix_config_path("identity.bin", path)) return 0;
+    FILE *f = bd_open_regular_nofollow(path, O_RDONLY, 0, "rb");
     if (!f) return 0;
     size_t n = fread(out_seed, 1, 32u, f);
     fclose(f);
@@ -63,20 +90,47 @@ int32_t bd_win_load_identity(uint8_t *out_seed, size_t cap) {
 int32_t bd_win_save_identity(const uint8_t *seed, size_t len) {
     if (!seed || len < 32u) return -1;
     char path[512];
-    bd_posix_config_path("identity.bin", path);
-    FILE *f = fopen(path, "wb");
-    if (!f) return -2;
-    size_t n = fwrite(seed, 1, 32u, f);
-    fclose(f);
-    chmod(path, 0600);
-    return n == 32u ? 0 : -3;
+    if (!bd_posix_config_path("identity.bin", path)) return -2;
+    char tmp[544];
+    int nt = snprintf(tmp, sizeof(tmp), "%s.tmp.XXXXXX", path);
+    if (nt <= 0 || (size_t)nt >= sizeof(tmp)) return -2;
+    int fd = mkstemp(tmp);
+    if (fd < 0) return -2;
+    if (fchmod(fd, 0600) != 0) {
+        close(fd);
+        unlink(tmp);
+        return -2;
+    }
+    const uint8_t *p = seed;
+    size_t rem = 32u;
+    int ok = 1;
+    while (rem > 0) {
+        ssize_t w = write(fd, p, rem);
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            ok = 0;
+            break;
+        }
+        p += (size_t)w;
+        rem -= (size_t)w;
+    }
+    if (close(fd) != 0) ok = 0;
+    if (!ok) {
+        unlink(tmp);
+        return -3;
+    }
+    if (rename(tmp, path) != 0) {
+        unlink(tmp);
+        return -4;
+    }
+    return 0;
 }
 
 int32_t bd_win_load_password_hash(uint8_t *dst, size_t cap) {
     if (!dst || cap < 16u) return 0;
     char path[512];
-    bd_posix_config_path("config.ini", path);
-    FILE *f = fopen(path, "r");
+    if (!bd_posix_config_path("config.ini", path)) return 0;
+    FILE *f = bd_open_regular_nofollow(path, O_RDONLY, 0, "r");
     if (!f) return 0;
     char line[256];
     int32_t res = 0;
@@ -86,13 +140,15 @@ int32_t bd_win_load_password_hash(uint8_t *dst, size_t cap) {
             char *nl = strpbrk(val, "\r\n");
             if (nl) *nl = '\0';
             size_t len = strlen(val);
-            if (len > 0 && len <= cap) {
+            if (len > 0 && len <= cap && len <= (size_t)INT32_MAX) {
                 memcpy(dst, val, len);
                 res = (int32_t)len;
             }
+            posix_wipe(line, sizeof(line));
             break;
         }
     }
+    posix_wipe(line, sizeof(line));
     fclose(f);
     return res;
 }
@@ -184,14 +240,17 @@ static int is_valid_download_name(const char *nm, size_t nlen) {
 
 static int sanitize_posix_download(const uint8_t *name, size_t name_len, char *full, size_t full_cap) {
     if (!name || name_len == 0 || !full || full_cap < 64u) return 0;
+    const char *home = getenv("HOME");
+    if (!home || !home[0]) return 0;
     char clean[256];
     posix_clean_utf8_filename(name, name_len, clean, sizeof(clean), 180);
     if (is_part_name(clean, strlen(clean))) return 0;
-    const char *home = getenv("HOME");
     char dl[384], dir[448];
-    snprintf(dl, sizeof(dl), "%s/Downloads", (home && home[0]) ? home : ".");
+    int n1 = snprintf(dl, sizeof(dl), "%s/Downloads", home);
+    if (n1 <= 0 || (size_t)n1 >= sizeof(dl)) return 0;
     mkdir(dl, 0755);
-    snprintf(dir, sizeof(dir), "%s/BloodDesk", dl);
+    int n2 = snprintf(dir, sizeof(dir), "%s/BloodDesk", dl);
+    if (n2 <= 0 || (size_t)n2 >= sizeof(dir)) return 0;
     mkdir(dir, 0755);
     int nw = snprintf(full, full_cap, "%s/%s", dir, clean);
     return (nw > 0 && (size_t)nw < full_cap);
@@ -201,8 +260,10 @@ static int resolve_existing_posix_download(const uint8_t *name, size_t name_len,
     if (!name || !full || full_cap < 64u) return 0;
     if (!is_valid_download_name((const char *)name, name_len)) return 0;
     const char *home = getenv("HOME");
+    if (!home || !home[0]) return 0;
     char dir[448];
-    snprintf(dir, sizeof(dir), "%s/Downloads/BloodDesk", (home && home[0]) ? home : ".");
+    int nd = snprintf(dir, sizeof(dir), "%s/Downloads/BloodDesk", home);
+    if (nd <= 0 || (size_t)nd >= sizeof(dir)) return 0;
     DIR *dp = opendir(dir);
     if (!dp) return 0;
     int found = 0;
@@ -259,22 +320,6 @@ static int posix_is_disk_full(int e) {
         ;
 }
 
-static FILE *bd_open_regular_nofollow(const char *path, int flags, mode_t mode, const char *stdio_mode) {
-    int fd = open(path, flags | O_NOFOLLOW | O_NONBLOCK, mode);
-    if (fd < 0) return NULL;
-    struct stat st;
-    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
-        close(fd);
-        errno = ELOOP;
-        return NULL;
-    }
-    int fl = fcntl(fd, F_GETFL, 0);
-    if (fl >= 0 && (fl & O_NONBLOCK) != 0) (void)fcntl(fd, F_SETFL, fl & ~O_NONBLOCK);
-    FILE *fp = fdopen(fd, stdio_mode);
-    if (!fp) close(fd);
-    return fp;
-}
-
 // Updates pass_hash= in config.ini atomically (0600 temp file + rename), preserving other keys. len == 0 removes it.
 int32_t bd_win_save_password_hash(const uint8_t *hash, size_t len) {
     if (len > 240u) return -1;
@@ -286,7 +331,7 @@ int32_t bd_win_save_password_hash(const uint8_t *hash, size_t len) {
         }
     }
     char path[512];
-    bd_posix_config_path("config.ini", path);
+    if (!bd_posix_config_path("config.ini", path)) return -2;
     errno = 0;
     FILE *in = bd_open_regular_nofollow(path, O_RDONLY, 0, "r");
     if (!in) {
@@ -334,6 +379,7 @@ int32_t bd_win_save_password_hash(const uint8_t *hash, size_t len) {
             at_bol = has_nl;
         }
         if (ferror(in)) ok = 0;
+        posix_wipe(line, sizeof(line));
         fclose(in);
     }
     if (ok && len > 0) {
@@ -372,11 +418,23 @@ int32_t bd_win_file_write_chunk(
     const uint8_t *data, size_t data_len
 ) {
     if (offset == UINT64_MAX || offset == (UINT64_MAX - 2ull)) {
+        if (name && name_len > 0 && g_wr_f) {
+            char check[600];
+            if (!sanitize_posix_download(name, name_len, check, sizeof(check)) || strcmp(check, g_wr_path) != 0) {
+                return -6; // Guard active HTTP/WS .part from being aborted by another transfer.
+            }
+        }
         posix_wr_abort();
         return 0;
     }
     if (offset == (UINT64_MAX - 1ull)) {
         if (!g_wr_f || g_wr_tmp[0] == '\0' || g_wr_path[0] == '\0') return -5;
+        if (name && name_len > 0) {
+            char check[600];
+            if (!sanitize_posix_download(name, name_len, check, sizeof(check)) || strcmp(check, g_wr_path) != 0) {
+                return -6;
+            }
+        }
         errno = 0;
         int fl = fflush(g_wr_f);
         int fl_err = errno;
@@ -391,24 +449,32 @@ int32_t bd_win_file_write_chunk(
             g_wr_pos = 0;
             return (posix_is_disk_full(fl_err) || posix_is_disk_full(cl_err)) ? -57 : -5;
         }
-        char final_path[640];
-        posix_pick_unique_path(g_wr_path, final_path, sizeof(final_path));
-        errno = 0;
-        int rn = rename(g_wr_tmp, final_path);
-        int rn_err = errno;
-        if (rn != 0) unlink(g_wr_tmp);
+        int ln = -1;
+        int ln_err = EEXIST;
+        for (int tries = 0; tries < 8; tries++) {
+            char final_path[640];
+            posix_pick_unique_path(g_wr_path, final_path, sizeof(final_path));
+            errno = 0;
+            ln = link(g_wr_tmp, final_path);
+            ln_err = errno;
+            if (ln == 0 || ln_err != EEXIST) break;
+        }
+        unlink(g_wr_tmp);
         g_wr_tmp[0] = '\0';
         g_wr_path[0] = '\0';
         g_wr_pos = 0;
-        if (rn != 0) return posix_is_disk_full(rn_err) ? -57 : -5;
+        if (ln != 0) return posix_is_disk_full(ln_err) ? -57 : -5;
         return 0;
     }
     const uint64_t max_file = 4ull * 1024ull * 1024ull * 1024ull;
-    if (!name || name_len == 0 || offset > max_file || (uint64_t)data_len > max_file - offset) return -1;
+    if (!name || name_len == 0 || offset > max_file || (uint64_t)data_len > max_file - offset || data_len > (size_t)INT32_MAX) return -1;
     char full[600];
     if (!sanitize_posix_download(name, name_len, full, sizeof(full))) return -1;
 
     if (!g_wr_f || offset == 0 || strcmp(full, g_wr_path) != 0) {
+        if (g_wr_f && strcmp(full, g_wr_path) != 0) {
+            return -6; // Another WS/HTTP upload owns the active .part handle; never clobber it.
+        }
         posix_wr_abort();
         int nw = snprintf(g_wr_tmp, sizeof(g_wr_tmp), "%s.part", full);
         if (nw <= 0 || (size_t)nw >= sizeof(g_wr_tmp)) {
@@ -456,8 +522,10 @@ int64_t bd_win_file_size(const uint8_t *name, size_t name_len) {
 int32_t bd_win_file_list(uint8_t *dst, size_t cap) {
     if (!dst || cap < 2u) return 0;
     const char *home = getenv("HOME");
+    if (!home || !home[0]) return 0;
     char dir[448];
-    snprintf(dir, sizeof(dir), "%s/Downloads/BloodDesk", (home && home[0]) ? home : ".");
+    int nd = snprintf(dir, sizeof(dir), "%s/Downloads/BloodDesk", home);
+    if (nd <= 0 || (size_t)nd >= sizeof(dir)) return 0;
     DIR *dp = opendir(dir);
     if (!dp) return 0;
     size_t pos = 0;
@@ -1185,16 +1253,22 @@ static int capture_wayland_grim_rgba(uint8_t *dst, size_t dst_cap, uint32_t *out
     if (!p) return -1;
     char hdr[64] = {0};
     int w = 0, h = 0, maxv = 0;
-    if (fscanf(p, "%63s %d %d %d", hdr, &w, &h, &maxv) != 4 || strcmp(hdr, "P6") != 0 || w <= 0 || h <= 0) {
+    if (fscanf(p, "%63s %d %d %d", hdr, &w, &h, &maxv) != 4 || strcmp(hdr, "P6") != 0 ||
+        maxv != 255 || w <= 0 || h <= 0 || w > 16384 || h > 16384) {
         pclose(p);
         return -1;
     }
     fgetc(p);
-    size_t need = (size_t)w * (size_t)h * 4u;
+    size_t pixels = (size_t)w * (size_t)h;
+    if ((size_t)w > SIZE_MAX / (size_t)h || pixels > SIZE_MAX / 4u || pixels * 4u > (size_t)INT32_MAX) {
+        pclose(p);
+        return -1;
+    }
+    size_t need = pixels * 4u;
     if (out_w) *out_w = (uint32_t)w;
     if (out_h) *out_h = (uint32_t)h;
     if (!dst || dst_cap < need) { pclose(p); return -2; }
-    size_t rgb_len = (size_t)w * (size_t)h * 3u;
+    size_t rgb_len = pixels * 3u;
     uint8_t *rgb = (uint8_t *)malloc(rgb_len);
     if (!rgb) { pclose(p); return -3; }
     size_t got = fread(rgb, 1, rgb_len, p);
@@ -1214,7 +1288,8 @@ int32_t bd_win_screen_size(uint32_t *out_w, uint32_t *out_h) {
             FILE *p = popen("grim -t ppm - 2>/dev/null", "r");
             if (p) {
                 char hdr[32] = {0}; int w = 0, h = 0, mv = 0;
-                int ok = (fscanf(p, "%31s %d %d %d", hdr, &w, &h, &mv) == 4 && strcmp(hdr, "P6") == 0 && w > 0 && h > 0);
+                int ok = (fscanf(p, "%31s %d %d %d", hdr, &w, &h, &mv) == 4 && strcmp(hdr, "P6") == 0 &&
+                          mv == 255 && w > 0 && h > 0 && w <= 16384 && h <= 16384);
                 int rc = pclose(p);
                 if (ok && rc == 0) { if (out_w) *out_w = (uint32_t)w; if (out_h) *out_h = (uint32_t)h; return 0; }
             }
@@ -1581,21 +1656,39 @@ uint32_t bd_win_clipboard_seq(void) {
     return g_clip_seq;
 }
 
+static int clip_targets_private_or_err(const char *cmd) {
+    FILE *tp = popen(cmd, "r");
+    if (!tp) return 1; // fail closed
+    char buf[8192];
+    size_t used = 0;
+    while (used + 1u < sizeof(buf)) {
+        size_t r = fread(buf + used, 1, sizeof(buf) - 1u - used, tp);
+        if (r == 0) break;
+        used += r;
+    }
+    buf[used] = '\0';
+    int rc = pclose(tp);
+    if (rc != 0) return 1; // fail closed when target listing fails
+    return strcasestr(buf, "passwordManagerHint") != NULL;
+}
+
 int32_t bd_win_clipboard_get(uint8_t *dst, size_t dst_cap) {
     if (!dst || dst_cap == 0) return -1;
     const char *wl = getenv("WAYLAND_DISPLAY");
+    // Never leak KeePassXC/Bitwarden entries marked with x-kde-passwordManagerHint; fail closed if target check fails.
     if (wl && wl[0]) {
-        // Never leak KeePassXC/Bitwarden entries marked with x-kde-passwordManagerHint (adapted from MIT vein).
-        if (system("wl-paste --list-types 2>/dev/null | grep -qi passwordManagerHint") == 0) return 0;
+        if (clip_targets_private_or_err("wl-paste --list-types 2>/dev/null")) return 0;
+    } else {
+        if (clip_targets_private_or_err("xclip -o -selection clipboard -t TARGETS 2>/dev/null")) return 0;
     }
     const char *cmd = (wl && wl[0])
-        ? "wl-paste --no-newline 2>/dev/null || xclip -o -selection clipboard 2>/dev/null"
-        : "xclip -o -selection clipboard 2>/dev/null || wl-paste --no-newline 2>/dev/null";
+        ? "wl-paste --no-newline 2>/dev/null"
+        : "xclip -o -selection clipboard 2>/dev/null";
     FILE *p = popen(cmd, "r");
     if (!p) return -1;
     size_t n = fread(dst, 1, dst_cap, p);
     pclose(p);
-    return (int32_t)n;
+    return (n <= (size_t)INT32_MAX) ? (int32_t)n : -1;
 }
 
 int32_t bd_win_clipboard_set(const uint8_t *src, size_t len) {
@@ -2479,11 +2572,31 @@ static pthread_mutex_t g_ask_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t  g_ask_cond = PTHREAD_COND_INITIALIZER;
 static pthread_t       g_ask_thread;
 static int             g_ask_active = 0;
+static int             g_ask_joining = 0;
 static int             g_ask_done = 0;
 static int             g_ask_result = 0;
 static int             g_ask_cancel = 0;
 static pid_t           g_ask_pid = -1;
 static char            g_ask_msg[384];
+
+static void ask_escape_html(const char *in, char *out, size_t cap) {
+    size_t o = 0;
+    for (size_t i = 0; in[i] && o + 1 < cap; i++) {
+        const char *rep = NULL;
+        size_t rlen = 0;
+        if (in[i] == '&') { rep = "&amp;"; rlen = 5; }
+        else if (in[i] == '<') { rep = "&lt;"; rlen = 4; }
+        else if (in[i] == '>') { rep = "&gt;"; rlen = 4; }
+        if (rep) {
+            if (o + rlen >= cap) break;
+            memcpy(out + o, rep, rlen);
+            o += rlen;
+        } else {
+            out[o++] = in[i];
+        }
+    }
+    out[o] = '\0';
+}
 
 static void ask_sanitize_label(const uint8_t *label, size_t label_len, char out[256]) {
     size_t n = 0;
@@ -2569,12 +2682,18 @@ reaped:
 
 static void *ask_approval_thread(void *arg) {
     (void)arg;
+    char local_msg[384];
+    pthread_mutex_lock(&g_ask_mu);
+    memcpy(local_msg, g_ask_msg, sizeof(local_msg));
+    pthread_mutex_unlock(&g_ask_mu);
     char text_arg[400];
-    snprintf(text_arg, sizeof(text_arg), "--text=%s", g_ask_msg);
-    char *z_argv[] = { (char *)"zenity", (char *)"--question", (char *)"--title=BloodDesk", text_arg, (char *)"--timeout=40", NULL };
+    snprintf(text_arg, sizeof(text_arg), "--text=%s", local_msg);
+    char *z_argv[] = { (char *)"zenity", (char *)"--question", (char *)"--no-markup", (char *)"--title=BloodDesk", text_arg, (char *)"--timeout=40", NULL };
     int rc = ask_spawn_wait(z_argv, 40);
     if (rc == -2) {
-        char *k_argv[] = { (char *)"kdialog", (char *)"--title", (char *)"BloodDesk", (char *)"--yesno", g_ask_msg, NULL };
+        char kmsg[1024];
+        ask_escape_html(local_msg, kmsg, sizeof(kmsg));
+        char *k_argv[] = { (char *)"kdialog", (char *)"--title", (char *)"BloodDesk", (char *)"--yesno", kmsg, NULL };
         rc = ask_spawn_wait(k_argv, 40);
         if (rc == -2) {
             fprintf(stderr, "[blooddesk] --ask approval denied: no GUI dialog available (set DISPLAY/WAYLAND_DISPLAY or install zenity/kdialog)\n");
@@ -2584,7 +2703,7 @@ static void *ask_approval_thread(void *arg) {
     pthread_mutex_lock(&g_ask_mu);
     g_ask_result = (rc == 1) ? 1 : 0;
     g_ask_done = 1;
-    pthread_cond_signal(&g_ask_cond);
+    pthread_cond_broadcast(&g_ask_cond);
     pthread_mutex_unlock(&g_ask_mu);
     return NULL;
 }
@@ -2592,6 +2711,9 @@ static void *ask_approval_thread(void *arg) {
 // Opens the dialog on the first call, then waits up to 1 s: 1 = allowed, 0 = refused, -1 = pending.
 int32_t bd_ask_approval(const uint8_t *label, size_t label_len) {
     pthread_mutex_lock(&g_ask_mu);
+    while (g_ask_joining) {
+        pthread_cond_wait(&g_ask_cond, &g_ask_mu);
+    }
     if (!g_ask_active) {
         const char *disp = getenv("DISPLAY");
         const char *wdisp = getenv("WAYLAND_DISPLAY");
@@ -2625,43 +2747,63 @@ int32_t bd_ask_approval(const uint8_t *label, size_t label_len) {
         return -1;
     }
     int res = g_ask_result;
-    g_ask_active = 0;
+    if (g_ask_joining) {
+        pthread_mutex_unlock(&g_ask_mu);
+        return -1;
+    }
+    g_ask_joining = 1;
+    pthread_t th = g_ask_thread;
     pthread_mutex_unlock(&g_ask_mu);
-    (void)pthread_join(g_ask_thread, NULL);
+    (void)pthread_join(th, NULL);
+    pthread_mutex_lock(&g_ask_mu);
+    g_ask_active = 0;
+    g_ask_joining = 0;
+    g_ask_pid = -1;
+    pthread_cond_broadcast(&g_ask_cond);
+    pthread_mutex_unlock(&g_ask_mu);
     return res;
 }
 
 void bd_ask_approval_cancel(void) {
     pthread_mutex_lock(&g_ask_mu);
+    while (g_ask_joining) {
+        pthread_cond_wait(&g_ask_cond, &g_ask_mu);
+    }
     if (!g_ask_active) {
         pthread_mutex_unlock(&g_ask_mu);
         return;
     }
     g_ask_cancel = 1;
+    g_ask_joining = 1;
     pid_t pid = g_ask_pid;
+    pthread_t th = g_ask_thread;
     pthread_mutex_unlock(&g_ask_mu);
     if (pid > 0) kill(pid, SIGTERM);
-    (void)pthread_join(g_ask_thread, NULL);
+    (void)pthread_join(th, NULL);
     pthread_mutex_lock(&g_ask_mu);
     g_ask_active = 0;
+    g_ask_joining = 0;
     g_ask_pid = -1;
+    pthread_cond_broadcast(&g_ask_cond);
     pthread_mutex_unlock(&g_ask_mu);
 }
 
+static pthread_mutex_t g_sh_mu = PTHREAD_MUTEX_INITIALIZER;
 static pid_t g_sh_pid = -1;
 static int   g_sh_in_fd = -1;
 static int   g_sh_out_fd = -1;
+static int   g_sh_sigpipe_ign = 0;
 
-void bd_shell_close(void) {
+static void sh_close_locked(void) {
     if (g_sh_in_fd >= 0)  { close(g_sh_in_fd);  g_sh_in_fd = -1; }
     if (g_sh_out_fd >= 0) { close(g_sh_out_fd); g_sh_out_fd = -1; }
     if (g_sh_pid > 0) {
         int st = 0;
-        kill(g_sh_pid, SIGTERM);
+        kill(-g_sh_pid, SIGTERM);
         if (waitpid(g_sh_pid, &st, WNOHANG) == 0) {
             usleep(50000u);
             if (waitpid(g_sh_pid, &st, WNOHANG) == 0) {
-                kill(g_sh_pid, SIGKILL);
+                kill(-g_sh_pid, SIGKILL);
                 (void)waitpid(g_sh_pid, &st, 0);
             }
         }
@@ -2669,55 +2811,113 @@ void bd_shell_close(void) {
     }
 }
 
+void bd_shell_close(void) {
+    pthread_mutex_lock(&g_sh_mu);
+    sh_close_locked();
+    pthread_mutex_unlock(&g_sh_mu);
+}
+
 int32_t bd_shell_open(uint16_t cols, uint16_t rows) {
     (void)cols; (void)rows;
-    bd_shell_close();
+    pthread_mutex_lock(&g_sh_mu);
+    if (!g_sh_sigpipe_ign) {
+        signal(SIGPIPE, SIG_IGN);
+        g_sh_sigpipe_ign = 1;
+    }
+    sh_close_locked();
     int in_p[2] = {-1, -1}, out_p[2] = {-1, -1};
-    if (pipe(in_p) != 0) return -1;
-    if (pipe(out_p) != 0) { close(in_p[0]); close(in_p[1]); return -2; }
+    if (pipe(in_p) != 0) { pthread_mutex_unlock(&g_sh_mu); return -1; }
+    if (pipe(out_p) != 0) { close(in_p[0]); close(in_p[1]); pthread_mutex_unlock(&g_sh_mu); return -2; }
+    (void)fcntl(in_p[0], F_SETFD, FD_CLOEXEC);
+    (void)fcntl(in_p[1], F_SETFD, FD_CLOEXEC);
+    (void)fcntl(out_p[0], F_SETFD, FD_CLOEXEC);
+    (void)fcntl(out_p[1], F_SETFD, FD_CLOEXEC);
     pid_t pid = fork();
     if (pid < 0) {
         close(in_p[0]); close(in_p[1]); close(out_p[0]); close(out_p[1]);
+        pthread_mutex_unlock(&g_sh_mu);
         return -3;
     }
     if (pid == 0) {
+        (void)setsid();
         dup2(in_p[0], STDIN_FILENO);
         dup2(out_p[1], STDOUT_FILENO);
         dup2(out_p[1], STDERR_FILENO);
         close(in_p[0]); close(in_p[1]); close(out_p[0]); close(out_p[1]);
+        long maxfd = sysconf(_SC_OPEN_MAX);
+        if (maxfd <= 0 || maxfd > 65536) maxfd = 4096;
+        for (int fd = 3; fd < (int)maxfd; fd++) close(fd);
         char *argv[] = { (char *)"/bin/sh", (char *)"-i", NULL };
         execvp(argv[0], argv);
         _exit(127);
     }
     close(in_p[0]);
     close(out_p[1]);
-    int fl = fcntl(out_p[0], F_GETFL, 0);
-    if (fl >= 0) (void)fcntl(out_p[0], F_SETFL, fl | O_NONBLOCK);
+    int fl_out = fcntl(out_p[0], F_GETFL, 0);
+    if (fl_out >= 0) (void)fcntl(out_p[0], F_SETFL, fl_out | O_NONBLOCK);
+    int fl_in = fcntl(in_p[1], F_GETFL, 0);
+    if (fl_in >= 0) (void)fcntl(in_p[1], F_SETFL, fl_in | O_NONBLOCK);
     g_sh_pid = pid;
     g_sh_in_fd = in_p[1];
     g_sh_out_fd = out_p[0];
+    pthread_mutex_unlock(&g_sh_mu);
     return 0;
 }
 
 int32_t bd_shell_read(uint8_t *dst, size_t dst_cap) {
-    if (g_sh_out_fd < 0 || !dst || dst_cap == 0) return -1;
+    if (!dst || dst_cap == 0) return -1;
+    pthread_mutex_lock(&g_sh_mu);
+    if (g_sh_out_fd < 0) { pthread_mutex_unlock(&g_sh_mu); return -1; }
     size_t want = dst_cap > 8192u ? 8192u : dst_cap;
     ssize_t n = read(g_sh_out_fd, dst, want);
-    if (n > 0) return (int32_t)n;
+    if (n > 0) { pthread_mutex_unlock(&g_sh_mu); return (int32_t)n; }
     if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) {
         if (g_sh_pid > 0) {
             int st = 0;
-            if (waitpid(g_sh_pid, &st, WNOHANG) == g_sh_pid) { g_sh_pid = -1; return -1; }
+            if (waitpid(g_sh_pid, &st, WNOHANG) == g_sh_pid) {
+                g_sh_pid = -1;
+                pthread_mutex_unlock(&g_sh_mu);
+                return -1;
+            }
         }
+        pthread_mutex_unlock(&g_sh_mu);
         return 0;
     }
+    pthread_mutex_unlock(&g_sh_mu);
     return -1;
 }
 
 int32_t bd_shell_write(const uint8_t *src, size_t len) {
-    if (g_sh_in_fd < 0 || !src || len == 0) return -1;
-    ssize_t n = write(g_sh_in_fd, src, len > 65536u ? 65536u : len);
-    return n >= 0 ? (int32_t)n : -1;
+    if (!src || len == 0) return -1;
+    pthread_mutex_lock(&g_sh_mu);
+    if (g_sh_in_fd < 0) { pthread_mutex_unlock(&g_sh_mu); return -1; }
+    size_t max_len = len > 65536u ? 65536u : len;
+    size_t total = 0;
+    struct timespec now, dl;
+    clock_gettime(CLOCK_MONOTONIC, &dl);
+    dl.tv_nsec += 200000000L;
+    if (dl.tv_nsec >= 1000000000L) { dl.tv_sec += 1; dl.tv_nsec -= 1000000000L; }
+    while (total < max_len) {
+        ssize_t n = write(g_sh_in_fd, src + total, max_len - total);
+        if (n > 0) { total += (size_t)n; continue; }
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            clock_gettime(CLOCK_MONOTONIC, &now);
+            long rem_ms = (long)(dl.tv_sec - now.tv_sec) * 1000L + (dl.tv_nsec - now.tv_nsec) / 1000000L;
+            if (rem_ms <= 0) break;
+            struct pollfd pf = { g_sh_in_fd, POLLOUT, 0 };
+            int pr = poll(&pf, 1, (int)rem_ms);
+            if (pr <= 0 || (pf.revents & (POLLERR | POLLHUP | POLLNVAL))) {
+                if (pr > 0 && total == 0) { pthread_mutex_unlock(&g_sh_mu); return -1; }
+                break;
+            }
+            continue;
+        }
+        pthread_mutex_unlock(&g_sh_mu);
+        return total > 0 ? (int32_t)total : -1;
+    }
+    pthread_mutex_unlock(&g_sh_mu);
+    return (int32_t)total;
 }
 
 // Polls stdin up to timeout_ms: >0 bytes read, 0 timeout/no data, -1 EOF/error.
@@ -2732,8 +2932,15 @@ int32_t bd_stdin_poll_read(uint8_t *dst, size_t cap, int32_t timeout_ms) {
     if (pr == 0) return 0;
     if (pr < 0) return (errno == EINTR) ? 0 : -1;
     if (!(pf.revents & (POLLIN | POLLHUP | POLLERR))) return 0;
-    ssize_t n = read(STDIN_FILENO, dst, cap);
+    int fl = fcntl(STDIN_FILENO, F_GETFL, 0);
+    int restore = 0;
+    if (fl >= 0 && (fl & O_NONBLOCK) == 0) {
+        if (fcntl(STDIN_FILENO, F_SETFL, fl | O_NONBLOCK) == 0) restore = 1;
+    }
+    ssize_t n = read(STDIN_FILENO, dst, cap > (size_t)INT32_MAX ? (size_t)INT32_MAX : cap);
+    int rerr = errno;
+    if (restore) (void)fcntl(STDIN_FILENO, F_SETFL, fl);
     if (n > 0) return (int32_t)n;
     if (n == 0) return -1;
-    return (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) ? 0 : -1;
+    return (rerr == EAGAIN || rerr == EWOULDBLOCK || rerr == EINTR) ? 0 : -1;
 }

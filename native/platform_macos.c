@@ -380,13 +380,34 @@ static int get_config_dir(char *out, size_t cap) {
     return 1;
 }
 
+static void mac_wipe(void *p, size_t n) {
+    volatile unsigned char *v = (volatile unsigned char *)p;
+    while (n--) *v++ = 0;
+}
+
+static FILE *bd_open_regular_nofollow(const char *path, int flags, mode_t mode, const char *stdio_mode) {
+    int fd = open(path, flags | O_NOFOLLOW | O_NONBLOCK, mode);
+    if (fd < 0) return NULL;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        close(fd);
+        errno = ELOOP;
+        return NULL;
+    }
+    int fl = fcntl(fd, F_GETFL, 0);
+    if (fl >= 0 && (fl & O_NONBLOCK) != 0) (void)fcntl(fd, F_SETFL, fl & ~O_NONBLOCK);
+    FILE *fp = fdopen(fd, stdio_mode);
+    if (!fp) close(fd);
+    return fp;
+}
+
 int32_t bd_win_load_identity(uint8_t *out_seed, size_t cap) {
     bd_mac_watch_parent();
     if (!out_seed || cap < 32u) return -1;
     char dir[448], path[512];
     if (!get_config_dir(dir, sizeof(dir))) return -2;
     snprintf(path, sizeof(path), "%s/identity.key", dir);
-    FILE *f = fopen(path, "rb");
+    FILE *f = bd_open_regular_nofollow(path, O_RDONLY, 0, "rb");
     if (!f) return 0;
     size_t n = fread(out_seed, 1, 32, f);
     fclose(f);
@@ -398,12 +419,39 @@ int32_t bd_win_save_identity(const uint8_t *seed, size_t len) {
     char dir[448], path[512];
     if (!get_config_dir(dir, sizeof(dir))) return -2;
     snprintf(path, sizeof(path), "%s/identity.key", dir);
-    FILE *f = fopen(path, "wb");
-    if (!f) return -3;
-    size_t n = fwrite(seed, 1, 32, f);
-    fclose(f);
-    chmod(path, 0600);
-    return n == 32 ? 0 : -4;
+    char tmp[544];
+    int nt = snprintf(tmp, sizeof(tmp), "%s.tmp.XXXXXX", path);
+    if (nt <= 0 || (size_t)nt >= sizeof(tmp)) return -3;
+    int fd = mkstemp(tmp);
+    if (fd < 0) return -3;
+    if (fchmod(fd, 0600) != 0) {
+        close(fd);
+        unlink(tmp);
+        return -3;
+    }
+    const uint8_t *p = seed;
+    size_t rem = 32u;
+    int ok = 1;
+    while (rem > 0) {
+        ssize_t w = write(fd, p, rem);
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            ok = 0;
+            break;
+        }
+        p += (size_t)w;
+        rem -= (size_t)w;
+    }
+    if (close(fd) != 0) ok = 0;
+    if (!ok) {
+        unlink(tmp);
+        return -4;
+    }
+    if (rename(tmp, path) != 0) {
+        unlink(tmp);
+        return -4;
+    }
+    return 0;
 }
 
 int32_t bd_win_load_password_hash(uint8_t *dst, size_t cap) {
@@ -411,7 +459,7 @@ int32_t bd_win_load_password_hash(uint8_t *dst, size_t cap) {
     char dir[448], path[512];
     if (!get_config_dir(dir, sizeof(dir))) return 0;
     snprintf(path, sizeof(path), "%s/config.ini", dir);
-    FILE *f = fopen(path, "r");
+    FILE *f = bd_open_regular_nofollow(path, O_RDONLY, 0, "r");
     if (!f) return 0;
     char line[256];
     int32_t res = 0;
@@ -421,10 +469,12 @@ int32_t bd_win_load_password_hash(uint8_t *dst, size_t cap) {
             char *nl = strpbrk(val, "\r\n");
             if (nl) *nl = '\0';
             size_t len = strlen(val);
-            if (len > 0 && len <= cap) { memcpy(dst, val, len); res = (int32_t)len; }
+            if (len > 0 && len <= cap && len <= (size_t)INT32_MAX) { memcpy(dst, val, len); res = (int32_t)len; }
+            mac_wipe(line, sizeof(line));
             break;
         }
     }
+    mac_wipe(line, sizeof(line));
     fclose(f);
     return res;
 }
@@ -516,14 +566,17 @@ static int is_valid_download_name(const char *nm, size_t nlen) {
 
 static int sanitize_mac_download(const uint8_t *name, size_t name_len, char *full, size_t full_cap) {
     if (!name || name_len == 0 || !full || full_cap < 64u) return 0;
+    const char *home = getenv("HOME");
+    if (!home || !home[0]) return 0;
     char clean[256];
     mac_clean_utf8_filename(name, name_len, clean, sizeof(clean), 180);
     if (is_part_name(clean, strlen(clean))) return 0;
-    const char *home = getenv("HOME");
     char dl[384], dir[448];
-    snprintf(dl, sizeof(dl), "%s/Downloads", (home && home[0]) ? home : ".");
+    int n1 = snprintf(dl, sizeof(dl), "%s/Downloads", home);
+    if (n1 <= 0 || (size_t)n1 >= sizeof(dl)) return 0;
     mkdir(dl, 0755);
-    snprintf(dir, sizeof(dir), "%s/BloodDesk", dl);
+    int n2 = snprintf(dir, sizeof(dir), "%s/BloodDesk", dl);
+    if (n2 <= 0 || (size_t)n2 >= sizeof(dir)) return 0;
     mkdir(dir, 0755);
     int nw = snprintf(full, full_cap, "%s/%s", dir, clean);
     return (nw > 0 && (size_t)nw < full_cap);
@@ -533,8 +586,10 @@ static int resolve_existing_mac_download(const uint8_t *name, size_t name_len, c
     if (!name || !full || full_cap < 64u) return 0;
     if (!is_valid_download_name((const char *)name, name_len)) return 0;
     const char *home = getenv("HOME");
+    if (!home || !home[0]) return 0;
     char dir[448];
-    snprintf(dir, sizeof(dir), "%s/Downloads/BloodDesk", (home && home[0]) ? home : ".");
+    int nd = snprintf(dir, sizeof(dir), "%s/Downloads/BloodDesk", home);
+    if (nd <= 0 || (size_t)nd >= sizeof(dir)) return 0;
     DIR *dp = opendir(dir);
     if (!dp) return 0;
     int found = 0;
@@ -589,22 +644,6 @@ static int mac_is_disk_full(int e) {
         || e == EDQUOT
 #endif
         ;
-}
-
-static FILE *bd_open_regular_nofollow(const char *path, int flags, mode_t mode, const char *stdio_mode) {
-    int fd = open(path, flags | O_NOFOLLOW | O_NONBLOCK, mode);
-    if (fd < 0) return NULL;
-    struct stat st;
-    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
-        close(fd);
-        errno = ELOOP;
-        return NULL;
-    }
-    int fl = fcntl(fd, F_GETFL, 0);
-    if (fl >= 0 && (fl & O_NONBLOCK) != 0) (void)fcntl(fd, F_SETFL, fl & ~O_NONBLOCK);
-    FILE *fp = fdopen(fd, stdio_mode);
-    if (!fp) close(fd);
-    return fp;
 }
 
 // Updates pass_hash= in config.ini atomically (0600 temp file + rename), preserving other keys. len == 0 removes it.
@@ -667,6 +706,7 @@ int32_t bd_win_save_password_hash(const uint8_t *hash, size_t len) {
             at_bol = has_nl;
         }
         if (ferror(in)) ok = 0;
+        mac_wipe(line, sizeof(line));
         fclose(in);
     }
     if (ok && len > 0) {
@@ -701,11 +741,23 @@ static void mac_wr_abort(void) {
 
 int32_t bd_win_file_write_chunk(const uint8_t *name, size_t name_len, uint64_t offset, const uint8_t *data, size_t data_len) {
     if (offset == UINT64_MAX || offset == (UINT64_MAX - 2ull)) {
+        if (name && name_len > 0 && g_wr_f) {
+            char check[600];
+            if (!sanitize_mac_download(name, name_len, check, sizeof(check)) || strcmp(check, g_wr_path) != 0) {
+                return -6; // Guard active HTTP/WS .part from being aborted by another transfer.
+            }
+        }
         mac_wr_abort();
         return 0;
     }
     if (offset == (UINT64_MAX - 1ull)) {
         if (!g_wr_f || g_wr_tmp[0] == '\0' || g_wr_path[0] == '\0') return -5;
+        if (name && name_len > 0) {
+            char check[600];
+            if (!sanitize_mac_download(name, name_len, check, sizeof(check)) || strcmp(check, g_wr_path) != 0) {
+                return -6;
+            }
+        }
         errno = 0;
         int fl = fflush(g_wr_f);
         int fl_err = errno;
@@ -720,23 +772,31 @@ int32_t bd_win_file_write_chunk(const uint8_t *name, size_t name_len, uint64_t o
             g_wr_pos = 0;
             return (mac_is_disk_full(fl_err) || mac_is_disk_full(cl_err)) ? -57 : -5;
         }
-        char final_path[640];
-        mac_pick_unique_path(g_wr_path, final_path, sizeof(final_path));
-        errno = 0;
-        int rn = rename(g_wr_tmp, final_path);
-        int rn_err = errno;
-        if (rn != 0) unlink(g_wr_tmp);
+        int ln = -1;
+        int ln_err = EEXIST;
+        for (int tries = 0; tries < 8; tries++) {
+            char final_path[640];
+            mac_pick_unique_path(g_wr_path, final_path, sizeof(final_path));
+            errno = 0;
+            ln = link(g_wr_tmp, final_path);
+            ln_err = errno;
+            if (ln == 0 || ln_err != EEXIST) break;
+        }
+        unlink(g_wr_tmp);
         g_wr_tmp[0] = '\0';
         g_wr_path[0] = '\0';
         g_wr_pos = 0;
-        if (rn != 0) return mac_is_disk_full(rn_err) ? -57 : -5;
+        if (ln != 0) return mac_is_disk_full(ln_err) ? -57 : -5;
         return 0;
     }
     const uint64_t max_file = 4ull * 1024ull * 1024ull * 1024ull;
-    if (!name || name_len == 0 || offset > max_file || (uint64_t)data_len > max_file - offset) return -1;
+    if (!name || name_len == 0 || offset > max_file || (uint64_t)data_len > max_file - offset || data_len > (size_t)INT32_MAX) return -1;
     char full[600];
     if (!sanitize_mac_download(name, name_len, full, sizeof(full))) return -1;
     if (!g_wr_f || offset == 0 || strcmp(full, g_wr_path) != 0) {
+        if (g_wr_f && strcmp(full, g_wr_path) != 0) {
+            return -6; // Another WS/HTTP upload owns the active .part handle; never clobber it.
+        }
         mac_wr_abort();
         int nw = snprintf(g_wr_tmp, sizeof(g_wr_tmp), "%s.part", full);
         if (nw <= 0 || (size_t)nw >= sizeof(g_wr_tmp)) {
@@ -784,8 +844,10 @@ int64_t bd_win_file_size(const uint8_t *name, size_t name_len) {
 int32_t bd_win_file_list(uint8_t *dst, size_t cap) {
     if (!dst || cap < 2u) return 0;
     const char *home = getenv("HOME");
+    if (!home || !home[0]) return 0;
     char dir[448];
-    snprintf(dir, sizeof(dir), "%s/Downloads/BloodDesk", (home && home[0]) ? home : ".");
+    int nd = snprintf(dir, sizeof(dir), "%s/Downloads/BloodDesk", home);
+    if (nd <= 0 || (size_t)nd >= sizeof(dir)) return 0;
     DIR *dp = opendir(dir);
     if (!dp) return 0;
     size_t pos = 0;
@@ -946,7 +1008,7 @@ int32_t bd_win_mouse_move(uint16_t x, uint16_t y, uint16_t w, uint16_t h) {
     CGEventRef ev = g_CGEventCreateMouseEvent(NULL, type, pt, btn);
     if (!ev) return -2;
     g_CGEventPost(0 /* kCGHIDEventTap */, ev);
-    g_CFRelease(ev);
+    if (g_CFRelease) g_CFRelease(ev);
     return 0;
 }
 
@@ -984,7 +1046,7 @@ int32_t bd_win_mouse_button(uint8_t button, uint8_t down) {
         g_CGEventSetIntegerValueField(ev, 1u /* kCGMouseEventClickState */, cs);
     }
     g_CGEventPost(0, ev);
-    g_CFRelease(ev);
+    if (g_CFRelease) g_CFRelease(ev);
     return 0;
 }
 
@@ -1006,7 +1068,7 @@ int32_t bd_win_mouse_wheel_xy(int16_t delta_x, int16_t delta_y) {
     CGEventRef ev = g_CGEventCreateScrollWheelEvent(NULL, 1u /* kCGScrollEventUnitLine */, 2u, wy, wx);
     if (!ev) return -2;
     g_CGEventPost(0, ev);
-    g_CFRelease(ev);
+    if (g_CFRelease) g_CFRelease(ev);
     return 0;
 }
 
@@ -1098,7 +1160,7 @@ int32_t bd_win_key_event(uint16_t vk, uint8_t down) {
     CGEventRef ev = g_CGEventCreateKeyboardEvent(NULL, kc, down ? 1 : 0);
     if (!ev) return -2;
     g_CGEventPost(0, ev);
-    g_CFRelease(ev);
+    if (g_CFRelease) g_CFRelease(ev);
     return 0;
 }
 
@@ -1109,7 +1171,7 @@ static int32_t mac_post_unicode(const uint16_t *units, unsigned long count, uint
     if (!ev) return -2;
     g_CGEventKeyboardSetUnicodeString(ev, count, units);
     g_CGEventPost(0, ev);
-    g_CFRelease(ev);
+    if (g_CFRelease) g_CFRelease(ev);
     return 0;
 }
 
@@ -1177,7 +1239,7 @@ uint32_t bd_win_clipboard_seq(void) {
 
 static int mac_pb_is_concealed(void *pb) {
     void *types = ((void *(*)(void *, void *))g_pb_send)(pb, g_pb_sel("types"));
-    if (!types) return 0;
+    if (!types) return 1; // fail closed
     unsigned long cnt = ((unsigned long (*)(void *, void *))g_pb_send)(types, g_pb_sel("count"));
     for (unsigned long i = 0; i < cnt; i++) {
         void *ns = ((void *(*)(void *, void *, unsigned long))g_pb_send)(types, g_pb_sel("objectAtIndex:"), i);
@@ -1193,15 +1255,22 @@ int32_t bd_win_clipboard_get(uint8_t *dst, size_t dst_cap) {
     void *pool = g_pb_pool_push ? g_pb_pool_push() : NULL;
     int32_t out = 0;
     void *pb = ((void *(*)(void *, void *))g_pb_send)(g_pb_cls, g_pb_sel_gp);
-    if (pb && !mac_pb_is_concealed(pb)) {
-        void *ptype = ((void *(*)(void *, void *, const char *))g_pb_send)(g_pb_nsstr_cls, g_pb_sel("stringWithUTF8String:"), "public.utf8-plain-text");
-        void *ns = ptype ? ((void *(*)(void *, void *, void *))g_pb_send)(pb, g_pb_sel("stringForType:"), ptype) : NULL;
-        const char *u = ns ? ((const char *(*)(void *, void *))g_pb_send)(ns, g_pb_sel("UTF8String")) : NULL;
-        if (u) {
-            size_t len = strlen(u);
-            if (len > dst_cap) len = dst_cap;
-            memcpy(dst, u, len);
-            out = (int32_t)len;
+    if (pb) {
+        long cc1 = ((long (*)(void *, void *))g_pb_send)(pb, g_pb_sel_cc);
+        if (!mac_pb_is_concealed(pb)) {
+            void *ptype = ((void *(*)(void *, void *, const char *))g_pb_send)(g_pb_nsstr_cls, g_pb_sel("stringWithUTF8String:"), "public.utf8-plain-text");
+            void *ns = ptype ? ((void *(*)(void *, void *, void *))g_pb_send)(pb, g_pb_sel("stringForType:"), ptype) : NULL;
+            long cc2 = ((long (*)(void *, void *))g_pb_send)(pb, g_pb_sel_cc);
+            if (cc1 == cc2) {
+                const char *u = ns ? ((const char *(*)(void *, void *))g_pb_send)(ns, g_pb_sel("UTF8String")) : NULL;
+                if (u) {
+                    size_t len = strlen(u);
+                    if (len > dst_cap) len = dst_cap;
+                    if (len > (size_t)INT32_MAX) len = (size_t)INT32_MAX;
+                    memcpy(dst, u, len);
+                    out = (int32_t)len;
+                }
+            }
         }
     }
     if (pool && g_pb_pool_pop) g_pb_pool_pop(pool);
@@ -1227,6 +1296,7 @@ int32_t bd_win_clipboard_set(const uint8_t *src, size_t len) {
 }
 
 // ---- Apple Silicon VideoToolbox Hardware H.264 / H.265 / HDR10 Main10 Encoder ----
+static pthread_mutex_t g_vt_mu = PTHREAD_MUTEX_INITIALIZER;
 static VTCompressionSessionRef g_vt_sess = NULL;
 static uint32_t g_vt_w = 0, g_vt_h = 0, g_vt_fps = 60, g_vt_bitrate_bps = 0;
 static int g_vt_is_hevc = 0;
@@ -1240,7 +1310,12 @@ static int g_vt_has_prev = 0;
 
 static void vt_emit_cb(void *refcon, void *src_ref, int32_t status, uint32_t info_flags, CMSampleBufferRef sbuf) {
     (void)refcon; (void)src_ref; (void)info_flags;
-    if (status != 0 || !sbuf || !g_vt_out || !g_CMGetDataBuf || !g_CMBlockPtr) return;
+    if (status != 0 || !sbuf || !g_CMGetDataBuf || !g_CMBlockPtr) return;
+    pthread_mutex_lock(&g_vt_mu);
+    if (!g_vt_out) {
+        pthread_mutex_unlock(&g_vt_mu);
+        return;
+    }
     size_t pos = 0;
     static const uint8_t sc4[4] = { 0, 0, 0, 1 };
 
@@ -1251,7 +1326,7 @@ static void vt_emit_cb(void *refcon, void *src_ref, int32_t status, uint32_t inf
             int32_t r = g_vt_is_hevc
                 ? (g_CMHEVCPS ? g_CMHEVCPS(fmt, idx, &ps, &pslen, NULL, NULL) : -1)
                 : (g_CMH264PS ? g_CMH264PS(fmt, idx, &ps, &pslen, NULL, NULL) : -1);
-            if (r == 0 && ps && pslen > 0 && pos + 4 + pslen <= g_vt_out_cap) {
+            if (r == 0 && ps && pslen > 0 && pslen <= g_vt_out_cap && pos + 4 <= g_vt_out_cap - pslen) {
                 memcpy(g_vt_out + pos, sc4, 4); pos += 4;
                 memcpy(g_vt_out + pos, ps, pslen); pos += pslen;
             }
@@ -1259,15 +1334,15 @@ static void vt_emit_cb(void *refcon, void *src_ref, int32_t status, uint32_t inf
     }
 
     CMBlockBufferRef bb = g_CMGetDataBuf(sbuf);
-    if (!bb) return;
+    if (!bb) { pthread_mutex_unlock(&g_vt_mu); return; }
     char *dp = NULL; size_t tot = 0;
-    if (g_CMBlockPtr(bb, 0, NULL, &tot, &dp) != 0 || !dp) return;
+    if (g_CMBlockPtr(bb, 0, NULL, &tot, &dp) != 0 || !dp) { pthread_mutex_unlock(&g_vt_mu); return; }
     size_t off = 0;
     while (off + 4 <= tot) {
         uint32_t nlen = ((uint32_t)(uint8_t)dp[off] << 24) | ((uint32_t)(uint8_t)dp[off+1] << 16)
                       | ((uint32_t)(uint8_t)dp[off+2] << 8) | (uint32_t)(uint8_t)dp[off+3];
         off += 4;
-        if (off + nlen > tot || pos + 4 + nlen > g_vt_out_cap) break;
+        if (nlen == 0 || nlen > tot - off || nlen > g_vt_out_cap || pos + 4 > g_vt_out_cap - nlen) break;
         memcpy(g_vt_out + pos, sc4, 4); pos += 4;
         memcpy(g_vt_out + pos, dp + off, nlen);
         uint8_t b0 = (uint8_t)dp[off];
@@ -1281,6 +1356,7 @@ static void vt_emit_cb(void *refcon, void *src_ref, int32_t status, uint32_t inf
         off += nlen;
     }
     g_vt_out_len = pos;
+    pthread_mutex_unlock(&g_vt_mu);
 }
 
 void bd_h264_close(void) {
@@ -1289,6 +1365,12 @@ void bd_h264_close(void) {
         if (g_CFRelease) g_CFRelease(g_vt_sess);
         g_vt_sess = NULL;
     }
+    pthread_mutex_lock(&g_vt_mu);
+    g_vt_out = NULL;
+    g_vt_out_len = 0;
+    g_vt_out_cap = 0;
+    g_vt_out_flags = 0;
+    pthread_mutex_unlock(&g_vt_mu);
     free(g_vt_prev_rgba);
     g_vt_prev_rgba = NULL;
     g_vt_prev_cap = 0;
@@ -1298,7 +1380,7 @@ void bd_h264_close(void) {
 
 static int32_t init_vt_encoder(int is_hevc, int is_hdr10, uint32_t w, uint32_t h, uint32_t fps, uint32_t bitrate_bps) {
     load_apple_frameworks();
-    if (!g_VTCreate || !g_VTSetProp || !g_VTEncode || !g_CFStringCreateWithCString) return -1;
+    if (!g_VTCreate || !g_VTSetProp || !g_VTEncode || !g_CFStringCreateWithCString || !g_CFRelease) return -1;
     w &= ~1u; h &= ~1u;
     if (w < 64u || h < 64u) return -1;
     bd_h264_close();
@@ -1313,8 +1395,10 @@ static int32_t init_vt_encoder(int is_hevc, int is_hdr10, uint32_t w, uint32_t h
     CFStringRef kBR = g_kVTPropAvgBitRate ? g_kVTPropAvgBitRate : g_CFStringCreateWithCString(NULL, "AverageBitRate", 0x08000100u);
     CFStringRef kProf = g_CFStringCreateWithCString(NULL, "ProfileLevel", 0x08000100u);
     int32_t init_br = (int32_t)(bitrate_bps ? (bitrate_bps > 0x7FFFFFFFu ? 0x7FFFFFFFu : bitrate_bps) : 4000000u);
-    if (kRT && g_kCFBooleanTrue) { g_VTSetProp(sess, kRT, g_kCFBooleanTrue); g_CFRelease(kRT); }
-    if (kReord && g_kCFBooleanFalse) { g_VTSetProp(sess, kReord, g_kCFBooleanFalse); g_CFRelease(kReord); }
+    if (kRT && g_kCFBooleanTrue) g_VTSetProp(sess, kRT, g_kCFBooleanTrue);
+    if (kRT) g_CFRelease(kRT);
+    if (kReord && g_kCFBooleanFalse) g_VTSetProp(sess, kReord, g_kCFBooleanFalse);
+    if (kReord) g_CFRelease(kReord);
     if (kBR && g_CFNumberCreate) {
         CFNumberRef n = g_CFNumberCreate(NULL, 3 /* kCFNumberSInt32Type */, &init_br);
         if (n) { g_VTSetProp(sess, kBR, n); g_CFRelease(n); }
@@ -1340,7 +1424,9 @@ int32_t bd_hevc_init_hdr(uint32_t w, uint32_t h, uint32_t fps, uint32_t bitrate_
 
 int32_t bd_h264_encode_rgba(const uint8_t *rgba, uint32_t src_w, uint32_t src_h, int32_t force_key, uint32_t bitrate_bps, uint8_t *out_buf, size_t out_cap, uint32_t *out_flags) {
     if (out_flags) *out_flags = 0;
-    if (!g_vt_sess || !rgba || !out_buf || !g_CVPBCreate || src_w < 64 || src_h < 64 || g_vt_w == 0 || g_vt_h == 0) return -1;
+    if (!g_vt_sess || !rgba || !out_buf || !g_CVPBCreate || !g_CVPBLock || !g_CVPBUnlock ||
+        !g_CVPBBase || !g_CVPBStride || !g_CFRelease ||
+        src_w < 64 || src_h < 64 || g_vt_w == 0 || g_vt_h == 0) return -1;
     // Live adaptive bitrate update when target differs by >= 10% (no session restart).
     if (bitrate_bps > 0 && g_VTSetProp && g_CFNumberCreate && g_CFRelease) {
         uint32_t prev = g_vt_bitrate_bps;
@@ -1378,9 +1464,17 @@ int32_t bd_h264_encode_rgba(const uint8_t *rgba, uint32_t src_w, uint32_t src_h,
     }
     CVPixelBufferRef pb = NULL;
     if (g_CVPBCreate(NULL, g_vt_w, g_vt_h, 0x42475241u /* 'BGRA' */, NULL, &pb) != 0 || !pb) return -2;
-    g_CVPBLock(pb, 0);
+    if (g_CVPBLock(pb, 0) != 0) {
+        g_CFRelease(pb);
+        return -2;
+    }
     uint8_t *dst = (uint8_t *)g_CVPBBase(pb);
     size_t bpr = g_CVPBStride(pb);
+    if (!dst || bpr < (size_t)g_vt_w * 4u) {
+        g_CVPBUnlock(pb, 0);
+        g_CFRelease(pb);
+        return -2;
+    }
     if (src_w == g_vt_w && src_h >= g_vt_h && src_h <= g_vt_h + 1) {
         // Exact match or odd height (ignore last row without resampling).
         for (uint32_t y = 0; y < g_vt_h; y++) {
@@ -1407,26 +1501,44 @@ int32_t bd_h264_encode_rgba(const uint8_t *rgba, uint32_t src_w, uint32_t src_h,
     g_CVPBUnlock(pb, 0);
 
     CFMutableDictionaryRef fprops = NULL;
-    if (force_key && g_CFDictionaryCreateMutable && g_CFStringCreateWithCString && g_kCFBooleanTrue) {
+    if (force_key && g_CFDictionaryCreateMutable && g_CFStringCreateWithCString && g_kCFBooleanTrue &&
+        g_kCFTypeDictionaryKeyCallBacks && g_kCFTypeDictionaryValueCallBacks) {
         fprops = g_CFDictionaryCreateMutable(NULL, 1, g_kCFTypeDictionaryKeyCallBacks, g_kCFTypeDictionaryValueCallBacks);
         CFStringRef kFK = g_CFStringCreateWithCString(NULL, "ForceKeyFrame", 0x08000100u);
-        if (fprops && kFK) g_CFDictionarySetValue(fprops, kFK, g_kCFBooleanTrue);
+        if (fprops && kFK && g_CFDictionarySetValue) g_CFDictionarySetValue(fprops, kFK, g_kCFBooleanTrue);
         if (kFK) g_CFRelease(kFK);
     }
 
-    g_vt_out = out_buf; g_vt_out_len = 0; g_vt_out_cap = out_cap; g_vt_out_flags = 0;
+    pthread_mutex_lock(&g_vt_mu);
+    g_vt_out = out_buf;
+    g_vt_out_len = 0;
+    g_vt_out_cap = out_cap;
+    g_vt_out_flags = 0;
+    pthread_mutex_unlock(&g_vt_mu);
+
     CMTime pts = { (int64_t)(g_vt_frame++), (int32_t)g_vt_fps, 1, 0 };
     CMTime dur = { 1, (int32_t)g_vt_fps, 1, 0 };
     int32_t rc = g_VTEncode(g_vt_sess, pb, pts, dur, fprops, NULL, NULL);
+    int32_t crc = 0;
     if (rc == 0 && g_VTComplete) {
         CMTime inv = { 0, 0, 0, 0 };
-        g_VTComplete(g_vt_sess, inv);
+        crc = g_VTComplete(g_vt_sess, inv);
     }
     if (fprops) g_CFRelease(fprops);
     g_CFRelease(pb);
+
+    pthread_mutex_lock(&g_vt_mu);
+    size_t emitted = g_vt_out_len;
+    uint32_t eflags = g_vt_out_flags;
     g_vt_out = NULL;
-    if (out_flags) *out_flags = g_vt_out_flags;
-    return rc == 0 ? (int32_t)g_vt_out_len : -3;
+    g_vt_out_len = 0;
+    g_vt_out_cap = 0;
+    pthread_mutex_unlock(&g_vt_mu);
+
+    if (crc != 0) return -3;
+    if (out_flags) *out_flags = eflags;
+    if (rc != 0 || emitted > (size_t)INT32_MAX) return -3;
+    return (int32_t)emitted;
 }
 
 int32_t bd_h264_capture_and_encode(int32_t force_key, uint32_t bitrate_bps, uint8_t *out_buf, size_t out_cap, uint32_t *out_flags) {
@@ -1444,7 +1556,11 @@ int32_t bd_p256_init(uint8_t *out_pub65, size_t cap) {
     if (!out_pub65 || cap < 65u) return -1;
     if (g_sec_ready) { memcpy(out_pub65, g_sec_pub65, 65u); return 65; }
     load_apple_frameworks();
-    if (!g_SecKeyCreateRandomKey || !g_SecKeyCopyPublicKey || !g_SecKeyCopyExternalRepresentation || !g_CFDictionaryCreateMutable) return -2;
+    if (!g_SecKeyCreateRandomKey || !g_SecKeyCopyPublicKey || !g_SecKeyCopyExternalRepresentation ||
+        !g_CFDictionaryCreateMutable || !g_CFDictionarySetValue || !g_CFNumberCreate || !g_CFRelease ||
+        !g_CFDataGetLength || !g_CFDataGetBytePtr ||
+        !g_kCFTypeDictionaryKeyCallBacks || !g_kCFTypeDictionaryValueCallBacks ||
+        !g_kSecAttrKeyType || !g_kSecAttrKeyTypeECSECPrimeRandom || !g_kSecAttrKeySizeInBits) return -2;
     CFMutableDictionaryRef attrs = g_CFDictionaryCreateMutable(NULL, 2, g_kCFTypeDictionaryKeyCallBacks, g_kCFTypeDictionaryValueCallBacks);
     int32_t bits = 256;
     CFNumberRef nbits = g_CFNumberCreate(NULL, 3, &bits);
@@ -1467,7 +1583,9 @@ int32_t bd_p256_init(uint8_t *out_pub65, size_t cap) {
         g_CFRelease(priv);
         return -5;
     }
-    memcpy(g_sec_pub65, g_CFDataGetBytePtr(raw), 65u);
+    const uint8_t *rptr = g_CFDataGetBytePtr(raw);
+    if (!rptr) { g_CFRelease(raw); g_CFRelease(priv); return -5; }
+    memcpy(g_sec_pub65, rptr, 65u);
     g_CFRelease(raw);
     g_sec_priv = priv;
     g_sec_ready = 1;
@@ -1476,15 +1594,18 @@ int32_t bd_p256_init(uint8_t *out_pub65, size_t cap) {
 }
 
 int32_t bd_p256_sign(const uint8_t *hash32, size_t hash_len, uint8_t *der_out, size_t cap) {
-    if (!g_sec_ready || !g_sec_priv || !g_SecKeyCreateSignature || !hash32 || hash_len != 32u || !der_out || cap < 80u) return -1;
+    if (!g_sec_ready || !g_sec_priv || !g_SecKeyCreateSignature || !g_CFDataCreate || !g_CFRelease ||
+        !g_CFDataGetLength || !g_CFDataGetBytePtr || !g_kSecKeyAlgorithmECDSASignatureDigestX962SHA256 ||
+        !hash32 || hash_len != 32u || !der_out || cap < 80u) return -1;
     CFDataRef d = g_CFDataCreate(NULL, hash32, 32);
     if (!d) return -2;
     CFDataRef sig = g_SecKeyCreateSignature(g_sec_priv, (CFStringRef)g_kSecKeyAlgorithmECDSASignatureDigestX962SHA256, d, NULL);
     g_CFRelease(d);
     if (!sig) return -3;
     CFIndex slen = g_CFDataGetLength(sig);
-    if (slen <= 0 || (size_t)slen > cap) { g_CFRelease(sig); return -4; }
-    memcpy(der_out, g_CFDataGetBytePtr(sig), (size_t)slen);
+    const uint8_t *sptr = g_CFDataGetBytePtr(sig);
+    if (!sptr || slen <= 0 || (size_t)slen > cap || (size_t)slen > (size_t)INT32_MAX) { g_CFRelease(sig); return -4; }
+    memcpy(der_out, sptr, (size_t)slen);
     g_CFRelease(sig);
     return (int32_t)slen;
 }
@@ -1604,7 +1725,7 @@ int32_t bd_display_set_mode(int32_t mon_idx, uint32_t width, uint32_t height, ui
         }
     }
     int32_t rc = exact ? g_CGDisplaySetDisplayMode(d, exact, NULL) : -2;
-    g_CFRelease(modes);
+    if (g_CFRelease) g_CFRelease(modes);
     return rc == 0 ? 0 : (exact ? -4 : -2);
 }
 
@@ -1670,6 +1791,7 @@ static pthread_mutex_t g_ask_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t  g_ask_cond = PTHREAD_COND_INITIALIZER;
 static pthread_t       g_ask_thread;
 static int             g_ask_active = 0;
+static int             g_ask_joining = 0;
 static int             g_ask_done = 0;
 static int             g_ask_result = 0;
 static int             g_ask_cancel = 0;
@@ -1700,14 +1822,16 @@ static void *ask_approval_thread(void *arg) {
         "  if gave up of res or button returned of res is not \"Allow\" then error number 1\n"
         "end run";
 
+    char local_label[256];
     pthread_mutex_lock(&g_ask_mu);
+    memcpy(local_label, g_ask_label, sizeof(local_label));
     int cancelled = g_ask_cancel;
     pthread_mutex_unlock(&g_ask_mu);
     int rc = 0;
     if (!cancelled) {
         pid_t pid = fork();
         if (pid == 0) {
-            char *argv[] = { (char *)"osascript", (char *)"-e", (char *)script, (char *)"--", g_ask_label, NULL };
+            char *argv[] = { (char *)"osascript", (char *)"-e", (char *)script, (char *)"--", local_label, NULL };
             execvp(argv[0], argv);
             _exit(127);
         }
@@ -1765,7 +1889,7 @@ mac_reaped:
     pthread_mutex_lock(&g_ask_mu);
     g_ask_result = rc;
     g_ask_done = 1;
-    pthread_cond_signal(&g_ask_cond);
+    pthread_cond_broadcast(&g_ask_cond);
     pthread_mutex_unlock(&g_ask_mu);
     return NULL;
 }
@@ -1773,6 +1897,9 @@ mac_reaped:
 // Opens the dialog on the first call, then waits up to 1 s: 1 = allowed, 0 = refused, -1 = pending.
 int32_t bd_ask_approval(const uint8_t *label, size_t label_len) {
     pthread_mutex_lock(&g_ask_mu);
+    while (g_ask_joining) {
+        pthread_cond_wait(&g_ask_cond, &g_ask_mu);
+    }
     if (!g_ask_active) {
         ask_sanitize_label(label, label_len, g_ask_label);
         g_ask_done = 0;
@@ -1797,43 +1924,63 @@ int32_t bd_ask_approval(const uint8_t *label, size_t label_len) {
         return -1;
     }
     int res = g_ask_result;
-    g_ask_active = 0;
+    if (g_ask_joining) {
+        pthread_mutex_unlock(&g_ask_mu);
+        return -1;
+    }
+    g_ask_joining = 1;
+    pthread_t th = g_ask_thread;
     pthread_mutex_unlock(&g_ask_mu);
-    (void)pthread_join(g_ask_thread, NULL);
+    (void)pthread_join(th, NULL);
+    pthread_mutex_lock(&g_ask_mu);
+    g_ask_active = 0;
+    g_ask_joining = 0;
+    g_ask_pid = -1;
+    pthread_cond_broadcast(&g_ask_cond);
+    pthread_mutex_unlock(&g_ask_mu);
     return res;
 }
 
 void bd_ask_approval_cancel(void) {
     pthread_mutex_lock(&g_ask_mu);
+    while (g_ask_joining) {
+        pthread_cond_wait(&g_ask_cond, &g_ask_mu);
+    }
     if (!g_ask_active) {
         pthread_mutex_unlock(&g_ask_mu);
         return;
     }
     g_ask_cancel = 1;
+    g_ask_joining = 1;
     pid_t pid = g_ask_pid;
+    pthread_t th = g_ask_thread;
     pthread_mutex_unlock(&g_ask_mu);
     if (pid > 0) kill(pid, SIGTERM);
-    (void)pthread_join(g_ask_thread, NULL);
+    (void)pthread_join(th, NULL);
     pthread_mutex_lock(&g_ask_mu);
     g_ask_active = 0;
+    g_ask_joining = 0;
     g_ask_pid = -1;
+    pthread_cond_broadcast(&g_ask_cond);
     pthread_mutex_unlock(&g_ask_mu);
 }
 
+static pthread_mutex_t g_sh_mu = PTHREAD_MUTEX_INITIALIZER;
 static pid_t g_sh_pid = -1;
 static int   g_sh_in_fd = -1;
 static int   g_sh_out_fd = -1;
+static int   g_sh_sigpipe_ign = 0;
 
-void bd_shell_close(void) {
+static void sh_close_locked(void) {
     if (g_sh_in_fd >= 0)  { close(g_sh_in_fd);  g_sh_in_fd = -1; }
     if (g_sh_out_fd >= 0) { close(g_sh_out_fd); g_sh_out_fd = -1; }
     if (g_sh_pid > 0) {
         int st = 0;
-        kill(g_sh_pid, SIGTERM);
+        kill(-g_sh_pid, SIGTERM);
         if (waitpid(g_sh_pid, &st, WNOHANG) == 0) {
             usleep(50000u);
             if (waitpid(g_sh_pid, &st, WNOHANG) == 0) {
-                kill(g_sh_pid, SIGKILL);
+                kill(-g_sh_pid, SIGKILL);
                 (void)waitpid(g_sh_pid, &st, 0);
             }
         }
@@ -1841,55 +1988,113 @@ void bd_shell_close(void) {
     }
 }
 
+void bd_shell_close(void) {
+    pthread_mutex_lock(&g_sh_mu);
+    sh_close_locked();
+    pthread_mutex_unlock(&g_sh_mu);
+}
+
 int32_t bd_shell_open(uint16_t cols, uint16_t rows) {
     (void)cols; (void)rows;
-    bd_shell_close();
+    pthread_mutex_lock(&g_sh_mu);
+    if (!g_sh_sigpipe_ign) {
+        signal(SIGPIPE, SIG_IGN);
+        g_sh_sigpipe_ign = 1;
+    }
+    sh_close_locked();
     int in_p[2] = {-1, -1}, out_p[2] = {-1, -1};
-    if (pipe(in_p) != 0) return -1;
-    if (pipe(out_p) != 0) { close(in_p[0]); close(in_p[1]); return -2; }
+    if (pipe(in_p) != 0) { pthread_mutex_unlock(&g_sh_mu); return -1; }
+    if (pipe(out_p) != 0) { close(in_p[0]); close(in_p[1]); pthread_mutex_unlock(&g_sh_mu); return -2; }
+    (void)fcntl(in_p[0], F_SETFD, FD_CLOEXEC);
+    (void)fcntl(in_p[1], F_SETFD, FD_CLOEXEC);
+    (void)fcntl(out_p[0], F_SETFD, FD_CLOEXEC);
+    (void)fcntl(out_p[1], F_SETFD, FD_CLOEXEC);
     pid_t pid = fork();
     if (pid < 0) {
         close(in_p[0]); close(in_p[1]); close(out_p[0]); close(out_p[1]);
+        pthread_mutex_unlock(&g_sh_mu);
         return -3;
     }
     if (pid == 0) {
+        (void)setsid();
         dup2(in_p[0], STDIN_FILENO);
         dup2(out_p[1], STDOUT_FILENO);
         dup2(out_p[1], STDERR_FILENO);
         close(in_p[0]); close(in_p[1]); close(out_p[0]); close(out_p[1]);
+        long maxfd = sysconf(_SC_OPEN_MAX);
+        if (maxfd <= 0 || maxfd > 65536) maxfd = 4096;
+        for (int fd = 3; fd < (int)maxfd; fd++) close(fd);
         char *argv[] = { (char *)"/bin/sh", (char *)"-i", NULL };
         execvp(argv[0], argv);
         _exit(127);
     }
     close(in_p[0]);
     close(out_p[1]);
-    int fl = fcntl(out_p[0], F_GETFL, 0);
-    if (fl >= 0) (void)fcntl(out_p[0], F_SETFL, fl | O_NONBLOCK);
+    int fl_out = fcntl(out_p[0], F_GETFL, 0);
+    if (fl_out >= 0) (void)fcntl(out_p[0], F_SETFL, fl_out | O_NONBLOCK);
+    int fl_in = fcntl(in_p[1], F_GETFL, 0);
+    if (fl_in >= 0) (void)fcntl(in_p[1], F_SETFL, fl_in | O_NONBLOCK);
     g_sh_pid = pid;
     g_sh_in_fd = in_p[1];
     g_sh_out_fd = out_p[0];
+    pthread_mutex_unlock(&g_sh_mu);
     return 0;
 }
 
 int32_t bd_shell_read(uint8_t *dst, size_t dst_cap) {
-    if (g_sh_out_fd < 0 || !dst || dst_cap == 0) return -1;
+    if (!dst || dst_cap == 0) return -1;
+    pthread_mutex_lock(&g_sh_mu);
+    if (g_sh_out_fd < 0) { pthread_mutex_unlock(&g_sh_mu); return -1; }
     size_t want = dst_cap > 8192u ? 8192u : dst_cap;
     ssize_t n = read(g_sh_out_fd, dst, want);
-    if (n > 0) return (int32_t)n;
+    if (n > 0) { pthread_mutex_unlock(&g_sh_mu); return (int32_t)n; }
     if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) {
         if (g_sh_pid > 0) {
             int st = 0;
-            if (waitpid(g_sh_pid, &st, WNOHANG) == g_sh_pid) { g_sh_pid = -1; return -1; }
+            if (waitpid(g_sh_pid, &st, WNOHANG) == g_sh_pid) {
+                g_sh_pid = -1;
+                pthread_mutex_unlock(&g_sh_mu);
+                return -1;
+            }
         }
+        pthread_mutex_unlock(&g_sh_mu);
         return 0;
     }
+    pthread_mutex_unlock(&g_sh_mu);
     return -1;
 }
 
 int32_t bd_shell_write(const uint8_t *src, size_t len) {
-    if (g_sh_in_fd < 0 || !src || len == 0) return -1;
-    ssize_t n = write(g_sh_in_fd, src, len > 65536u ? 65536u : len);
-    return n >= 0 ? (int32_t)n : -1;
+    if (!src || len == 0) return -1;
+    pthread_mutex_lock(&g_sh_mu);
+    if (g_sh_in_fd < 0) { pthread_mutex_unlock(&g_sh_mu); return -1; }
+    size_t max_len = len > 65536u ? 65536u : len;
+    size_t total = 0;
+    struct timespec now, dl;
+    clock_gettime(CLOCK_MONOTONIC, &dl);
+    dl.tv_nsec += 200000000L;
+    if (dl.tv_nsec >= 1000000000L) { dl.tv_sec += 1; dl.tv_nsec -= 1000000000L; }
+    while (total < max_len) {
+        ssize_t n = write(g_sh_in_fd, src + total, max_len - total);
+        if (n > 0) { total += (size_t)n; continue; }
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            clock_gettime(CLOCK_MONOTONIC, &now);
+            long rem_ms = (long)(dl.tv_sec - now.tv_sec) * 1000L + (dl.tv_nsec - now.tv_nsec) / 1000000L;
+            if (rem_ms <= 0) break;
+            struct pollfd pf = { g_sh_in_fd, POLLOUT, 0 };
+            int pr = poll(&pf, 1, (int)rem_ms);
+            if (pr <= 0 || (pf.revents & (POLLERR | POLLHUP | POLLNVAL))) {
+                if (pr > 0 && total == 0) { pthread_mutex_unlock(&g_sh_mu); return -1; }
+                break;
+            }
+            continue;
+        }
+        pthread_mutex_unlock(&g_sh_mu);
+        return total > 0 ? (int32_t)total : -1;
+    }
+    pthread_mutex_unlock(&g_sh_mu);
+    return (int32_t)total;
 }
 
 // Polls stdin up to timeout_ms: >0 bytes read, 0 timeout/no data, -1 EOF/error.
@@ -1904,9 +2109,16 @@ int32_t bd_stdin_poll_read(uint8_t *dst, size_t cap, int32_t timeout_ms) {
     if (pr == 0) return 0;
     if (pr < 0) return (errno == EINTR) ? 0 : -1;
     if (!(pf.revents & (POLLIN | POLLHUP | POLLERR))) return 0;
-    ssize_t n = read(STDIN_FILENO, dst, cap);
+    int fl = fcntl(STDIN_FILENO, F_GETFL, 0);
+    int restore = 0;
+    if (fl >= 0 && (fl & O_NONBLOCK) == 0) {
+        if (fcntl(STDIN_FILENO, F_SETFL, fl | O_NONBLOCK) == 0) restore = 1;
+    }
+    ssize_t n = read(STDIN_FILENO, dst, cap > (size_t)INT32_MAX ? (size_t)INT32_MAX : cap);
+    int rerr = errno;
+    if (restore) (void)fcntl(STDIN_FILENO, F_SETFL, fl);
     if (n > 0) return (int32_t)n;
     if (n == 0) return -1;
-    return (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) ? 0 : -1;
+    return (rerr == EAGAIN || rerr == EWOULDBLOCK || rerr == EINTR) ? 0 : -1;
 }
 #endif
