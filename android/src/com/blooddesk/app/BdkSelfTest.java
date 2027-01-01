@@ -231,6 +231,10 @@ public final class BdkSelfTest {
         assertTrue(v6a != null && "::1".equals(v6a.host) && v6a.port == 8443 && "654321".equals(v6a.pin), "bracketed IPv6 URL");
         PairingCodec.Parsed v6b = PairingCodec.parseAny("https://fd7a:115c:a1e0::1#112233");
         assertTrue(v6b != null && "fd7a:115c:a1e0::1".equals(v6b.host) && v6b.port == 443 && "112233".equals(v6b.pin), "bare IPv6 URL");
+        PairingCodec.Parsed link = PairingCodec.parseAny("https://desk.example.com/#pin=001234");
+        assertTrue(link != null && "001234".equals(link.pin), "named PIN fragment keeps leading zeros");
+        PairingCodec.Parsed wsLink = PairingCodec.parseAny("wss://desk.example.com?pin=123456#pin=654321&x=1");
+        assertTrue(wsLink != null && "654321".equals(wsLink.pin), "fragment overrides query PIN");
         PairingCodec.Parsed magic = PairingCodec.parseAny("https://my-pc#445566");
         assertTrue(magic != null && "my-pc".equals(magic.host) && "445566".equals(magic.pin), "dotless MagicDNS kept");
         PairingCodec.Parsed encId = PairingCodec.parseAny("blooddesk://w/host.ts.net/778899/?id=123%20456%20789");
