@@ -1360,14 +1360,15 @@ pub fn viewer_html(
     const shouldFallback = (connState === 'live' && qualMode !== 0 && !rtcActive);
     stopBloodRtc();
     rtcFailed = true;
-    if (shouldFallback) fallbackToJpeg();
+    // The host keeps sending H.264 over the WebSocket; JPEG is only for browsers that cannot decode it (#65).
+    if (shouldFallback && typeof VideoDecoder === 'undefined') fallbackToJpeg();
   }
 
   async function startBloodRtc() {
     if (typeof RTCPeerConnection === 'undefined' || qualMode === 0) {
       if (qualMode !== 0) {
         rtcFailed = true;
-        fallbackToJpeg();
+        if (typeof VideoDecoder === 'undefined') fallbackToJpeg();
       }
       return;
     }

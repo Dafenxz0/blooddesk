@@ -2661,6 +2661,7 @@ priv fn serve_ws_session(
     let gf = blooddesk.fec.Gf256.new()
     let rtc = blooddesk.webrtc.WebRtcSession.new_inactive()
     let rtc_hevc_ready = false
+    let rtc_offer_ns: u64 = 0
     let udp_active = false
     let udp_token: u32 = 0
     let udp_peer_ip: u32 = 0
@@ -3294,6 +3295,7 @@ priv fn serve_ws_session(
                                             match rtc.init_from_offer(offer_s, cands, cpref) {
                                                 .Some(ans_sdp) => {
                                                     rtc_hevc_ready = use_hevc
+                                                    rtc_offer_ns = std.perf.now_ns()
                                                     if !use_hevc && !h264_active {
                                                         h264_active = blooddesk.platform.DeskPlatform.h264_init(h264_w, h264_h, target_fps, h264_bitrate)
                                                     }
@@ -3732,6 +3734,16 @@ priv fn serve_ws_session(
             }
         }
 
+        // ICE cannot finish where UDP is blocked (WAN tunnels, Funnel): go back to H.264 over the WebSocket (#26).
+        // If WebRTC becomes ready later, the UDP loop above switches to H.265 again.
+        if alive && rtc_hevc_ready && !rtc.ready && rtc_wait_expired(rtc_offer_ns, now_loop) {
+            rtc_hevc_ready = false
+            h264_bitrate = if quality == 2 { 3_500_000 } else { 5_000_000 }
+            h264_active = blooddesk.platform.DeskPlatform.h264_init(h264_w, h264_h, target_fps, h264_bitrate)
+            force_h264_key = true
+            h264_since_key = 0
+        }
+
         // Feed WebRTC TWCC packet-loss telemetry into H.264/HEVC bitrate adaptation at 4 Hz.
         if alive && rtc.ready && h264_active && now_loop >= last_br_adapt_ns + 250_000_000 {
             last_br_adapt_ns = now_loop
@@ -4074,6 +4086,13 @@ pub fn adapt_h264_bitrate(cur_br: u32, queue_ms: u64, min_br: u32, max_br: u32) 
     } else {
         cur_br
     }
+}
+
+/// How long video waits for WebRTC after an H.265 answer before H.264 over the WebSocket takes over.
+priv const RTC_READY_WAIT_NS: u64 = 1_000_000_000
+
+pub fn rtc_wait_expired(offer_ns: u64, now_ns: u64) -> bool {
+    now_ns > offer_ns && now_ns - offer_ns >= RTC_READY_WAIT_NS
 }
 
 /// Loss-aware wrapper around `adapt_h264_bitrate`: backs off 25% under >5% TWCC/UDP loss and holds flat at >1.5%.

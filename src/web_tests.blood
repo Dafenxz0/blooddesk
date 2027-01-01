@@ -105,6 +105,8 @@ test "http header lookup and embedded viewer html" {
     // v3.5.0: JPEG fallback sends explicit mode 3, VideoDecoder error requests KeyReq (29), approval/denied/empty clip UI.
     assert html.contains("sendPacket(26, new Uint8Array([3]))")
     assert html.contains("vdecErrCount >= 3")
+    // #26: without UDP the viewer stays on H.264 when the browser can decode it.
+    assert html.contains("if (shouldFallback && typeof VideoDecoder === 'undefined') fallbackToJpeg();")
     assert html.contains("kind === 7")
     assert html.contains("msg === 'denied'")
     assert html.contains("clipText.value = '';")
