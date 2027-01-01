@@ -259,7 +259,9 @@ pub fn viewer_html(
     font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
     font-size: 11px; font-variant-numeric: tabular-nums; color: var(--sec); white-space: nowrap;
   }
-  .stats b { color: var(--text); font-weight: 500; }
+  .stats > span + span { border-left: 1px solid var(--border-hi); padding-left: 8px; }
+  .stats b { display: inline-block; width: 3ch; text-align: right; color: var(--text); font-weight: 500; }
+  .stats #rtt { width: 4ch; }
   .sep { width: 1px; height: 18px; background: var(--border); margin: 0 2px; flex-shrink: 0; }
 
   .btn {
@@ -411,7 +413,7 @@ pub fn viewer_html(
     <div class="stats" id="statsBar" aria-label="Metrics">
       <span><b id="fps">--</b> fps</span>
       <span><b id="rtt">--</b> ms</span>
-      <span class="hide-sm"><b id="bw">--</b> KB/s</span>
+      <span class="hide-sm"><b id="bw">--</b> <span id="bwUnit">KB/s</span></span>
     </div>
     <span class="sep"></span>
     <button class="btn" id="viewBtn" type="button" popovertarget="viewPop">View</button>
@@ -539,6 +541,7 @@ pub fn viewer_html(
   const fpsEl = document.getElementById('fps');
   const rttEl = document.getElementById('rtt');
   const bwEl = document.getElementById('bw');
+  const bwUnitEl = document.getElementById('bwUnit');
   const ctrlBtn = document.getElementById('ctrlBtn');
   const scaleBtn = document.getElementById('scaleBtn');
   const kbTrap = document.getElementById('kbTrap');
@@ -1320,6 +1323,19 @@ pub fn viewer_html(
     const b = new Uint8Array(8); new DataView(b.buffer).setFloat64(0, performance.now(), true); sendPacket(40, b);
   }
 
+  function setBandwidth(bytes) {
+    const units = ['KB/s', 'MB/s', 'GB/s'];
+    let rate = bytes / 1024, unit = 0;
+    // Switch units before rounding would need a fourth digit.
+    while (Math.round(rate) >= 1000 && unit < units.length - 1) {
+      rate /= 1024;
+      unit++;
+    }
+    const scale = unit > 0 && rate < 10 ? 10 : 1;
+    bwEl.textContent = bytes === null ? '--' : Math.round(rate * scale) / scale;
+    bwUnitEl.textContent = units[unit];
+  }
+
   function heartbeat() {
     if (!ws || ws.readyState !== 1) return;
     const now = performance.now();
@@ -1335,7 +1351,7 @@ pub fn viewer_html(
         dot.classList.add('err');
         fpsEl.textContent = '--';
         rttEl.textContent = '--';
-        bwEl.textContent = '--';
+        setBandwidth(null);
         showToast(T().reconnecting, 11000);
       }
     }
@@ -1413,7 +1429,7 @@ pub fn viewer_html(
                     if (r.type === 'inbound-rtp' && r.kind === 'video') {
                       const d = Math.max(0, (r.bytesReceived || 0) - rtcPrevBytes);
                       rtcPrevBytes = r.bytesReceived || 0;
-                      bwEl.textContent = String(Math.round(d / 1024));
+                      setBandwidth(d);
                     }
                   });
                 }).catch(() => {});
@@ -1543,7 +1559,7 @@ pub fn viewer_html(
       const now = performance.now();
       if (now - lastStat >= 1000) {
         fpsEl.textContent = String(frames);
-        bwEl.textContent = String(Math.round(bytesRx / 1024));
+        setBandwidth(bytesRx);
         frames = 0; bytesRx = 0; lastStat = now;
       }
     };
@@ -1564,7 +1580,7 @@ pub fn viewer_html(
       dot.classList.remove('live');
       fpsEl.textContent = '--';
       rttEl.textContent = '--';
-      bwEl.textContent = '--';
+      setBandwidth(null);
       connectBtn.disabled = false;
       connectBtn.textContent = T().connect;
       frameQueue.length = 0;
