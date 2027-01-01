@@ -2748,6 +2748,15 @@ static void derive_v2_keys(const uint8_t shared[32], const uint8_t nonce[32], co
     bd_hkdf_expand32(prk, "bdk2-h2c", h2c);
 }
 
+// The host names the reason in the AuthReject payload (same words the web viewer reads).
+static const char *vw_reject_text(const uint8_t *pl, size_t plen) {
+    if (plen == 10 && memcmp(pl, "taken_over", 10) == 0) return "Another viewer took over this session";
+    if (plen == 6 && memcmp(pl, "denied", 6) == 0) return "Connection declined by the host";
+    if (plen == 6 && memcmp(pl, "locked", 6) == 0) return "Too many wrong PINs, wait a moment and try again";
+    if (plen == 4 && memcmp(pl, "busy", 4) == 0) return "Another viewer is connected";
+    return "Wrong PIN or password";
+}
+
 static void vw_dispatch_bdk_frame(const uint8_t *pkt, size_t len) {
     if (len < 16 || pkt[0]!='B' || pkt[1]!='D' || pkt[2]!='K' || pkt[3]!='1') return;
     uint8_t kind = pkt[4];
@@ -2895,7 +2904,7 @@ opened_enc:
             }
             break;
         case BD_KIND_AUTH_REJECT:
-            vw_set_status("Auth rejected (invalid PIN or locked)");
+            vw_set_status(vw_reject_text(pl, plen));
             InterlockedExchange(&g_vw.auth_rejected, 1);
             if (IsWindow(g_vw.hwnd)) PostMessageW(g_vw.hwnd, WM_BD_STATUS, 0, 0);
             vw_close_http_handles();
