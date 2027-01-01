@@ -86,6 +86,10 @@ test "http header lookup and embedded viewer html" {
     assert html.contains("[0-9]{4,9}")
     assert html.contains("tapDragging")
     assert html.contains("touchcancel")
+    // View only and focus loss must also cancel a pending long press.
+    assert html.contains("if (!allowControl) releaseAllInputs()")
+    assert html.contains("cancelTouch();")
+    assert html.contains("clearTimeout(lpTimer); lpTimer = 0;")
     // #71: clipboard UTF-8 byte cap before sending packet 24 or Ctrl+V.
     assert html.contains("MAX_CLIPBOARD_BYTES = 1048000")
     assert html.contains("sendClipboardSafe")
