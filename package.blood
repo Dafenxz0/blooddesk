@@ -67,7 +67,7 @@ Package {
             "bd_term_init",
             "bd_host_is_mac",
             "bd_resolve_ipv4",
-            "bd_ask_approval",
+            "bd_ask_approval", "bd_ask_approval_cancel",
             "bd_shell_open",
             "bd_shell_read",
             "bd_shell_write",
