@@ -103,7 +103,7 @@ Standard WebRTC remote desktops rely on **RFC 4588 `RTX` (NACK retransmissions)*
 
 <br/>
 
-- **Core engine ([`src/`](src/))** — Written in [**Blood `0.0.28`**](https://blood-lang.org): `BloodRTC` (`H.265/HDR10/H.264` + `TWCC` + 2D `FlexFEC-03` + `RTX`), pure-Blood **TLS 1.3 LAN HTTPS/WSS** ([`src/lan_tls.blood`](src/lan_tls.blood), auto-detected on port `21118`), `BloodHTTP` (`4 GiB` streaming files), `BDU1` UDP Cauchy RS-FEC + encrypted zero-HoL UDP input, `BDK1` wire protocol, X25519 + AES-256-GCM E2EE, 64×64 dirty-tile &amp; JPEG fallbacks, embedded HTML5 viewer, and multi-session Rendezvous + Relay (`blooddesk server`, `--relay h1,h2`, `--relay-key`).
+- **Core engine ([`src/`](src/))** — Written in [**Blood `0.0.30`**](https://blood-lang.org): `BloodRTC` (`H.265/HDR10/H.264` + `TWCC` + 2D `FlexFEC-03` + `RTX`), pure-Blood **TLS 1.3 LAN HTTPS/WSS** ([`src/lan_tls.blood`](src/lan_tls.blood), auto-detected on port `21118`), `BloodHTTP` (`4 GiB` streaming files), `BDU1` UDP Cauchy RS-FEC + encrypted zero-HoL UDP input, `BDK1` wire protocol, X25519 + AES-256-GCM E2EE, 64×64 dirty-tile &amp; JPEG fallbacks, embedded HTML5 viewer, and multi-session Rendezvous + Relay (`blooddesk server`, `--relay h1,h2`, `--relay-key`).
 - **Native OS / GPU / Audio / UI ([`native/`](native/))** — Zero-dependency C11:
   - **Windows:** Multi-GPU/Optimus DXGI (`IDXGIFactory1::EnumAdapters1`) + `CAPTUREBLT` GDI fallback, **zero-copy VRAM GPU `BGRA→NV12/P010` → NVENC/QSV/AMF** (`2.9 ms` at `3440×1440`, automatic 4-thread SSE2 fallback), **zero-copy D3D11+DXVA native GPU viewer** ([`native/viewer_win32.c`](native/viewer_win32.c), `120 FPS` · `<1 ms` decode+present, `MaximumFrameLatency(1)` + tearing, global `Alt+Tab`/`Win`), `LocalSystem` Lock-Screen/UAC service, Wake-on-LAN, Auto Screen-Match, WASAPI loopback audio, PS/2 scancodes, pure Win32 darkroom GUI with **1-click self-update**, plus a **`1.28 MiB` standalone CLI edition** (`blooddesk-cli`) with branded UTF-8 / 24-bit ANSI darkroom terminal UI.
   - **Linux:** Native zero-dependency C11 X11/XWayland darkroom GUI ([`native/gui_linux.c`](native/gui_linux.c)) + native X11 viewer ([`native/viewer_linux.c`](native/viewer_linux.c)), X11 MIT-SHM + Wayland `grim`, `/dev/uinput` + XTest, VA-API/x265/x264/HDR10, Hyprland/Sway/`xrandr`, `systemd --user`, and `.deb` / Arch `.pkg.tar.zst`.
@@ -146,7 +146,7 @@ Standard WebRTC remote desktops rely on **RFC 4588 `RTX` (NACK retransmissions)*
 ./blooddesk server --port 21116
 ./blooddesk bench
 
-# Build & test from source on Blood 0.0.28 (66/66 Blood tests + 0 lint findings)
+# Build & test from source on Blood 0.0.30 (66/66 Blood tests + 0 lint findings)
 blood check --all-errors && blood lint && blood test && blood build --release --opt z --lto full -o blooddesk
 # Or build the standalone ultra-light CLI edition (no GUI/viewer, custom crimson terminal UI)
 powershell -ExecutionPolicy Bypass -File scripts/build-cli.ps1   # Windows (1.28 MiB)
@@ -165,5 +165,5 @@ powershell -ExecutionPolicy Bypass -File android/build.ps1
 <br/>
 
 <p align="center">
-  <sub>All release binaries are built directly by GitHub Actions CI on pinned Blood `0.0.28` (`57/57` Blood tests + cross-platform symlink/reparse regression tests + Linux Xvfb GUI smoke test + standalone CLI smoke test + Android `BdkSelfTest`; Linux binaries target `glibc >= 2.35` / Ubuntu 22.04+ / Debian 12+). Blood is early pre-alpha with unaudited crypto — use over trusted networks or with strong unattended passwords. MIT © <a href="https://github.com/Dafenxz0">Dafenxz0</a> · QR decode via Apache-2.0 <a href="https://github.com/zxing/zxing">ZXing Core</a> · SIMD tile patterns &amp; cross-platform clipboard hardening adapted from MIT <a href="https://github.com/blooddownunder/vein">vein</a> (Copyright © 2026 Upcastr).</sub>
+  <sub>All release binaries are built directly by GitHub Actions CI on pinned Blood `0.0.30` (`57/57` Blood tests + cross-platform symlink/reparse regression tests + Linux Xvfb GUI smoke test + standalone CLI smoke test + Android `BdkSelfTest`; Linux binaries target `glibc >= 2.35` / Ubuntu 22.04+ / Debian 12+). Blood is early pre-alpha with unaudited crypto — use over trusted networks or with strong unattended passwords. MIT © <a href="https://github.com/Dafenxz0">Dafenxz0</a> · QR decode via Apache-2.0 <a href="https://github.com/zxing/zxing">ZXing Core</a> · SIMD tile patterns &amp; cross-platform clipboard hardening adapted from MIT <a href="https://github.com/blooddownunder/vein">vein</a> (Copyright © 2026 Upcastr).</sub>
 </p>
