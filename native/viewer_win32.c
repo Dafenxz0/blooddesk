@@ -2405,6 +2405,7 @@ static DWORD WINAPI vw_upload_thread(LPVOID param) {
 static void vw_enqueue_drop(HDROP hdrop) {
     UINT count = DragQueryFileW(hdrop, 0xFFFFFFFFu, NULL, 0);
     int added = 0;
+    const wchar_t *error = NULL;
     EnterCriticalSection(&g_vw.upload_cs);
     for (UINT i = 0; i < count; i++) {
         wchar_t path[MAX_PATH];
@@ -2412,21 +2413,37 @@ static void vw_enqueue_drop(HDROP hdrop) {
         if (plen == 0 || plen >= MAX_PATH) continue;
         DWORD attr = GetFileAttributesW(path);
         if (attr == INVALID_FILE_ATTRIBUTES || (attr & FILE_ATTRIBUTE_DIRECTORY)) continue;
-        if (g_vw.upload_count >= UPLOAD_QUEUE_CAP) break;
+        if (g_vw.upload_count >= UPLOAD_QUEUE_CAP) {
+            error = L"Upload queue full. Nothing from this drop was queued. Wait for uploads to finish or drop fewer files.";
+            break;
+        }
         wchar_t *copy = (wchar_t *)malloc((size_t)(plen + 1u) * sizeof(wchar_t));
-        if (!copy) break;
+        if (!copy) { error = L"Out of memory. Nothing from this drop was queued."; break; }
         memcpy(copy, path, (size_t)(plen + 1u) * sizeof(wchar_t));
         g_vw.upload_q[g_vw.upload_tail] = copy;
         g_vw.upload_tail = (g_vw.upload_tail + 1) % UPLOAD_QUEUE_CAP;
         g_vw.upload_count++;
         added++;
     }
-    if (added > 0 && !g_vw.hUploadThread && g_vw.running) {
+    if (!error && added > 0 && !g_vw.hUploadThread && g_vw.running) {
         g_vw.hUploadThread = CreateThread(NULL, 0, vw_upload_thread, NULL, 0, NULL);
+        if (!g_vw.hUploadThread) error = L"Could not start upload. Nothing from this drop was queued.";
+    }
+    // The worker cannot take a file until we unlock. Roll back only this drop.
+    if (error) {
+        while (added > 0) {
+            g_vw.upload_tail = (g_vw.upload_tail + UPLOAD_QUEUE_CAP - 1) % UPLOAD_QUEUE_CAP;
+            free(g_vw.upload_q[g_vw.upload_tail]);
+            g_vw.upload_q[g_vw.upload_tail] = NULL;
+            g_vw.upload_count--;
+            added--;
+        }
     }
     LeaveCriticalSection(&g_vw.upload_cs);
     DragFinish(hdrop);
-    if (added > 0) {
+    if (error) {
+        MessageBoxW(g_vw.hwnd, error, L"BloodDesk", MB_OK | MB_ICONWARNING);
+    } else if (added > 0) {
         vw_set_upload_text("Starting upload...");
         if (IsWindow(g_vw.hwnd)) PostMessageW(g_vw.hwnd, WM_BD_HUD_UPDATE, 0, 0);
     }
