@@ -12,6 +12,8 @@ try {
     New-Item -ItemType Directory -Force $stage | Out-Null
     Copy-Item (Join-Path $repo "src") (Join-Path $stage "src") -Recurse -Force
     Copy-Item (Join-Path $repo "native") (Join-Path $stage "native") -Recurse -Force
+    New-Item -ItemType Directory -Force (Join-Path $stage "assets") | Out-Null
+    Copy-Item (Join-Path $repo "assets\blooddesk.ico") (Join-Path $stage "assets\blooddesk.ico") -Force
     if (Test-Path (Join-Path $repo "package.lock")) {
         Copy-Item (Join-Path $repo "package.lock") (Join-Path $stage "package.lock") -Force
     }

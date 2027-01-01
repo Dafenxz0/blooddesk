@@ -95,5 +95,6 @@ Package {
         description: "Ultra-fast memory-safe remote desktop engine written in Blood"
         company: "Dafenxz0"
         copyright: "MIT License"
+        icon: "assets/blooddesk.ico"
     }
 }
