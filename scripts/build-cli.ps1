@@ -22,6 +22,7 @@ try {
     $pkg = $pkg -replace '"native/gui_win32\.c",\s*"native/viewer_win32\.c"', '"native/cli_stubs.c"'
     $pkg = $pkg -replace '"dwmapi",\s*"shell32",\s*', ''
     $pkg = $pkg -replace ',\s*"winhttp"', ''
+    $pkg = $pkg -replace '(?m)^\s*ld_flags:\s*\["-Wl,/SUBSYSTEM:WINDOWS"\]\s*$\r?\n', ''
     $pkg = $pkg -replace 'product: "BloodDesk"', 'product: "BloodDesk CLI"'
     Set-Content -Path (Join-Path $stage "package.blood") -Value $pkg -Encoding UTF8
 
