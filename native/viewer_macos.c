@@ -1860,7 +1860,8 @@ static int mv_run_selftest(void) {
     // WAN code for big-red-fox-jumps.trycloudflare.com PIN 482917, then the same code with one wrong character
     if (mv_parse_target("W4BN WS8A 1PM9 0YHB NYJD 33WP 88", NULL, &t) != 0 || !t.tls || t.port != 443 ||
         strcmp(t.host, "big-red-fox-jumps.trycloudflare.com") != 0 || strcmp(t.pin, "482917") != 0) return -4;
-    if (mv_parse_target("W4BN WS8A 1PM9 0YHB NYJD 33W0 88", NULL, &t) != 0 || t.tls) return -4;
+    // A bad WAN code with spaces must be rejected (neither decoded as WAN TLS nor accepted as a hostname with spaces).
+    if (mv_parse_target("W4BN WS8A 1PM9 0YHB NYJD 33W0 88", NULL, &t) == 0) return -4;
     // A 1000x1000 window showing a 16:9 screen: the middle is on the picture, the bars above and below are not
     {
         MvRect bw = { {0, 0}, {1000, 1000} };
