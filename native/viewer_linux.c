@@ -525,6 +525,12 @@ static int lv_h264_open(LvH264Dec *d) {
     // Try hardware-accelerated Linux decoders first (QSV / NVDEC / V4L2-M2M), fallback to low-delay multi-thread SW H.264
     const char *hw_cands[] = { "h264_cuvid", "h264_qsv", "h264_v4l2m2m" };
     for (int i = 0; i < 3 && !d->ctx && fByName; i++) {
+        if (i == 0) {
+            // FFmpeg 4 (Ubuntu 22.04) crashes in avcodec_open2 when h264_cuvid cannot load the NVIDIA driver.
+            void *nv = dlopen("libnvcuvid.so.1", RTLD_LAZY);
+            if (!nv) continue;
+            dlclose(nv);
+        }
         const void *codec = fByName(hw_cands[i]);
         if (!codec) continue;
         void *c = fAlloc(codec);
