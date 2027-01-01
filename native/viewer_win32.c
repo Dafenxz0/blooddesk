@@ -3841,11 +3841,17 @@ int32_t bd_viewer_run(const uint8_t *target, size_t target_len, const uint8_t *p
         DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Consolas");
 
     HINSTANCE hInst = GetModuleHandleW(NULL);
+    HICON app_icon_sm = (HICON)LoadImageW(hInst, MAKEINTRESOURCEW(1), IMAGE_ICON,
+        GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_DEFAULTCOLOR | LR_SHARED);
+    HICON app_icon_lg = (HICON)LoadImageW(hInst, MAKEINTRESOURCEW(1), IMAGE_ICON,
+        GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CYICON), LR_DEFAULTCOLOR | LR_SHARED);
     WNDCLASSEXW wc;
     memset(&wc, 0, sizeof(wc));
     wc.cbSize = sizeof(wc);
     wc.lpfnWndProc = viewer_wndproc;
     wc.hInstance = hInst;
+    wc.hIcon = app_icon_lg;
+    wc.hIconSm = app_icon_sm;
     wc.hCursor = LoadCursorA(NULL, IDC_ARROW);
     wc.lpszClassName = L"BloodDeskViewerWnd";
     RegisterClassExW(&wc);
