@@ -92,7 +92,7 @@ Package {
     }
     windows: Windows {
         product: "BloodDesk"
-        description: "Ultra-fast memory-safe remote desktop engine written in Blood"
+        description: "BloodDesk"
         company: "Dafenxz0"
         copyright: "MIT License"
         icon: "assets/blooddesk.ico"
