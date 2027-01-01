@@ -14,7 +14,7 @@ blooddesk status --json
 $env:BLOODDESK_EDITION="full"; irm https://raw.githubusercontent.com/Dafenxz0/blooddesk/main/install.ps1 | iex
 ```
 
-### Linux (`x86_64`)
+### Linux (`x86_64` and `aarch64`)
 ```bash
 # Ultra-light standalone CLI edition (1.15 MiB, installs into ~/.local/bin)
 curl -fsSL https://raw.githubusercontent.com/Dafenxz0/blooddesk/main/install.sh | sh
@@ -23,6 +23,7 @@ blooddesk status --json
 # Or full Desktop GUI + native X11 viewer (1.19 MiB)
 curl -fsSL https://raw.githubusercontent.com/Dafenxz0/blooddesk/main/install.sh | sh -s -- --full
 
+# On aarch64, use blooddesk-linux-arm64.deb and blooddesk-linux-aarch64.pkg.tar.zst below.
 # Or install Debian/Ubuntu .deb (includes .desktop launcher + systemd --user service)
 curl -fsSLO https://github.com/Dafenxz0/blooddesk/releases/latest/download/blooddesk-linux-amd64.deb
 sudo dpkg -i blooddesk-linux-amd64.deb

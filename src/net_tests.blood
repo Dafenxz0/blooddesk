@@ -415,3 +415,10 @@ test "RendezvousPunch echo, loss-aware bitrate adaptation, and shell target pars
     assert resolve_shell_target("HTTPS://10.0.0.5:22222/", "123456") is .Some(("10.0.0.5:22222", "123456"))
     assert resolve_shell_target("10.0.0.5", "654321") is .Some(("10.0.0.5:21118", "654321"))
 }
+
+test "format_auth_mode accurately reports view-only, full control, and restrictions (#160)" {
+    assert format_auth_mode(true, true, true, true, true, true) == "view-only"
+    assert format_auth_mode(true, false, false, false, false, false) == "view-only"
+    assert format_auth_mode(false, true, true, true, true, true) == "full control"
+    assert format_auth_mode(false, false, true, false, true, false) == "restricted: kbd=false clip=true files=false shell=true takeover=false"
+}

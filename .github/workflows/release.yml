@@ -16,8 +16,15 @@ permissions:
 
 jobs:
   build-linux:
-    name: Build blooddesk-linux-x86_64 (glibc 2.35)
-    runs-on: ubuntu-latest
+    name: Build blooddesk-linux-${{ matrix.arch }} (glibc 2.35)
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: x86_64, deb_arch: amd64, runner: ubuntu-latest, cpu: x86-64-v2 }
+          # generic is ARMv8.0, for a Raspberry Pi 4; Blood's default is the build machine's CPU.
+          - { arch: aarch64, deb_arch: arm64, runner: ubuntu-24.04-arm, cpu: generic }
+    runs-on: ${{ matrix.runner }}
     container: ubuntu:22.04
     steps:
       - name: Install build dependencies (Ubuntu 22.04 / glibc 2.35)
@@ -51,32 +58,34 @@ jobs:
         env:
           REL_TAG: ${{ inputs.tag || github.ref_name }}
           BLOOD_NO_RELR: "1"
-          BLOOD_CPU: "x86-64-v2"
+          BLOOD_CPU: ${{ matrix.cpu }}
+          ARCH: ${{ matrix.arch }}
+          DEB_ARCH: ${{ matrix.deb_arch }}
         run: |
           blood pkg update
           blood check --all-errors
           blood lint
           blood test
           export C_INCLUDE_PATH="/usr/include/pipewire-0.3:/usr/include/spa-0.2${C_INCLUDE_PATH:+:$C_INCLUDE_PATH}"
-          blood build --release --opt z --lto full -o blooddesk-linux-x86_64
-          grep -Fqa 'org.freedesktop.portal.ScreenCast' blooddesk-linux-x86_64 || { echo "ERROR: portal_wayland compiled as stub"; exit 1; }
-          LDD_OUT="$(ldd blooddesk-linux-x86_64)"
+          blood build --release --opt z --lto full -o blooddesk-linux-${ARCH}
+          grep -Fqa 'org.freedesktop.portal.ScreenCast' blooddesk-linux-${ARCH} || { echo "ERROR: portal_wayland compiled as stub"; exit 1; }
+          LDD_OUT="$(ldd blooddesk-linux-${ARCH})"
           if printf '%s\n' "$LDD_OUT" | grep -qE 'pipewire|systemd'; then echo "ERROR: unexpected DT_NEEDED"; printf '%s\n' "$LDD_OUT"; exit 1; fi
-          bash scripts/build-cli.sh blooddesk-cli-linux-x86_64
-          chmod +x blooddesk-linux-x86_64 blooddesk-cli-linux-x86_64
-          ldd blooddesk-linux-x86_64 || true
-          objdump -T blooddesk-linux-x86_64 | grep -oE 'GLIBC_[0-9.]+' | sort -Vu | tail -n 5 || true
+          bash scripts/build-cli.sh blooddesk-cli-linux-${ARCH}
+          chmod +x blooddesk-linux-${ARCH} blooddesk-cli-linux-${ARCH}
+          ldd blooddesk-linux-${ARCH} || true
+          objdump -T blooddesk-linux-${ARCH} | grep -oE 'GLIBC_[0-9.]+' | sort -Vu | tail -n 5 || true
           VER="${REL_TAG#v}"
 
           # Build Debian/Ubuntu .deb with .desktop launcher + systemd --user host unit
           mkdir -p pkg_deb/DEBIAN pkg_deb/usr/bin pkg_deb/usr/share/applications pkg_deb/usr/lib/systemd/user
-          cp blooddesk-linux-x86_64 pkg_deb/usr/bin/blooddesk
+          cp blooddesk-linux-${ARCH} pkg_deb/usr/bin/blooddesk
           cat > pkg_deb/DEBIAN/control <<EOF
           Package: blooddesk
           Version: ${VER}
           Section: net
           Priority: optional
-          Architecture: amd64
+          Architecture: ${DEB_ARCH}
           Depends: libc6 (>= 2.35), libx11-6
           Recommends: ffmpeg, libxext6, libxtst6, xclip, wl-clipboard, xdg-desktop-portal
           Maintainer: Dafenxz0 <https://github.com/Dafenxz0/blooddesk>
@@ -103,59 +112,70 @@ jobs:
           [Install]
           WantedBy=default.target
           EOF
-          dpkg-deb --build pkg_deb blooddesk-linux-amd64.deb
+          dpkg-deb --build pkg_deb blooddesk-linux-${DEB_ARCH}.deb
 
           # Build Arch Linux .pkg.tar.zst package
           mkdir -p pkg_arch/usr/bin pkg_arch/usr/share/applications pkg_arch/usr/lib/systemd/user
-          cp blooddesk-linux-x86_64 pkg_arch/usr/bin/blooddesk
+          cp blooddesk-linux-${ARCH} pkg_arch/usr/bin/blooddesk
           cp pkg_deb/usr/share/applications/blooddesk.desktop pkg_arch/usr/share/applications/
           cp pkg_deb/usr/lib/systemd/user/blooddesk-host.service pkg_arch/usr/lib/systemd/user/
-          SZ="$(stat -c%s blooddesk-linux-x86_64)"
+          SZ="$(stat -c%s blooddesk-linux-${ARCH})"
           cat > pkg_arch/.PKGINFO <<EOF
           pkgname = blooddesk
           pkgver = ${VER}-1
           pkgdesc = Ultra-lightweight 120 FPS WebRTC remote desktop written in Blood
           url = https://github.com/Dafenxz0/blooddesk
-          arch = x86_64
+          arch = ${ARCH}
           size = ${SZ}
           license = MIT
           EOF
-          tar --zstd -cf blooddesk-linux-x86_64.pkg.tar.zst -C pkg_arch .PKGINFO usr
-          ls -lh blooddesk-linux-x86_64 blooddesk-cli-linux-x86_64 blooddesk-linux-amd64.deb blooddesk-linux-x86_64.pkg.tar.zst
+          tar --zstd -cf blooddesk-linux-${ARCH}.pkg.tar.zst -C pkg_arch .PKGINFO usr
+          ls -lh blooddesk-linux-${ARCH} blooddesk-cli-linux-${ARCH} blooddesk-linux-${DEB_ARCH}.deb blooddesk-linux-${ARCH}.pkg.tar.zst
 
       - uses: actions/upload-artifact@v4
         with:
-          name: linux-release
+          name: linux-release-${{ matrix.arch }}
           path: |
-            blooddesk-linux-x86_64
-            blooddesk-cli-linux-x86_64
-            blooddesk-linux-amd64.deb
-            blooddesk-linux-x86_64.pkg.tar.zst
+            blooddesk-linux-${{ matrix.arch }}
+            blooddesk-cli-linux-${{ matrix.arch }}
+            blooddesk-linux-${{ matrix.deb_arch }}.deb
+            blooddesk-linux-${{ matrix.arch }}.pkg.tar.zst
           retention-days: 1
 
   upload-linux:
-    name: Upload blooddesk-linux-x86_64
+    name: Upload blooddesk-linux-${{ matrix.arch }}
     runs-on: ubuntu-latest
     needs: build-linux
+    # Each architecture uploads by itself: one that failed to build does not hold back the other.
+    if: ${{ !cancelled() }}
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        include:
+          - { arch: x86_64, deb_arch: amd64 }
+          - { arch: aarch64, deb_arch: arm64 }
     steps:
       - uses: actions/download-artifact@v4
         with:
-          name: linux-release
+          name: linux-release-${{ matrix.arch }}
 
       - name: Attach Linux binaries & packages to Release
         env:
           GH_TOKEN: ${{ github.token }}
           REL_TAG: ${{ inputs.tag || github.ref_name }}
+          ARCH: ${{ matrix.arch }}
+          DEB_ARCH: ${{ matrix.deb_arch }}
         run: |
-          chmod +x blooddesk-linux-x86_64 blooddesk-cli-linux-x86_64
+          chmod +x blooddesk-linux-${ARCH} blooddesk-cli-linux-${ARCH}
           for i in 1 2 3 4 5; do
             if gh release view "$REL_TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-              gh release upload "$REL_TAG" -R "$GITHUB_REPOSITORY" blooddesk-linux-x86_64 blooddesk-cli-linux-x86_64 blooddesk-linux-amd64.deb blooddesk-linux-x86_64.pkg.tar.zst --clobber
+              gh release upload "$REL_TAG" -R "$GITHUB_REPOSITORY" blooddesk-linux-${ARCH} blooddesk-cli-linux-${ARCH} blooddesk-linux-${DEB_ARCH}.deb blooddesk-linux-${ARCH}.pkg.tar.zst --clobber
               exit 0
             fi
             sleep 5
           done
-          gh release create "$REL_TAG" -R "$GITHUB_REPOSITORY" blooddesk-linux-x86_64 blooddesk-cli-linux-x86_64 blooddesk-linux-amd64.deb blooddesk-linux-x86_64.pkg.tar.zst --title "BloodDesk $REL_TAG" --generate-notes
+          gh release create "$REL_TAG" -R "$GITHUB_REPOSITORY" blooddesk-linux-${ARCH} blooddesk-cli-linux-${ARCH} blooddesk-linux-${DEB_ARCH}.deb blooddesk-linux-${ARCH}.pkg.tar.zst --title "BloodDesk $REL_TAG" --generate-notes
 
   build-windows:
     name: Build & Upload blooddesk-windows-x86_64.exe

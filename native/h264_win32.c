@@ -311,6 +311,16 @@ static void rgba_to_nv12(
     }
 }
 
+static void capi_set_bitrate(ICodecAPI *capi, uint32_t bitrate_bps) {
+    VARIANT v;
+    v.vt = VT_UI4; v.ulVal = (ULONG)bitrate_bps;
+    ICodecAPI_SetValue(capi, &CODECAPI_AVEncCommonMeanBitRate, &v);
+    v.ulVal = (ULONG)(bitrate_bps * 2u);
+    ICodecAPI_SetValue(capi, &CODECAPI_AVEncCommonMaxBitRate, &v);
+    v.ulVal = (ULONG)(bitrate_bps >> 1);
+    ICodecAPI_SetValue(capi, &CODECAPI_AVEncCommonBufferSize, &v);
+}
+
 static int try_activate_mft(IMFActivate *act, int is_hw_cand, int is_hevc, int is_hdr10, uint32_t w, uint32_t h, uint32_t fps, uint32_t bitrate) {
     IMFTransform *mft = NULL;
     HRESULT hr = IMFActivate_ActivateObject(act, &IID_IMFTransform, (void **)&mft);
@@ -349,7 +359,7 @@ static int try_activate_mft(IMFActivate *act, int is_hw_cand, int is_hevc, int i
         VARIANT v;
         v.vt = VT_BOOL; v.boolVal = VARIANT_TRUE;
         ICodecAPI_SetValue(capi, &CODECAPI_AVLowLatencyMode, &v);
-        v.vt = VT_UI4; v.ulVal = 0;
+        v.vt = VT_UI4; v.ulVal = 50;
         ICodecAPI_SetValue(capi, &CODECAPI_AVEncCommonQualityVsSpeed, &v);
         v.vt = VT_UI4; v.ulVal = 1;
         ICodecAPI_SetValue(capi, &CODECAPI_AVEncVideoMaxNumRefFrame, &v);
@@ -357,13 +367,8 @@ static int try_activate_mft(IMFActivate *act, int is_hw_cand, int is_hevc, int i
         ICodecAPI_SetValue(capi, &CODECAPI_AVEncMPVDefaultBPictureCount, &v);
         v.vt = VT_UI4; v.ulVal = eAVEncCommonRateControlMode_LowDelayVBR;
         ICodecAPI_SetValue(capi, &CODECAPI_AVEncCommonRateControlMode, &v);
-        v.vt = VT_UI4; v.ulVal = (ULONG)bitrate;
-        ICodecAPI_SetValue(capi, &CODECAPI_AVEncCommonMeanBitRate, &v);
-        v.vt = VT_UI4; v.ulVal = (ULONG)(bitrate + (bitrate >> 2));
-        ICodecAPI_SetValue(capi, &CODECAPI_AVEncCommonMaxBitRate, &v);
-        v.vt = VT_UI4; v.ulVal = (ULONG)(bitrate >> 2);
-        ICodecAPI_SetValue(capi, &CODECAPI_AVEncCommonBufferSize, &v);
-        v.vt = VT_UI4; v.ulVal = (ULONG)(fps * 10u);
+        capi_set_bitrate(capi, bitrate);
+        v.vt = VT_UI4; v.ulVal = (ULONG)(fps * 3u);
         ICodecAPI_SetValue(capi, &CODECAPI_AVEncMPVGOPSize, &v);
     }
 
@@ -570,10 +575,7 @@ static int32_t init_video_mft(int is_hevc, int is_hdr10, uint32_t w, uint32_t h,
     if (g_mft && g_is_hevc == is_hevc && g_is_hdr10 == is_hdr10 && g_enc_w == w && g_enc_h == h && g_enc_fps == fps
         && !mft_is_stalled(g_active_mft_name)) {
         if (g_capi && g_enc_bitrate != bitrate_bps) {
-            VARIANT v; v.vt = VT_UI4; v.ulVal = (ULONG)bitrate_bps;
-            ICodecAPI_SetValue(g_capi, &CODECAPI_AVEncCommonMeanBitRate, &v);
-            v.ulVal = (ULONG)(bitrate_bps + (bitrate_bps >> 2));
-            ICodecAPI_SetValue(g_capi, &CODECAPI_AVEncCommonMaxBitRate, &v);
+            capi_set_bitrate(g_capi, bitrate_bps);
             g_enc_bitrate = bitrate_bps;
         }
         return 0;
@@ -809,10 +811,7 @@ int32_t bd_h264_encode_rgba(
 
     if (g_capi) {
         if (bitrate_bps >= 400000u && bitrate_bps != g_enc_bitrate) {
-            VARIANT vb; vb.vt = VT_UI4; vb.ulVal = (ULONG)bitrate_bps;
-            ICodecAPI_SetValue(g_capi, &CODECAPI_AVEncCommonMeanBitRate, &vb);
-            vb.ulVal = (ULONG)(bitrate_bps + (bitrate_bps >> 2));
-            ICodecAPI_SetValue(g_capi, &CODECAPI_AVEncCommonMaxBitRate, &vb);
+            capi_set_bitrate(g_capi, bitrate_bps);
             g_enc_bitrate = bitrate_bps;
         }
         if (force_key || g_force_next_key) {
@@ -1526,10 +1525,7 @@ static int32_t encode_nv12_buffer_ex(
 ) {
     if (g_capi) {
         if (bitrate_bps >= 400000u && bitrate_bps != g_enc_bitrate) {
-            VARIANT vb; vb.vt = VT_UI4; vb.ulVal = (ULONG)bitrate_bps;
-            ICodecAPI_SetValue(g_capi, &CODECAPI_AVEncCommonMeanBitRate, &vb);
-            vb.ulVal = (ULONG)(bitrate_bps + (bitrate_bps >> 2));
-            ICodecAPI_SetValue(g_capi, &CODECAPI_AVEncCommonMaxBitRate, &vb);
+            capi_set_bitrate(g_capi, bitrate_bps);
             g_enc_bitrate = bitrate_bps;
         }
         if (force_key || g_force_next_key) {

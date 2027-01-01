@@ -14,6 +14,7 @@
 #include <fcntl.h>
 #include <netdb.h>
 #include <netinet/in.h>
+#include <poll.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdbool.h>
@@ -1664,14 +1665,160 @@ int32_t bd_resolve_ipv4(const uint8_t *host, size_t host_len, uint8_t *out_ip4) 
     return 0;
 }
 
-int32_t bd_ask_approval(const uint8_t *label, size_t label_len) {
-    fprintf(stderr, "[blooddesk] --ask approval denied (macOS host stub, peer='%.*s')\n",
-        (int)(label && label_len > 0 ? (label_len < 128u ? label_len : 128u) : 0),
-        (const char *)(label ? label : (const uint8_t *)""));
-    return 0;
+// Async native --ask approval dialog using osascript via fork+execvp (peer label passed via argv).
+static pthread_mutex_t g_ask_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t  g_ask_cond = PTHREAD_COND_INITIALIZER;
+static pthread_t       g_ask_thread;
+static int             g_ask_active = 0;
+static int             g_ask_done = 0;
+static int             g_ask_result = 0;
+static int             g_ask_cancel = 0;
+static pid_t           g_ask_pid = -1;
+static char            g_ask_label[256];
+
+static void ask_sanitize_label(const uint8_t *label, size_t label_len, char out[256]) {
+    size_t n = 0;
+    if (label && label_len > 0) {
+        for (size_t i = 0; i < label_len && n < 255u; i++) {
+            unsigned char c = label[i];
+            out[n++] = (c < 0x20u || c == 0x7fu) ? ' ' : (char)c;
+        }
+    }
+    if (n == 0) {
+        memcpy(out, "Remote viewer", 14u);
+    } else {
+        out[n] = '\0';
+    }
 }
 
-void bd_ask_approval_cancel(void) {}
+static void *ask_approval_thread(void *arg) {
+    (void)arg;
+    static const char *script =
+        "on run argv\n"
+        "  set peerLabel to item 1 of argv\n"
+        "  set res to display dialog (peerLabel & \" has verified the PIN/password.\" & return & \"Allow this remote session?\") with title \"BloodDesk\" buttons {\"Deny\", \"Allow\"} default button \"Deny\" giving up after 40\n"
+        "  if gave up of res or button returned of res is not \"Allow\" then error number 1\n"
+        "end run";
+
+    pthread_mutex_lock(&g_ask_mu);
+    int cancelled = g_ask_cancel;
+    pthread_mutex_unlock(&g_ask_mu);
+    int rc = 0;
+    if (!cancelled) {
+        pid_t pid = fork();
+        if (pid == 0) {
+            char *argv[] = { (char *)"osascript", (char *)"-e", (char *)script, (char *)"--", g_ask_label, NULL };
+            execvp(argv[0], argv);
+            _exit(127);
+        }
+        if (pid > 0) {
+            pthread_mutex_lock(&g_ask_mu);
+            g_ask_pid = pid;
+            cancelled = g_ask_cancel;
+            pthread_mutex_unlock(&g_ask_mu);
+            if (cancelled) kill(pid, SIGTERM);
+
+            struct timespec now, dl;
+            clock_gettime(CLOCK_MONOTONIC, &dl);
+            dl.tv_sec += 42;
+            int st = 0;
+            int got_status = 0;
+            for (;;) {
+                pid_t wr = waitpid(pid, &st, WNOHANG);
+                if (wr == pid) { got_status = 1; break; }
+                if (wr < 0) {
+                    if (errno == EINTR) continue;
+                    break;
+                }
+                pthread_mutex_lock(&g_ask_mu);
+                cancelled = g_ask_cancel;
+                pthread_mutex_unlock(&g_ask_mu);
+                clock_gettime(CLOCK_MONOTONIC, &now);
+                int timed_out = (now.tv_sec > dl.tv_sec) || (now.tv_sec == dl.tv_sec && now.tv_nsec >= dl.tv_nsec);
+                if (cancelled || timed_out) {
+                    kill(pid, SIGTERM);
+                    for (int k = 0; k < 10; k++) {
+                        if (waitpid(pid, &st, WNOHANG) == pid) goto mac_reaped;
+                        usleep(20000u);
+                    }
+                    kill(pid, SIGKILL);
+                    (void)waitpid(pid, &st, 0);
+                    goto mac_reaped;
+                }
+                usleep(50000u);
+            }
+mac_reaped:
+            pthread_mutex_lock(&g_ask_mu);
+            g_ask_pid = -1;
+            cancelled = g_ask_cancel;
+            pthread_mutex_unlock(&g_ask_mu);
+            if (!cancelled && got_status && WIFEXITED(st)) {
+                int code = WEXITSTATUS(st);
+                if (code == 0) {
+                    rc = 1;
+                } else if (code == 127) {
+                    fprintf(stderr, "[blooddesk] --ask approval denied: osascript unavailable\n");
+                }
+            }
+        }
+    }
+    pthread_mutex_lock(&g_ask_mu);
+    g_ask_result = rc;
+    g_ask_done = 1;
+    pthread_cond_signal(&g_ask_cond);
+    pthread_mutex_unlock(&g_ask_mu);
+    return NULL;
+}
+
+// Opens the dialog on the first call, then waits up to 1 s: 1 = allowed, 0 = refused, -1 = pending.
+int32_t bd_ask_approval(const uint8_t *label, size_t label_len) {
+    pthread_mutex_lock(&g_ask_mu);
+    if (!g_ask_active) {
+        ask_sanitize_label(label, label_len, g_ask_label);
+        g_ask_done = 0;
+        g_ask_result = 0;
+        g_ask_cancel = 0;
+        g_ask_pid = -1;
+        g_ask_active = 1;
+        if (pthread_create(&g_ask_thread, NULL, ask_approval_thread, NULL) != 0) {
+            g_ask_active = 0;
+            pthread_mutex_unlock(&g_ask_mu);
+            return 0;
+        }
+    }
+    if (!g_ask_done) {
+        struct timespec ts;
+        clock_gettime(CLOCK_REALTIME, &ts);
+        ts.tv_sec += 1;
+        (void)pthread_cond_timedwait(&g_ask_cond, &g_ask_mu, &ts);
+    }
+    if (!g_ask_done) {
+        pthread_mutex_unlock(&g_ask_mu);
+        return -1;
+    }
+    int res = g_ask_result;
+    g_ask_active = 0;
+    pthread_mutex_unlock(&g_ask_mu);
+    (void)pthread_join(g_ask_thread, NULL);
+    return res;
+}
+
+void bd_ask_approval_cancel(void) {
+    pthread_mutex_lock(&g_ask_mu);
+    if (!g_ask_active) {
+        pthread_mutex_unlock(&g_ask_mu);
+        return;
+    }
+    g_ask_cancel = 1;
+    pid_t pid = g_ask_pid;
+    pthread_mutex_unlock(&g_ask_mu);
+    if (pid > 0) kill(pid, SIGTERM);
+    (void)pthread_join(g_ask_thread, NULL);
+    pthread_mutex_lock(&g_ask_mu);
+    g_ask_active = 0;
+    g_ask_pid = -1;
+    pthread_mutex_unlock(&g_ask_mu);
+}
 
 static pid_t g_sh_pid = -1;
 static int   g_sh_in_fd = -1;
@@ -1743,5 +1890,23 @@ int32_t bd_shell_write(const uint8_t *src, size_t len) {
     if (g_sh_in_fd < 0 || !src || len == 0) return -1;
     ssize_t n = write(g_sh_in_fd, src, len > 65536u ? 65536u : len);
     return n >= 0 ? (int32_t)n : -1;
+}
+
+// Polls stdin up to timeout_ms: >0 bytes read, 0 timeout/no data, -1 EOF/error.
+int32_t bd_stdin_poll_read(uint8_t *dst, size_t cap, int32_t timeout_ms) {
+    if (!dst || cap == 0) return -1;
+    if (timeout_ms < 0) timeout_ms = 0;
+    struct pollfd pf;
+    pf.fd = STDIN_FILENO;
+    pf.events = POLLIN;
+    pf.revents = 0;
+    int pr = poll(&pf, 1, timeout_ms);
+    if (pr == 0) return 0;
+    if (pr < 0) return (errno == EINTR) ? 0 : -1;
+    if (!(pf.revents & (POLLIN | POLLHUP | POLLERR))) return 0;
+    ssize_t n = read(STDIN_FILENO, dst, cap);
+    if (n > 0) return (int32_t)n;
+    if (n == 0) return -1;
+    return (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) ? 0 : -1;
 }
 #endif

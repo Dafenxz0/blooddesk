@@ -786,7 +786,7 @@ USAGE:
       Open the native GPU viewer (Windows D3D11 + Media Foundation / Linux X11 + low-delay H.264, global Alt+Tab/Win, F11 fullscreen).
 
   blooddesk host [--port 21118] [--pin 482917] [--password SECRET] [--fps 120] [--eco] [--ask] [--window <title|hwnd>] [--hdr] [--view-only] [--no-keyboard] [--no-clipboard] [--no-files] [--no-takeover] [--no-shell] [--public https://tunnel] [--relay h1:21116,h2:21116] [--relay-key SECRET]
-      Start the live desktop host (auto HTTP + TLS 1.3 HTTPS/WSS on the same port) + BloodHTTP + optional relay registration (`--ask`: prompt host approval dialog; `--eco`: low-CPU/RAM 20 FPS profile; headless Linux: run under `Xvfb :99 -screen 0 1920x1080x24`).
+      Start the live desktop host (auto HTTP + TLS 1.3 HTTPS/WSS on the same port) + BloodHTTP + optional relay registration (`--ask`: prompt OS approval dialog; fails closed if unavailable; `--eco`: low-CPU/RAM 20 FPS profile; headless Linux: run under `Xvfb :99 -screen 0 1920x1080x24`).
 
   blooddesk shell <code|host:port> [--pin 482917]
       Open a headless authenticated remote shell session over plain WS (`cmd.exe` on Windows, `/bin/sh` on Linux/macOS; disabled by `--no-shell` or `--view-only`).

@@ -48,6 +48,7 @@ enum {
     LV_KIND_CLIPBOARD      = 24,
     LV_KIND_SET_QUALITY    = 26,
     LV_KIND_SWITCH_MONITOR = 27,
+    LV_KIND_KEY_REQ        = 29,
     LV_KIND_PING           = 40,
     LV_KIND_PONG           = 41
 };
@@ -495,7 +496,7 @@ typedef struct {
     pAvGetPixFmtName fPixFmtName;
 } LvH264Dec;
 
-static int lv_h264_open(LvH264Dec *d) {
+static int lv_h264_open(LvH264Dec *d, int sw_only) {
     memset(d, 0, sizeof(*d));
     const char *avc_names[] = { "libavcodec.so.62", "libavcodec.so.61", "libavcodec.so.60", "libavcodec.so.59", "libavcodec.so.58", "libavcodec.so" };
     const char *avu_names[] = { "libavutil.so.60", "libavutil.so.59", "libavutil.so.58", "libavutil.so.57", "libavutil.so.56", "libavutil.so" };
@@ -522,16 +523,24 @@ static int lv_h264_open(LvH264Dec *d) {
 
     if (!fById || !fAlloc || !fOpen || !d->fSend || !d->fRecv || !fFrAlloc || !fPkAlloc || !d->fNewPkt || !d->fPixFmtName) return -2;
 
-    // Try hardware-accelerated Linux decoders first (QSV / NVDEC / V4L2-M2M), fallback to low-delay multi-thread SW H.264
-    const char *hw_cands[] = { "h264_cuvid", "h264_qsv", "h264_v4l2m2m" };
-    for (int i = 0; i < 3 && !d->ctx && fByName; i++) {
-        const void *codec = fByName(hw_cands[i]);
-        if (!codec) continue;
-        void *c = fAlloc(codec);
-        if (!c) continue;
-        if (fOptSet) { fOptSet(c, "flags", "low_delay", 0); }
-        if (fOpen(c, codec, NULL) == 0) { d->ctx = c; d->is_hw = 1; }
-        else if (d->fFreeCtx) d->fFreeCtx(&c);
+    // Try hardware-accelerated Linux decoders first (NVDEC / QSV / V4L2-M2M), fallback to low-delay multi-thread SW H.264
+    if (!sw_only) {
+        const char *hw_cands[] = { "h264_cuvid", "h264_qsv", "h264_v4l2m2m" };
+        for (int i = 0; i < 3 && !d->ctx && fByName; i++) {
+            if (strcmp(hw_cands[i], "h264_cuvid") == 0) {
+                // FFmpeg 4 (Ubuntu 22.04) crashes in avcodec_open2 when h264_cuvid cannot load the NVIDIA driver.
+                void *nv = dlopen("libnvcuvid.so.1", RTLD_LAZY);
+                if (!nv) continue;
+                dlclose(nv);
+            }
+            const void *codec = fByName(hw_cands[i]);
+            if (!codec) continue;
+            void *c = fAlloc(codec);
+            if (!c) continue;
+            if (fOptSet) { fOptSet(c, "flags", "low_delay", 0); }
+            if (fOpen(c, codec, NULL) == 0) { d->ctx = c; __atomic_store_n(&d->is_hw, 1, __ATOMIC_RELEASE); }
+            else if (d->fFreeCtx) d->fFreeCtx(&c);
+        }
     }
     if (!d->ctx) {
         const void *codec = fById(27); // AV_CODEC_ID_H264 == 27 across all FFmpeg versions
@@ -557,6 +566,7 @@ static void lv_h264_close(LvH264Dec *d) {
     if (d->pkt && d->fPktFree) d->fPktFree(&d->pkt);
     if (d->frame && d->fFrameFree) d->fFrameFree(&d->frame);
     if (d->ctx && d->fFreeCtx) d->fFreeCtx(&d->ctx);
+    __atomic_store_n(&d->is_hw, 0, __ATOMIC_RELEASE);
 }
 
 static int lv_yuv_to_bgra(const LvAvFrameHead *fr, pAvGetPixFmtName fPixFmtName, uint8_t *bgra) {
@@ -1364,6 +1374,9 @@ typedef struct {
     size_t bgra_cap;
     int fb_dirty;
     LvH264Dec dec;
+    int dec_fail_count;
+    int dec_got_frame;
+    int dec_pkts_sent;
 } LvApp;
 
 static const char *const LV_JPEG_MSG = "This host sends JPEG instead of H.264 (install ffmpeg on Linux or use the web viewer)";
@@ -1498,6 +1511,19 @@ static void lv_derive_keys(const uint8_t sh[32], const uint8_t nonce[32], const 
     lv_hmac_sha256(salt, 64, sh, 32, prk);
     lv_hkdf_expand32(prk, "bdk2-c2h", c2h);
     lv_hkdf_expand32(prk, "bdk2-h2c", h2c);
+}
+
+static void lv_h264_fallback_sw(LvApp *a) {
+    lv_h264_close(&a->dec);
+    a->dec_fail_count = 0;
+    a->dec_got_frame = 0;
+    a->dec_pkts_sent = 0;
+    if (lv_h264_open(&a->dec, 1) == 0) {
+        fprintf(stderr, "[blooddesk-view] HW decoder failed; falling back to software H.264 decoder\n");
+        lv_send_bdk(a, LV_KIND_KEY_REQ, 0, NULL, 0);
+    } else {
+        fprintf(stderr, "[blooddesk-view] HW decoder failed and software H.264 decoder could not open\n");
+    }
 }
 
 static void *lv_rx_thread(void *arg) {
@@ -1649,7 +1675,12 @@ static void *lv_rx_thread(void *arg) {
                 if (a->dec.fNewPkt(a->dec.pkt, (int)nl) == 0) {
                     LvAvPktHead *pk = (LvAvPktHead *)a->dec.pkt;
                     memcpy(pk->data, pl + 10, nl);
-                    if (a->dec.fSend(a->dec.ctx, a->dec.pkt) == 0) {
+                    int hw_fallback = 0;
+                    int send_rc = a->dec.fSend(a->dec.ctx, a->dec.pkt);
+                    if (send_rc == 0 || send_rc == -EAGAIN) {
+                        if (a->dec.is_hw) a->dec_pkts_sent++;
+                    }
+                    if (send_rc == 0) {
                         while (a->dec.fRecv(a->dec.ctx, a->dec.frame) == 0) {
                             LvAvFrameHead *fr = (LvAvFrameHead *)a->dec.frame;
                             int dfw = fr->width, dfh = fr->height;
@@ -1665,14 +1696,28 @@ static void *lv_rx_thread(void *arg) {
                                 if (a->bgra && a->bgra_cap >= need) {
                                     if (lv_yuv_to_bgra(fr, a->dec.fPixFmtName, a->bgra) == 0) {
                                         a->fb_w = fw; a->fb_h = fh; a->fb_dirty = 1; a->frames++;
+                                        a->dec_got_frame = 1;
+                                        a->dec_fail_count = 0;
+                                    } else if (a->dec.is_hw) {
+                                        a->dec_fail_count++;
+                                        if (a->dec_fail_count >= 3) hw_fallback = 1;
                                     }
                                 }
                                 pthread_mutex_unlock(&a->fb_mu);
+                            } else if (a->dec.is_hw && dfw > 0 && dfh > 0) {
+                                a->dec_fail_count++;
+                                if (a->dec_fail_count >= 3) hw_fallback = 1;
                             }
                             if (a->dec.fFrameUnref) a->dec.fFrameUnref(a->dec.frame);
+                            if (hw_fallback) break;
                         }
+                    } else if (send_rc < 0 && send_rc != -EAGAIN && a->dec.is_hw) {
+                        a->dec_fail_count++;
+                        if (a->dec_fail_count >= 3) hw_fallback = 1;
                     }
                     if (a->dec.fPktUnref) a->dec.fPktUnref(a->dec.pkt);
+                    if (a->dec.is_hw && !a->dec_got_frame && a->dec_pkts_sent >= 20) hw_fallback = 1;
+                    if (hw_fallback) lv_h264_fallback_sw(a);
                 }
             }
         }
@@ -1727,7 +1772,10 @@ int32_t bd_viewer_run(const uint8_t *target, size_t target_len, const uint8_t *p
     LvDisplay *dpy = fOpen(NULL);
     if (!dpy) return -5;
 
-    lv_h264_open(&app.dec);
+    lv_h264_open(&app.dec, 0);
+    app.dec_fail_count = 0;
+    app.dec_got_frame = 0;
+    app.dec_pkts_sent = 0;
     pthread_mutex_init(&app.conn.ssl_mu, NULL);
     int conn_rc = lv_ws_connect(&app.conn, &app.tgt);
     if (conn_rc != 0) {
@@ -1786,6 +1834,9 @@ int32_t bd_viewer_run(const uint8_t *target, size_t target_len, const uint8_t *p
         app.has_pin = 0;
         app.has_pass = 0;
         app.need_reconnect = 0;
+        app.dec_fail_count = 0;
+        app.dec_got_frame = 0;
+        app.dec_pkts_sent = 0;
         memset(&app.gcm, 0, sizeof(app.gcm));
         memset(&app.pend_pin, 0, sizeof(app.pend_pin));
         memset(&app.pend_pass, 0, sizeof(app.pend_pass));
@@ -1853,7 +1904,7 @@ int32_t bd_viewer_run(const uint8_t *target, size_t target_len, const uint8_t *p
                 last_frames = fnow;
                 last_stat_us = now_us;
                 snprintf(title, sizeof(title), "BloodDesk — %s · %d FPS · %d ms · %s · %s (F11 Full · Ctrl+Alt+Home Grab)",
-                    app.tgt.host, fps_now, app.rtt_ms, app.dec.is_hw ? "HW" : "H264", grabbed ? "Keys: Remote" : "Keys: Local");
+                    app.tgt.host, fps_now, app.rtt_ms, __atomic_load_n(&app.dec.is_hw, __ATOMIC_RELAXED) ? "HW" : "H264", grabbed ? "Keys: Remote" : "Keys: Local");
                 lv_set_title(dpy, win, fStoreName, fChangeProp, atom_net_wm_name, atom_utf8, title);
             }
             while (fPend(dpy) > 0) {

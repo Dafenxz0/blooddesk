@@ -2706,3 +2706,56 @@ int32_t bd_shell_write(const uint8_t *src, size_t len) {
     if (!WriteFile(g_sh_in_w, src, (DWORD)(len > 65536u ? 65536u : len), &wrote, NULL)) return -1;
     return (int32_t)wrote;
 }
+
+// Polls stdin up to timeout_ms: >0 bytes read, 0 timeout/no data, -1 EOF/error.
+int32_t bd_stdin_poll_read(uint8_t *dst, size_t cap, int32_t timeout_ms) {
+    if (!dst || cap == 0) return -1;
+    if (timeout_ms < 0) timeout_ms = 0;
+    HANDLE h = GetStdHandle(STD_INPUT_HANDLE);
+    if (!h || h == INVALID_HANDLE_VALUE) return -1;
+    DWORD want = (cap > 65536u) ? 65536u : (DWORD)cap;
+    DWORD ftype = GetFileType(h);
+    if (ftype == FILE_TYPE_PIPE) {
+        ULONGLONG deadline = GetTickCount64() + (ULONGLONG)timeout_ms;
+        for (;;) {
+            DWORD avail = 0;
+            if (!PeekNamedPipe(h, NULL, 0, NULL, &avail, NULL)) return -1;
+            if (avail > 0) {
+                DWORD got = 0;
+                if (!ReadFile(h, dst, avail < want ? avail : want, &got, NULL)) return -1;
+                return got > 0 ? (int32_t)got : -1;
+            }
+            if (GetTickCount64() >= deadline) return 0;
+            Sleep(5u);
+        }
+    }
+    DWORD mode = 0;
+    if (ftype == FILE_TYPE_CHAR && GetConsoleMode(h, &mode)) {
+        ULONGLONG deadline = GetTickCount64() + (ULONGLONG)timeout_ms;
+        for (;;) {
+            ULONGLONG now = GetTickCount64();
+            DWORD rem = (now >= deadline) ? 0u : (DWORD)(deadline - now);
+            DWORD wr = WaitForSingleObject(h, rem);
+            if (wr == WAIT_TIMEOUT) return 0;
+            if (wr != WAIT_OBJECT_0) return -1;
+            DWORD nev = 0;
+            if (!GetNumberOfConsoleInputEvents(h, &nev)) return -1;
+            DWORD out = 0;
+            while (nev > 0 && out < want) {
+                INPUT_RECORD rec;
+                DWORD nread = 0;
+                if (!ReadConsoleInputA(h, &rec, 1, &nread) || nread == 0) break;
+                nev--;
+                if (rec.EventType == KEY_EVENT && rec.Event.KeyEvent.bKeyDown && rec.Event.KeyEvent.uChar.AsciiChar != 0) {
+                    char ch = rec.Event.KeyEvent.uChar.AsciiChar;
+                    dst[out++] = (ch == '\r') ? '\n' : (uint8_t)ch;
+                }
+            }
+            if (out > 0) return (int32_t)out;
+            if (GetTickCount64() >= deadline) return 0;
+        }
+    }
+    DWORD got = 0;
+    if (!ReadFile(h, dst, want, &got, NULL)) return -1;
+    return got > 0 ? (int32_t)got : -1;
+}

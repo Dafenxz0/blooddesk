@@ -2,7 +2,7 @@
 /// rendezvous/relay server, and zero-install browser viewer written in Blood.
 Package {
     name: "blooddesk"
-    version: "3.5.0"
+    version: "3.5.1"
     entry: "blooddesk.main"
     src: "src"
     deps: [
@@ -72,6 +72,7 @@ Package {
             "bd_shell_read",
             "bd_shell_write",
             "bd_shell_close",
+            "bd_stdin_poll_read",
         ]
         windows: Link {
             c_sources: ["native/platform_win32.c", "native/bd_jpeg.c", "native/h264_win32.c", "native/audio_win32.c", "native/gui_win32.c", "native/viewer_win32.c"]

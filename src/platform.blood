@@ -161,6 +161,7 @@ extern service NativeHost {
     fn shell_read(@ptr mut dst: [u8], dst_cap: u64) -> i32 = "bd_shell_read"
     fn shell_write(@ptr src: [u8], len: u64) -> i32 = "bd_shell_write"
     fn shell_close() = "bd_shell_close"
+    fn stdin_poll_read(@ptr mut dst: [u8], cap: u64, timeout_ms: i32) -> i32 = "bd_stdin_poll_read"
 }
 
 /// Typed-effect platform capability for screen capture, input injection, and clipboard sync.
@@ -247,6 +248,7 @@ pub service DeskPlatform {
     fn shell_read(mut dst: Vec<u8>) -> i32
     fn shell_write(data: [u8]) -> i32
     fn shell_close()
+    fn stdin_poll_read(mut dst: Vec<u8>, timeout_ms: i32) -> i32
 }
 
 /// Production OS-backed platform layer (Windows GDI/DIB + SendInput + Clipboard).
@@ -629,6 +631,12 @@ pub layer DeskPlatform.Live: DeskPlatform needs { NativeHost } {
 
     fn shell_close() {
         NativeHost.shell_close()
+    }
+
+    fn stdin_poll_read(mut dst: Vec<u8>, timeout_ms: i32) -> i32 {
+        let cap: u64 = 4096
+        if dst.len() < cap { dst.resize_u8(cap, 0) }
+        NativeHost.stdin_poll_read(mut dst.items.slice_mut(0, cap), cap, timeout_ms)
     }
 
     fn file_list() -> str {

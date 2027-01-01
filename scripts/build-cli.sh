@@ -2,7 +2,7 @@
 # Builds the ultra-lightweight standalone BloodDesk CLI edition on Linux (no X11 GUI or viewer).
 set -euo pipefail
 
-OUT="${1:-blooddesk-cli-linux-x86_64}"
+OUT="${1:-blooddesk-cli-linux-$(uname -m)}"
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
 case "$OUT" in
   /*) OUT_ABS="$OUT" ;;

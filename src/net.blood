@@ -2926,6 +2926,7 @@ priv fn serve_ws_session(
                                                 // Native viewers drop a silent connection after 10 s: repeat ApprovalPending while the dialog is open.
                                                 let answer = blooddesk.platform.DeskPlatform.ask_approval("BloodDesk viewer")
                                                 while answer < 0 {
+                                                    last_rx_ns = std.perf.now_ns()
                                                     if !send_ws_bdk_checked(mut client, .ApprovalPending, 0, ctrl_seq, std.bytes.of_str("waiting").view_of(), mut bdk_frame, mut ws_out) {
                                                         blooddesk.platform.DeskPlatform.ask_approval_cancel()
                                                         break
@@ -2943,6 +2944,7 @@ priv fn serve_ws_session(
                                                     break
                                                 }
                                                 now_auth = std.perf.now_ns()
+                                                last_rx_ns = now_auth
                                             }
                                             let next_sess = match try sess.step(.SubmitValidAuth { full_control: !hctx.view_only }) {
                                                 .Ok(ns) => ns
@@ -3026,8 +3028,9 @@ priv fn serve_ws_session(
                                             h264_since_key = 0
                                             force_keyframe_opt(mut enc_opt)
                                             force_keyframe_opt(mut enc_half_opt)
+                                            let auth_mode = format_auth_mode(hctx.view_only, allow_keyboard, allow_clipboard, allow_files, allow_shell, allow_takeover)
                                             let _logged: bool = try {
-                                                std.sys.Stdio.write_out(std.bytes.of_str("[blooddesk] Viewer authenticated (full control, h264=$h264_active, e2ee=${e2ee_flag == 1}, tls=${client.is_tls})\n").view_of())?
+                                                std.sys.Stdio.write_out(std.bytes.of_str("[blooddesk] Viewer authenticated ($auth_mode, h264=$h264_active, e2ee=${e2ee_flag == 1}, tls=${client.is_tls})\n").view_of())?
                                                 true
                                             } catch {
                                                 std.sys.IoError { .. } => false
@@ -3544,6 +3547,7 @@ priv fn serve_ws_session(
                             }
                             while answer < 0 {
                                 // Keep both the waiting viewer and the current one connected while the dialog is open.
+                                last_rx_ns = std.perf.now_ns()
                                 let _ = send_ws_session_pkt(mut client, mut e2ee_ch, e2ee_aad.view_of(), .Pong, 0, ctrl_seq, [], mut bdk_frame, mut enc_tmp, mut ws_out)
                                 ctrl_seq += 1
                                 if !send_ws_bdk_checked(mut new_conn, .ApprovalPending, 0, 2, std.bytes.of_str("waiting").view_of(), mut bdk_frame, mut ws_out) {
@@ -3553,6 +3557,7 @@ priv fn serve_ws_session(
                                 answer = blooddesk.platform.DeskPlatform.ask_approval("BloodDesk takeover viewer")
                             }
                             if answer != 1 {
+                                last_rx_ns = std.perf.now_ns()
                                 let _ = send_ws_bdk_checked(mut new_conn, .AuthReject, 0, 2, std.bytes.of_str("denied").view_of(), mut bdk_frame, mut ws_out)
                                 new_conn.close()
                                 takeover = .None
@@ -3829,7 +3834,7 @@ priv fn serve_ws_session(
             let t0 = std.perf.now_ns()
             if h264_active && quality != 0 {
                 // Fast 1-pass direct DXGI BGRA -> NV12 -> GPU H.264 (long GOP + instant KEY_REQ/PLI recovery eliminates periodic IDR spikes!).
-                let key_int: u32 = 600
+                let key_int: u32 = 180
                 let want_key = force_h264_key || h264_since_key >= key_int
                 let (n1, f1) = blooddesk.platform.DeskPlatform.h264_capture_and_encode(
                     want_key,
@@ -4727,77 +4732,98 @@ pub fn run_shell_client(
         return 1
     }
 
-    // Drain initial shell prompt for 300 ms, then forward stdin lines and print shell stdout chunks.
-    let rdr = std.io.StdinLineReader.new(std.io.Options.bounded(16_384))
-    let first_turn = true
+    // Poll socket and stdin concurrently so slow commands stay alive and piped stdin drains output after EOF.
+    let in_buf: Vec<u8> = []
+    let stdin_eof = false
+    let next_ping_ns = std.perf.now_ns() + 5_000_000_000
     while !closed {
-        let wait_end = std.perf.now_ns() + 300_000_000
-        while !closed && std.perf.now_ns() < wait_end {
+        let progressed = false
+        loop {
             tmp.clear()
             match try std.sys.Net.recv_upto(fd, mut tmp, 16_384) {
                 .Ok(0) => { closed = true; break }
-                .Ok(_) => {
+                .Ok(n) => {
                     ws_buf.push_bytes(tmp.view_of())
-                    wait_end = std.perf.now_ns() + 120_000_000
+                    progressed = true
+                    if n < 16_384 { break }
                 }
                 .Err(err) => {
-                    if err.kind is .WouldBlock {
-                        std.sys.Clock.sleep(std.time.Duration { ns: 5_000_000 })
-                    } else {
-                        closed = true
-                        break
-                    }
+                    if err.kind is .WouldBlock { break }
+                    closed = true
+                    break
                 }
             }
-            while ws_buf.len() >= ws_off + 2 {
-                let parsed = try blooddesk.web.ws_decode_frame(ws_buf.view_of()[ws_off..ws_buf.len()], 1_048_576)
-                match move parsed {
-                    .Ok(fr) => {
-                        ws_off += fr.consumed
-                        if fr.opcode == blooddesk.web.OP_CLOSE { closed = true; break }
-                        if fr.opcode == blooddesk.web.OP_BINARY {
-                            if (try blooddesk.proto.decode_frame_view(fr.payload.view_of())) is .Ok((hdr, pl)) {
-                                if hdr.kind is .ShellData {
-                                    let _w: bool = try { std.sys.Stdio.write_out(pl)?; true } catch { std.sys.IoError { .. } => false }
-                                } else if hdr.kind is .ShellClose {
-                                    closed = true
-                                    break
-                                } else if hdr.kind is .Ping {
-                                    let _ = send_ws_client_bdk(fd, .Pong, 0, seq, pl, mask, mut bdk, mut ws)
-                                    seq += 1
-                                }
+        }
+        while !closed && ws_buf.len() >= ws_off + 2 {
+            let parsed = try blooddesk.web.ws_decode_frame(ws_buf.view_of()[ws_off..ws_buf.len()], 1_048_576)
+            match move parsed {
+                .Ok(fr) => {
+                    ws_off += fr.consumed
+                    if fr.opcode == blooddesk.web.OP_CLOSE { closed = true; break }
+                    if fr.opcode == blooddesk.web.OP_BINARY {
+                        if (try blooddesk.proto.decode_frame_view(fr.payload.view_of())) is .Ok((hdr, pl)) {
+                            if hdr.kind is .ShellData {
+                                let _w: bool = try { std.sys.Stdio.write_out(pl)?; true } catch { std.sys.IoError { .. } => false }
+                            } else if hdr.kind is .ShellClose {
+                                closed = true
+                                break
+                            } else if hdr.kind is .Ping {
+                                let _ = send_ws_client_bdk(fd, .Pong, 0, seq, pl, mask, mut bdk, mut ws)
+                                seq += 1
                             }
                         }
                     }
-                    .Err(blooddesk.web.WebError.Truncated) => { break }
-                    .Err(_) => { closed = true; break }
                 }
+                .Err(blooddesk.web.WebError.Truncated) => { break }
+                .Err(_) => { closed = true; break }
             }
-            if ws_off >= ws_buf.len() { ws_buf.clear(); ws_off = 0 }
         }
+        if ws_off >= ws_buf.len() { ws_buf.clear(); ws_off = 0 }
         if closed { break }
-        if first_turn { first_turn = false }
-        let line_opt = rdr.next_line() catch {
-            std.io.TooLong { .. } => .None
-            std.sys.IoError { .. } => { closed = true; .None }
-            std.Malformed { .. } => .None
+        // Keep the host's 15 s idle watchdog satisfied while waiting on silent/long-running commands.
+        let now_sh = std.perf.now_ns()
+        if now_sh >= next_ping_ns {
+            if !send_ws_client_bdk(fd, .Ping, 0, seq, [], mask, mut bdk, mut ws) {
+                closed = true
+                break
+            }
+            seq += 1
+            next_ping_ns = now_sh + 5_000_000_000
         }
-        match line_opt {
-            .Some(line) => {
-                let payload = "$line\n"
-                if !send_ws_client_bdk(fd, .ShellData, 0, seq, std.bytes.of_str(payload).view_of(), mask, mut bdk, mut ws) {
+        if !stdin_eof {
+            let sn = blooddesk.platform.DeskPlatform.stdin_poll_read(mut in_buf, 50)
+            if sn > 0 {
+                if !send_ws_client_bdk(fd, .ShellData, 0, seq, in_buf.view_of()[0..sn.to_u64()], mask, mut bdk, mut ws) {
                     closed = true
                     break
                 }
                 seq += 1
+                progressed = true
+            } else if sn < 0 {
+                stdin_eof = true
             }
-            .None => {
-                let _ = send_ws_client_bdk(fd, .ShellClose, 0, seq, [], mask, mut bdk, mut ws)
-                break
-            }
+        } else if !progressed {
+            std.sys.Clock.sleep(std.time.Duration { ns: 10_000_000 })
         }
     }
     0
+}
+
+pub fn format_auth_mode(
+    view_only: bool,
+    allow_kbd: bool,
+    allow_clip: bool,
+    allow_files: bool,
+    allow_shell: bool,
+    allow_takeover: bool,
+) -> str {
+    if view_only {
+        "view-only"
+    } else if allow_kbd && allow_clip && allow_files && allow_shell && allow_takeover {
+        "full control"
+    } else {
+        "restricted: kbd=$allow_kbd clip=$allow_clip files=$allow_files shell=$allow_shell takeover=$allow_takeover"
+    }
 }
 
 priv fn send_ws_bdk_checked(
