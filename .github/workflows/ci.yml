@@ -78,6 +78,10 @@ jobs:
           ./blooddesk-cli.exe status --json
           ./blooddesk.exe info
           ./blooddesk.exe bench
+          clang -O2 scripts/test_viewer_monitor.c -luser32 -lgdi32 -ld3d11 -ldxgi -lwinmm -ldxguid -lmfplat -lmfuuid -lole32 -loleaut32 -lstrmiids -ldwmapi -lshell32 -lws2_32 -ladvapi32 -lbcrypt -lwinhttp -o test_viewer_monitor.exe
+          if ($LASTEXITCODE -ne 0) { throw "test_viewer_monitor build failed ($LASTEXITCODE)" }
+          ./test_viewer_monitor.exe
+          if ($LASTEXITCODE -ne 0) { throw "test_viewer_monitor failed ($LASTEXITCODE)" }
           $tmpH = Join-Path $env:TEMP ("bdk-nofollow-" + [guid]::NewGuid().ToString("N"))
           New-Item -ItemType Directory -Path $tmpH | Out-Null
           clang -O2 -D_CRT_SECURE_NO_WARNINGS scripts/test_file_nofollow.c native/platform_win32.c -luser32 -lgdi32 -ld3d11 -ldxgi -ldxguid -lws2_32 -lbcrypt -lwinmm -ladvapi32 -lole32 -lshell32 -lwtsapi32 -lwinhttp -o (Join-Path $tmpH "t.exe")

@@ -121,6 +121,7 @@ enum {
 #define WM_BD_HIDE_OVERLAY (WM_USER + 44)
 #define WM_BD_LL_KEY       (WM_USER + 45)
 #define WM_BD_TOGGLE_GRAB  (WM_USER + 46)
+#define WM_BD_MONITOR_INFO (WM_USER + 47)
 #define ID_TIMER_VIEW      4101
 #define AUD_RING_SLOTS     10
 #define AUD_MAX_SAMPLES    2048
@@ -1355,8 +1356,8 @@ typedef struct {
     volatile LONG grab_keys;
     volatile LONG fullscreen;
     volatile LONG quality; // 1=HD, 2=4G
-    volatile LONG mon_count;
-    volatile LONG mon_active;
+    uint8_t mon_count, mon_active; // UI thread, last confirmed MonitorInfo
+    int mon_menu_open;
     volatile LONG audio_on;
     volatile LONG connecting;
     volatile LONG disconnected;
@@ -2910,7 +2911,8 @@ opened_enc:
             vw_close_http_handles();
             break;
         case BD_KIND_MONITOR_INFO:
-            if (plen >= 2) { g_vw.mon_count = pl[0]; g_vw.mon_active = pl[1]; }
+            if (plen >= 2 && pl[1] < pl[0] && g_vw.hwnd)
+                PostMessageW(g_vw.hwnd, WM_BD_MONITOR_INFO, pl[0], pl[1]);
             break;
         case BD_KIND_AUDIO_FRAME:
             vw_audio_handle_frame(pl, plen);
@@ -3287,7 +3289,37 @@ static void vw_flush_mouse_move(void) {
     if (g_vw.mmove_dirty) vw_send_mouse_pos(g_vw.pend_mx, g_vw.pend_my);
 }
 
-static const int HUD_BTN_W[7] = { 48, 38, 38, 44, 46, 48, 32 };
+enum { HUD_MON = 3, HUD_ARROW_W = 24 };
+static const int HUD_BTN_W[7] = { 48, 38, 38, 112, 46, 48, 32 };
+
+static void vw_switch_monitor(HWND hwnd, int arrow, int left, int bottom) {
+    int count = g_vw.mon_count;
+    if (!g_vw.authed || count < 2) return;
+    uint8_t target = 255; // Cycle, as before. Only MonitorInfo changes the selection.
+    if (arrow) {
+        HMENU menu = CreatePopupMenu();
+        if (!menu) return;
+        for (int i = 0; i < count; ++i) {
+            wchar_t label[24];
+            _snwprintf(label, 24, L"Monitor %d", i + 1);
+            if (!AppendMenuW(menu, MF_STRING | (i == g_vw.mon_active ? MF_CHECKED : 0), i + 1, label)) {
+                DestroyMenu(menu);
+                return;
+            }
+        }
+        POINT pt = { left, bottom };
+        ClientToScreen(hwnd, &pt);
+        g_vw.mon_menu_open = 1;
+        int id = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY, pt.x, pt.y, 0, hwnd, NULL);
+        g_vw.mon_menu_open = 0;
+        DestroyMenu(menu);
+        g_vw.hud_hide_us = qpc_now_us() + 1800000ULL;
+        if (!g_vw.authed || count != g_vw.mon_count || id < 1 || id > count) return;
+        if (id - 1 == g_vw.mon_active) return;
+        target = (uint8_t)(id - 1);
+    }
+    vw_send_bdk(BD_KIND_SWITCH_MONITOR, 0, &target, 1);
+}
 
 // Slim auto-hiding 32px Obsidian Darkroom HUD overlay at top edge
 static LRESULT CALLBACK hud_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -3335,12 +3367,18 @@ static LRESULT CALLBACK hud_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 g_vw.vid.gpu_ready ? L"D3D11" : L"SW", sec_lbl);
         }
         SetTextColor(hdc, RGB(238, 240, 245));
-        RECT tr = {28, 0, rc.right - 350, rc.bottom};
-        DrawTextW(hdc, info, -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        RECT tr = {28, 0, rc.right - 10, rc.bottom};
+        for (int i = 0; i < 7; ++i) tr.right -= HUD_BTN_W[i] + 6;
+        if (tr.right > tr.left)
+            DrawTextW(hdc, info, -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 
         // Right-aligned compact tactile pills: [Audio] [HD] [4G] [Mon] [Full] [Grab] [×]
+        wchar_t mon[24] = L"Mon";
+        if (g_vw.mon_count)
+            _snwprintf(mon, 24, g_vw.mon_count > 99 ? L"%d/%d" : L"Mon %d/%d",
+                g_vw.mon_active + 1, g_vw.mon_count);
         const wchar_t *labels[7] = {
-            L"Audio", L"HD", L"4G", L"Mon",
+            L"Audio", L"HD", L"4G", mon,
             g_vw.fullscreen ? L"Win" : L"Full",
             g_vw.grab_keys ? L"Grab" : L"Free",
             L"×"
@@ -3360,6 +3398,18 @@ static LRESULT CALLBACK hud_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             FillRect(hdc, &br_rc, br);
             DeleteObject(br);
             SetTextColor(hdc, RGB(245, 246, 250));
+            if (i == HUD_MON) {
+                if (g_vw.mon_count > 1) {
+                    br_rc.right -= HUD_ARROW_W;
+                    RECT arrow = { br_rc.right, br_rc.top, br_rc.right + HUD_ARROW_W, br_rc.bottom };
+                    SetDCBrushColor(hdc, RGB(65, 68, 80));
+                    RECT divider = { arrow.left, arrow.top + 3, arrow.left + 1, arrow.bottom - 3 };
+                    FillRect(hdc, &divider, (HBRUSH)GetStockObject(DC_BRUSH));
+                    DrawTextW(hdc, L"\x25BE", -1, &arrow, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                } else {
+                    SetTextColor(hdc, RGB(156, 160, 174));
+                }
+            }
             DrawTextW(hdc, labels[i], -1, &br_rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
             x -= 6;
         }
@@ -3377,7 +3427,10 @@ static LRESULT CALLBACK hud_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 if (i == 0) vw_toggle_audio();
                 else if (i == 1) vw_set_quality(1);
                 else if (i == 2) vw_set_quality(2);
-                else if (i == 3) { uint8_t m = 255; vw_send_bdk(BD_KIND_SWITCH_MONITOR, 0, &m, 1); }
+                else if (i == HUD_MON) {
+                    int arrow = mx >= x + HUD_BTN_W[i] - HUD_ARROW_W;
+                    vw_switch_monitor(hwnd, arrow, x, rc.bottom);
+                }
                 else if (i == 4) vw_toggle_fullscreen();
                 else if (i == 5) {
                     g_vw.grab_keys = !g_vw.grab_keys;
@@ -3679,6 +3732,14 @@ static LRESULT CALLBACK viewer_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
             vw_send_key(vk, down);
             return 0;
         }
+        case WM_BD_MONITOR_INFO:
+            if (g_vw.mon_count != wp || g_vw.mon_active != lp) {
+                if (g_vw.mon_menu_open) EndMenu();
+                g_vw.mon_count = (uint8_t)wp;
+                g_vw.mon_active = (uint8_t)lp;
+                if (g_vw.hud_hwnd) InvalidateRect(g_vw.hud_hwnd, NULL, FALSE);
+            }
+            return 0;
         case WM_BD_HUD_UPDATE:
             vw_update_title();
             return 0;
@@ -3687,6 +3748,8 @@ static LRESULT CALLBACK viewer_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
             InvalidateRect(hwnd, NULL, FALSE);
             return 0;
         case WM_BD_DISCONNECTED:
+            if (g_vw.mon_menu_open) EndMenu();
+            g_vw.mon_count = g_vw.mon_active = 0;
             vw_release_held_keys();
             vw_release_held_buttons(1);
             vw_audio_close();
@@ -3698,7 +3761,7 @@ static LRESULT CALLBACK viewer_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
                 uint64_t now = qpc_now_us();
                 if (g_vw.authed) vw_flush_mouse_move();
                 if (g_vw.authed && now - g_vw.last_ping_us >= 1000000ULL) vw_send_ping();
-                if (g_vw.hud_visible && g_vw.hud_hwnd && g_vw.frames_total > 0 && now > g_vw.hud_hide_us) {
+                if (g_vw.hud_visible && !g_vw.mon_menu_open && g_vw.hud_hwnd && g_vw.frames_total > 0 && now > g_vw.hud_hide_us) {
                     g_vw.hud_visible = 0;
                     ShowWindow(g_vw.hud_hwnd, SW_HIDE);
                 }
@@ -3766,7 +3829,6 @@ int32_t bd_viewer_run(const uint8_t *target, size_t target_len, const uint8_t *p
     g_vw.grab_keys = 1;
     g_vw.quality = 1;
     g_vw.tx_pkt_seq = 1;
-    g_vw.mon_count = 1;
     {
         char init_st[192];
         snprintf(init_st, sizeof(init_st), "Connecting to %s:%u...", g_vw.tgt.host, (unsigned)g_vw.tgt.port);

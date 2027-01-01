@@ -124,6 +124,10 @@ Standard WebRTC remote desktops rely on **RFC 4588 `RTX` (NACK retransmissions)*
 # Connect PC-to-PC with the native <1 ms GPU viewer (F11 fullscreen, global Alt+Tab/Win)
 ./blooddesk view <code|url|host:21118> --pin 482917
 
+# Windows viewer: move the pointer to the top edge to reveal the toolbar.
+# Click Mon 1/3 to cycle or its arrow to pick a monitor. The number changes
+# when the host confirms the switch. Mon 1/1 is disabled.
+
 # Start headless 60/120 FPS host (auto HTTP + TLS 1.3 HTTPS/WSS on port 21118; granular access limits & relay)
 ./blooddesk host --fps 60 --hdr --password "YourPermanentPassword"
 ./blooddesk host --fps 60 --view-only --no-takeover --relay your-vps:21116
