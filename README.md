@@ -172,6 +172,18 @@ powershell -ExecutionPolicy Bypass -File android/build.ps1
 
 <br/>
 
+## Star History
+
+<a href="https://www.star-history.com/?repos=Dafenxz0%2Fblooddesk&type=date&legend=bottom-right">
+ <picture>
+   <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/chart?repos=dafenxz0/blooddesk&type=date&theme=dark&legend=bottom-right" />
+   <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/chart?repos=dafenxz0/blooddesk&type=date&legend=bottom-right" />
+   <img alt="Star History Chart" src="https://api.star-history.com/chart?repos=dafenxz0/blooddesk&type=date&legend=bottom-right" />
+ </picture>
+</a>
+
+<br/>
+
 <p align="center">
   <sub>All release binaries are built directly by SHA-pinned GitHub Actions CI on pinned Blood `0.0.28` with published <code>SHA256SUMS</code> (`88/88` Blood tests + cross-platform symlink/reparse regression tests + Linux Xvfb GUI smoke test + standalone CLI smoke test + Android `BdkSelfTest`; Linux binaries target `glibc >= 2.35` / Ubuntu 22.04+ / Debian 12+). Blood is early pre-alpha with unaudited crypto — review <a href="SECURITY.md">SECURITY.md</a> and use over trusted networks or with strong unattended passwords. MIT © <a href="https://github.com/Dafenxz0">Dafenxz0</a> · QR decode via Apache-2.0 <a href="https://github.com/zxing/zxing">ZXing Core</a> · SIMD tile patterns &amp; cross-platform clipboard hardening adapted from MIT <a href="https://github.com/blooddownunder/vein">vein</a> (Copyright © 2026 Upcastr).</sub>
 </p>
