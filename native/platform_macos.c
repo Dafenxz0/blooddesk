@@ -193,6 +193,7 @@ static pCMBlockBufferGetDataPointer g_CMBlockPtr;
 static pCMVideoFormatDescriptionGetH264ParameterSetAtIndex g_CMH264PS;
 static pCMVideoFormatDescriptionGetHEVCParameterSetAtIndex g_CMHEVCPS;
 static CFStringRef g_kVTPropAvgBitRate;
+static CFStringRef g_kVTForceKeyFrame;
 
 static int load_apple_frameworks(void) {
     if (g_mac_loaded) return 1;
@@ -285,6 +286,8 @@ static int load_apple_frameworks(void) {
         g_CMHEVCPS = (pCMVideoFormatDescriptionGetHEVCParameterSetAtIndex)dlsym(cm, "CMVideoFormatDescriptionGetHEVCParameterSetAtIndex");
         CFStringRef *pBR = (CFStringRef *)dlsym(vt, "kVTCompressionPropertyKey_AverageBitRate");
         if (pBR) g_kVTPropAvgBitRate = *pBR;
+        CFStringRef *pFK = (CFStringRef *)dlsym(vt, "kVTEncodeFrameOptionKey_ForceKeyFrame");
+        if (pFK) g_kVTForceKeyFrame = *pFK;
     }
     return 1;
 }
@@ -1974,12 +1977,10 @@ static void vt_update_bitrate(uint32_t bitrate_bps) {
 // (Smooth half-res, >4K screens) is scaled by VideoToolbox's own pixel transfer on the GPU.
 static int32_t vt_encode_pixbuf(CVPixelBufferRef pb, int32_t force_key, uint8_t *out_buf, size_t out_cap, uint32_t *out_flags) {
     CFMutableDictionaryRef fprops = NULL;
-    if (force_key && g_CFDictionaryCreateMutable && g_CFStringCreateWithCString && g_kCFBooleanTrue &&
+    if (force_key && g_kVTForceKeyFrame && g_CFDictionaryCreateMutable && g_CFDictionarySetValue && g_kCFBooleanTrue &&
         g_kCFTypeDictionaryKeyCallBacks && g_kCFTypeDictionaryValueCallBacks) {
         fprops = g_CFDictionaryCreateMutable(NULL, 1, g_kCFTypeDictionaryKeyCallBacks, g_kCFTypeDictionaryValueCallBacks);
-        CFStringRef kFK = g_CFStringCreateWithCString(NULL, "ForceKeyFrame", 0x08000100u);
-        if (fprops && kFK && g_CFDictionarySetValue) g_CFDictionarySetValue(fprops, kFK, g_kCFBooleanTrue);
-        if (kFK) g_CFRelease(kFK);
+        if (fprops) g_CFDictionarySetValue(fprops, g_kVTForceKeyFrame, g_kCFBooleanTrue);
     }
 
     pthread_mutex_lock(&g_vt_mu);
