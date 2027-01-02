@@ -973,6 +973,7 @@ static int mac_display_pixel_size(CGDirectDisplayID d, uint32_t *out_w, uint32_t
 // the RGBA path does one BGRA->RGBA swizzle. CGDisplayCreateImage stays as the fallback on macOS 12-13,
 // without Screen Recording permission, in builds without -fblocks, or with BLOODDESK_MAC_CAPTURE=cg.
 static uint32_t g_sck_fps = 60u;
+static int g_sck_direct_miss = 0; // Capture thread only, consumed by the next RGBA fallback.
 
 static double sck_now(void) {
     struct timespec ts;
@@ -1010,6 +1011,7 @@ typedef void (^SckContentBlock)(MacId content, MacId error);
 typedef void (^SckErrorBlock)(MacId error);
 
 enum { SCK_OFF = 0, SCK_STARTING, SCK_RUNNING, SCK_FAILED, SCK_USER_STOPPED };
+enum { SCK_BGRA = 0x42475241u, SCK_420V = 0x34323076u };
 
 static struct {
     int tried, ok;
@@ -1023,6 +1025,7 @@ static struct {
     pCMSampleBufferGetAudioBufferListWithRetainedBlockBuffer sb_aud_bl;
     pCMAudioFormatDescriptionGetStreamBasicDescription fmt_asbd;
     pCVPixelBufferGetSize pb_w, pb_h;
+    uint32_t (*pb_format)(CVPixelBufferRef);
     pCFDictionaryGetValue dict_get;
     pCFNumberGetValue num_get;
     pCFRetain retain;
@@ -1035,6 +1038,7 @@ static struct {
 
 static pthread_mutex_t g_sck_mu = PTHREAD_MUTEX_INITIALIZER;
 static int g_sck_state = SCK_OFF;
+static int g_sck_nv12 = 0;
 static int g_sck_has_audio = 0;
 static int g_aud_sck_want = 0;
 static MacId g_sck_stream = NULL;
@@ -1286,6 +1290,7 @@ static int sck_load(void) {
     g_sck.fmt_asbd = (pCMAudioFormatDescriptionGetStreamBasicDescription)dlsym(cm, "CMAudioFormatDescriptionGetStreamBasicDescription");
     g_sck.pb_w = (pCVPixelBufferGetSize)dlsym(cv, "CVPixelBufferGetWidth");
     g_sck.pb_h = (pCVPixelBufferGetSize)dlsym(cv, "CVPixelBufferGetHeight");
+    g_sck.pb_format = (uint32_t (*)(CVPixelBufferRef))dlsym(cv, "CVPixelBufferGetPixelFormatType");
     g_sck.dict_get = (pCFDictionaryGetValue)dlsym(cf, "CFDictionaryGetValue");
     g_sck.num_get = (pCFNumberGetValue)dlsym(cf, "CFNumberGetValue");
     g_sck.retain = (pCFRetain)dlsym(cf, "CFRetain");
@@ -1295,7 +1300,7 @@ static int sck_load(void) {
     g_sck.k_status = ks ? *ks : NULL;
     g_sck.k_srgb = kc ? *kc : NULL;
     if (!g_sck.cls || !g_sck.sel || !g_sck.send || !alloc_pair || !reg_pair || !add_method || !g_sck.sb_image ||
-        !g_sck.sb_attach || !g_sck.pb_w || !g_sck.pb_h || !g_sck.dict_get || !g_sck.num_get || !g_sck.retain ||
+        !g_sck.sb_attach || !g_sck.pb_w || !g_sck.pb_h || !g_sck.pb_format || !g_sck.dict_get || !g_sck.num_get || !g_sck.retain ||
         !g_sck.k_status || !g_sck.cls("SCStream") || !g_sck.cls("SCShareableContent")) return 0;
     MacId oc = alloc_pair(g_sck.cls("NSObject"), "BloodDeskSCKOutput", 0);
     if (oc) {
@@ -1331,7 +1336,7 @@ static void sck_fail(uint64_t gen, const char *what, MacId err) {
     if (ours) sck_log_error(what, err);
 }
 
-static void sck_on_content(uint64_t gen, CGDirectDisplayID d, uint32_t w, uint32_t h, uint32_t fps, MacId content, MacId err) {
+static void sck_on_content(uint64_t gen, CGDirectDisplayID d, uint32_t w, uint32_t h, uint32_t fps, uint32_t format, MacId content, MacId err) {
     typedef MacId (*m0)(MacId, MacId);
     void *snd = g_sck.send;
     void *pool = g_sck.pool_push ? g_sck.pool_push() : NULL;
@@ -1352,7 +1357,7 @@ static void sck_on_content(uint64_t gen, CGDirectDisplayID d, uint32_t w, uint32
     MacId cfg = ((m0)snd)(g_sck.cls("SCStreamConfiguration"), g_sck.sel("new"));
     ((void (*)(MacId, MacId, size_t))snd)(cfg, g_sck.sel("setWidth:"), (size_t)w);
     ((void (*)(MacId, MacId, size_t))snd)(cfg, g_sck.sel("setHeight:"), (size_t)h);
-    ((void (*)(MacId, MacId, uint32_t))snd)(cfg, g_sck.sel("setPixelFormat:"), 0x42475241u /* 'BGRA' */);
+    ((void (*)(MacId, MacId, uint32_t))snd)(cfg, g_sck.sel("setPixelFormat:"), format);
     CMTime iv = { 1, (int32_t)fps, 1 /* kCMTimeFlags_Valid */, 0 };
     ((void (*)(MacId, MacId, CMTime))snd)(cfg, g_sck.sel("setMinimumFrameInterval:"), iv);
     ((void (*)(MacId, MacId, long))snd)(cfg, g_sck.sel("setQueueDepth:"), 4L);
@@ -1424,6 +1429,7 @@ static void sck_on_content(uint64_t gen, CGDirectDisplayID d, uint32_t w, uint32
     }
     SckErrorBlock started = ^(MacId e) {
         int drop = 0;
+        CVPixelBufferRef old = NULL;
         pthread_mutex_lock(&g_sck_mu);
         if (gen == g_sck_gen && g_sck_stream == stream) {
             if (!e) {
@@ -1432,6 +1438,8 @@ static void sck_on_content(uint64_t gen, CGDirectDisplayID d, uint32_t w, uint32
             } else {
                 drop = 1;
                 g_sck_stream = NULL;
+                old = g_sck_frame;
+                g_sck_frame = NULL;
                 g_sck_gen++;
                 g_sck_state = SCK_FAILED;
                 g_sck_fails++;
@@ -1445,6 +1453,7 @@ static void sck_on_content(uint64_t gen, CGDirectDisplayID d, uint32_t w, uint32
             fflush(stderr);
         }
         if (drop) {
+            if (old) g_CFRelease(old);
             sck_log_error("cannot start capture", e);
             g_CFRelease(stream);
         }
@@ -1501,7 +1510,7 @@ static void sck_shutdown(void) {
 
 // Returns the newest frame (retained; caller releases) when it matches w x h on display d.
 // NULL means "use CoreGraphics for this frame" unless *paused is set (user pressed Stop).
-static CVPixelBufferRef sck_acquire(CGDirectDisplayID d, uint32_t w, uint32_t h, uint64_t *seq, int *paused) {
+static CVPixelBufferRef sck_acquire(CGDirectDisplayID d, uint32_t w, uint32_t h, int nv12, uint64_t *seq, int *paused) {
     *paused = 0;
     *seq = 0;
     if (d == 0 || !sck_load()) return NULL;
@@ -1528,8 +1537,9 @@ static CVPixelBufferRef sck_acquire(CGDirectDisplayID d, uint32_t w, uint32_t h,
         pthread_mutex_unlock(&g_sck_mu);
         return NULL;
     }
-    // Monitor switch or resolution change: restart on the new display/size right away.
-    if ((g_sck_state == SCK_STARTING || g_sck_state == SCK_RUNNING) && (d != g_sck_display || w != g_sck_w || h != g_sck_h)) {
+    // VideoToolbox also accepts BGRA. Keep a working BGRA stream, but never feed NV12 to RAW/JPEG.
+    if ((g_sck_state == SCK_STARTING || g_sck_state == SCK_RUNNING) &&
+        (d != g_sck_display || w != g_sck_w || h != g_sck_h || (g_sck_nv12 && !nv12))) {
         stop_s = sck_detach_locked(&old);
         g_sck_fails = 0;
     }
@@ -1540,6 +1550,8 @@ static CVPixelBufferRef sck_acquire(CGDirectDisplayID d, uint32_t w, uint32_t h,
             g_sck_retry_at = now + 30.0;
         } else {
             start = 1;
+            if (g_sck_state == SCK_FAILED) nv12 = 0;
+            g_sck_nv12 = nv12;
             gen = ++g_sck_gen;
             g_sck_state = SCK_STARTING;
             g_sck_display = d;
@@ -1556,7 +1568,8 @@ static CVPixelBufferRef sck_acquire(CGDirectDisplayID d, uint32_t w, uint32_t h,
     if (old) g_CFRelease(old);
     sck_release_later(stop_s);
     if (start) {
-        SckContentBlock got = ^(MacId content, MacId err) { sck_on_content(gen, d, w, h, fps, content, err); };
+        uint32_t format = nv12 ? SCK_420V : SCK_BGRA;
+        SckContentBlock got = ^(MacId content, MacId err) { sck_on_content(gen, d, w, h, fps, format, content, err); };
         ((void (*)(MacId, MacId, signed char, signed char, SckContentBlock))g_sck.send)(
             g_sck.cls("SCShareableContent"), g_sck.sel("getShareableContentExcludingDesktopWindows:onScreenWindowsOnly:completionHandler:"),
             (signed char)0, (signed char)1, got);
@@ -1565,15 +1578,15 @@ static CVPixelBufferRef sck_acquire(CGDirectDisplayID d, uint32_t w, uint32_t h,
 }
 
 // BGRA CVPixelBuffer -> tightly packed RGBA (alpha forced opaque). vImage uses NEON/SSE when present.
-static void sck_copy_rgba(CVPixelBufferRef pb, uint8_t *dst, uint32_t w, uint32_t h) {
+static int sck_copy_rgba(CVPixelBufferRef pb, uint8_t *dst, uint32_t w, uint32_t h) {
     const uint8_t *src = (const uint8_t *)g_CVPBBase(pb);
     size_t bpr = g_CVPBStride(pb);
-    if (!src || bpr < (size_t)w * 4u) { memset(dst, 0, (size_t)w * h * 4u); return; }
+    if (!src || bpr < (size_t)w * 4u) return 0;
     static const uint8_t map[4] = { 2, 1, 0, 3 };
     if (g_sck.permute) {
         SckVImageBuffer s = { (void *)src, h, w, bpr };
         SckVImageBuffer o = { dst, h, w, (size_t)w * 4u };
-        if (g_sck.permute(&s, &o, map, 0) == 0) return;
+        if (g_sck.permute(&s, &o, map, 0) == 0) return 1;
     }
     for (uint32_t y = 0; y < h; y++) {
         const uint32_t *s = (const uint32_t *)(const void *)(src + (size_t)y * bpr);
@@ -1583,26 +1596,30 @@ static void sck_copy_rgba(CVPixelBufferRef pb, uint8_t *dst, uint32_t w, uint32_
             o[x] = (v & 0x0000FF00u) | ((v >> 16) & 0xFFu) | ((v & 0xFFu) << 16) | 0xFF000000u;
         }
     }
+    return 1;
 }
 
 // >0 bytes written, 0 = unchanged since the last call into this buffer, -3 = paused, -99 = use CoreGraphics.
 static int32_t sck_capture_rgba(CGDirectDisplayID d, uint8_t *dst, uint32_t w, uint32_t h) {
     uint64_t seq = 0;
     int paused = 0;
-    CVPixelBufferRef pb = sck_acquire(d, w, h, &seq, &paused);
+    // A direct miss triggers an immediate RGBA poll. Let the new stream finish starting.
+    CVPixelBufferRef pb = sck_acquire(d, w, h, g_sck_direct_miss, &seq, &paused);
+    g_sck_direct_miss = 0;
     if (paused) return -3;
     if (!pb) return -99;
     if (seq == g_sck_rgba_seq && dst == g_sck_rgba_dst && w == g_sck_rgba_w && h == g_sck_rgba_h) {
         g_CFRelease(pb);
         return 0;
     }
-    if (g_CVPBLock(pb, 1 /* kCVPixelBufferLock_ReadOnly */) != 0) {
+    if (g_sck.pb_format(pb) != SCK_BGRA || g_CVPBLock(pb, 1 /* kCVPixelBufferLock_ReadOnly */) != 0) {
         g_CFRelease(pb);
         return -99;
     }
-    sck_copy_rgba(pb, dst, w, h);
+    int copied = sck_copy_rgba(pb, dst, w, h);
     g_CVPBUnlock(pb, 1);
     g_CFRelease(pb);
+    if (!copied) return -99;
     g_sck_rgba_seq = seq;
     g_sck_rgba_dst = dst;
     g_sck_rgba_w = w;
@@ -1610,8 +1627,8 @@ static int32_t sck_capture_rgba(CGDirectDisplayID d, uint8_t *dst, uint32_t w, u
     return (int32_t)((size_t)w * h * 4u);
 }
 #else
-static CVPixelBufferRef sck_acquire(CGDirectDisplayID d, uint32_t w, uint32_t h, uint64_t *seq, int *paused) {
-    (void)d; (void)w; (void)h;
+static CVPixelBufferRef sck_acquire(CGDirectDisplayID d, uint32_t w, uint32_t h, int nv12, uint64_t *seq, int *paused) {
+    (void)d; (void)w; (void)h; (void)nv12;
     *seq = 0;
     *paused = 0;
     return NULL;
@@ -2212,6 +2229,7 @@ void bd_h264_close(void) {
     vt_motion_reset();
     g_vt_last_settle_s = 0.0;
     g_vt_w = 0; g_vt_h = 0; g_vt_bitrate_bps = 0; g_vt_is_hevc = 0; g_vt_frame = 0;
+    g_sck_direct_miss = 0;
     g_sck_enc_seq = 0;
 }
 
@@ -2479,7 +2497,9 @@ int32_t bd_h264_capture_and_encode(int32_t force_key, uint32_t bitrate_bps, uint
     if (mac_display_pixel_size(d, &w, &h) != 0) return -99;
     uint64_t seq = 0;
     int paused = 0;
-    CVPixelBufferRef pb = sck_acquire(d, w, h, &seq, &paused);
+    int nv12 = !g_vt_hdr && w == g_vt_w && h == g_vt_h;
+    CVPixelBufferRef pb = sck_acquire(d, w, h, nv12, &seq, &paused);
+    g_sck_direct_miss = nv12 && !pb && !paused;
     if (paused) return 0;
     if (!pb) return -99;
     double now_s = sck_now();
@@ -2761,6 +2781,7 @@ int32_t bd_audio_start(void) {
     CVPixelBufferRef old_frame = NULL;
     pthread_mutex_lock(&g_sck_mu);
     g_aud_sck_want = 1;
+    int nv12 = (g_sck_state == SCK_STARTING || g_sck_state == SCK_RUNNING) && g_sck_nv12;
     if ((g_sck_state == SCK_STARTING || g_sck_state == SCK_RUNNING) && !g_sck_has_audio) {
         old_stream = sck_detach_locked(&old_frame);
     }
@@ -2774,7 +2795,7 @@ int32_t bd_audio_start(void) {
     if (d != 0 && mac_display_pixel_size(d, &w, &h) == 0) {
         uint64_t seq = 0;
         int paused = 0;
-        CVPixelBufferRef pb = sck_acquire(d, w, h, &seq, &paused);
+        CVPixelBufferRef pb = sck_acquire(d, w, h, nv12, &seq, &paused);
         if (pb) g_CFRelease(pb);
     }
     return 0;
