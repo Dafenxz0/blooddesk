@@ -18,6 +18,12 @@ test "pairing code encodes decodes and detects typos via crc" {
     // Corrupting codes must fail checksum.
     assert decode_pairing_code("0000 0000 0000") is .None
     assert decode_pairing_code("BDK-00000-00000-00000-00000") is .None
+    // Well-formed 20-char codes must still reject an unusable port or an out-of-range PIN.
+    assert decode_pairing_code("1800008000003RJ0RJYG") is .None
+    assert decode_pairing_code("180002APSR00YGJ0A050") is .None
+    let valid20 = decode_pairing_code("180002APSR003RJ0ASTG")
+    assert valid20 is .Some(info3)
+        && info3.ip0 == 10 && info3.ip3 == 9 && info3.port == 22222 && info3.pin_num == 123456
 }
 
 test "iso 18004 qr code generates valid v3 v4 and v5 matrices with pure alphanumeric wan pair codes" {

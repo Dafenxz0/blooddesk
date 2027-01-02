@@ -86,7 +86,7 @@ public final class PairingCodec {
             int hash = rest.indexOf('#');
             if (hash >= 0) {
                 pin = rest.substring(hash + 1).trim();
-                if (pin.startsWith("pin=")) pin = extractQueryParam(pin, "pin");
+                if (pin.regionMatches(true, 0, "pin=", 0, 4)) pin = extractQueryParam(pin, "pin");
                 rest = rest.substring(0, hash);
             }
             int q = rest.indexOf('?');
@@ -194,6 +194,7 @@ public final class PairingCodec {
                 | (((long) (raw[7] & 0xFF)) << 16)
                 | (((long) (raw[8] & 0xFF)) << 8)
                 | ((raw[9] & 0xFF));
+        if (pinVal > 999999L) return null;
         String pin = String.format(Locale.US, "%06d", pinVal);
         String id = deviceId.isEmpty() ? (host + ":" + port) : formatDeviceId(deviceId);
         return new Parsed(host, port, pin, id, codePart.trim().toUpperCase(Locale.US), false);
@@ -320,10 +321,10 @@ public final class PairingCodec {
     }
 
     private static String extractQueryParam(String query, String key) {
-        String prefix = key + "=";
+        int klen = key.length();
         for (String kv : query.split("&")) {
-            if (kv.startsWith(prefix)) {
-                String val = kv.substring(prefix.length());
+            if (kv.length() > klen && kv.charAt(klen) == '=' && kv.regionMatches(true, 0, key, 0, klen)) {
+                String val = kv.substring(klen + 1);
                 try {
                     return URLDecoder.decode(val, "UTF-8").trim();
                 } catch (Exception e) {

@@ -167,6 +167,7 @@ pub fn decode_pairing_code(code: str) -> Option<PairingInfo> {
         | (raw[7].to_u32() << 16)
         | (raw[8].to_u32() << 8)
         | raw[9].to_u32()
+    if port == 0 || pin > 999_999 { return .None }
     .Some(PairingInfo {
         ip0: raw[0]
         ip1: raw[1]
