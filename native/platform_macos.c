@@ -1,7 +1,7 @@
 // BloodDesk Native macOS (Apple Silicon arm64) Host — Zero-dependency pure C11.
 // Dynamically loads CoreGraphics, VideoToolbox, CoreMedia, CoreVideo, CoreFoundation, and Security
 // frameworks via dlopen so it builds with plain clang -std=c11 with zero external dependencies!
-// Features: Multi-monitor CoreGraphics capture, Apple Silicon VideoToolbox hardware H.265/HEVC + H.264 + HDR10 Main10,
+// Features: ScreenCaptureKit zero-copy capture (CoreGraphics fallback), Apple Silicon VideoToolbox hardware H.265/HEVC + H.264 + HDR10 Main10,
 // CGEvent mouse/keyboard/Unicode injection, pbcopy/pbpaste clipboard, Security.framework P-256 ECDSA,
 // CGDisplaySetDisplayMode Auto Screen-Match, BloodHTTP 4 GiB streaming file I/O, and Wake-on-LAN.
 
@@ -27,10 +27,14 @@
 #include <sys/event.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/sysctl.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+#if defined(__BLOCKS__)
+#include <dispatch/dispatch.h>
+#endif
 
 // ---- Minimal Apple CoreFoundation / CoreGraphics / VideoToolbox / Security ABI types ----
 typedef const void *CFTypeRef;
@@ -93,6 +97,8 @@ typedef const void *(*pCFArrayGetValueAtIndex)(CFArrayRef, CFIndex);
 typedef CGDisplayModeRef (*pCGDisplayCopyDisplayMode)(CGDirectDisplayID);
 typedef size_t (*pCGDisplayModeGetWidth)(CGDisplayModeRef);
 typedef size_t (*pCGDisplayModeGetHeight)(CGDisplayModeRef);
+typedef size_t (*pCGDisplayModeGetPixelWidth)(CGDisplayModeRef);
+typedef size_t (*pCGDisplayModeGetPixelHeight)(CGDisplayModeRef);
 typedef double (*pCGDisplayModeGetRefreshRate)(CGDisplayModeRef);
 typedef int32_t (*pCGDisplaySetDisplayMode)(CGDirectDisplayID, CGDisplayModeRef, CFDictionaryRef);
 typedef void (*pCGDisplayModeRelease)(CGDisplayModeRef);
@@ -154,6 +160,8 @@ static pCFArrayGetValueAtIndex g_CFArrayGetValueAtIndex;
 static pCGDisplayCopyDisplayMode g_CGDisplayCopyDisplayMode;
 static pCGDisplayModeGetWidth g_CGDisplayModeGetWidth;
 static pCGDisplayModeGetHeight g_CGDisplayModeGetHeight;
+static pCGDisplayModeGetPixelWidth g_CGDisplayModeGetPixelWidth;
+static pCGDisplayModeGetPixelHeight g_CGDisplayModeGetPixelHeight;
 static pCGDisplayModeGetRefreshRate g_CGDisplayModeGetRefreshRate;
 static pCGDisplaySetDisplayMode g_CGDisplaySetDisplayMode;
 static pCGDisplayModeRelease g_CGDisplayModeRelease;
@@ -238,6 +246,8 @@ static int load_apple_frameworks(void) {
         g_CGDisplayCopyDisplayMode = (pCGDisplayCopyDisplayMode)dlsym(cg, "CGDisplayCopyDisplayMode");
         g_CGDisplayModeGetWidth = (pCGDisplayModeGetWidth)dlsym(cg, "CGDisplayModeGetWidth");
         g_CGDisplayModeGetHeight = (pCGDisplayModeGetHeight)dlsym(cg, "CGDisplayModeGetHeight");
+        g_CGDisplayModeGetPixelWidth = (pCGDisplayModeGetPixelWidth)dlsym(cg, "CGDisplayModeGetPixelWidth");
+        g_CGDisplayModeGetPixelHeight = (pCGDisplayModeGetPixelHeight)dlsym(cg, "CGDisplayModeGetPixelHeight");
         g_CGDisplayModeGetRefreshRate = (pCGDisplayModeGetRefreshRate)dlsym(cg, "CGDisplayModeGetRefreshRate");
         g_CGDisplaySetDisplayMode = (pCGDisplaySetDisplayMode)dlsym(cg, "CGDisplaySetDisplayMode");
         g_CGDisplayModeRelease = (pCGDisplayModeRelease)dlsym(cg, "CGDisplayModeRelease");
@@ -918,27 +928,537 @@ int32_t bd_win_set_monitor(int32_t idx) {
 int32_t bd_win_list_windows(uint8_t *dst, size_t cap) { (void)dst; (void)cap; return -1; }
 int32_t bd_win_set_window(const uint8_t *q, size_t q_len) { (void)q; (void)q_len; return -1; }
 
+// Backing pixels of the display's current mode (3840x2160 for a "looks like 1920x1080" Retina mode),
+// so frames are captured 1:1 instead of being resampled to points. Mouse injection maps frame
+// coordinates through CGDisplayBounds (points), so it is independent of this size.
+static int mac_display_pixel_size(CGDirectDisplayID d, uint32_t *out_w, uint32_t *out_h) {
+    size_t w = 0, h = 0;
+    if (d != 0 && g_CGDisplayCopyDisplayMode && g_CGDisplayModeGetPixelWidth && g_CGDisplayModeGetPixelHeight) {
+        CGDisplayModeRef m = g_CGDisplayCopyDisplayMode(d);
+        if (m) {
+            w = g_CGDisplayModeGetPixelWidth(m);
+            h = g_CGDisplayModeGetPixelHeight(m);
+            if (g_CGDisplayModeRelease) g_CGDisplayModeRelease(m);
+        }
+    }
+    if ((w == 0 || h == 0) && d != 0 && g_CGDisplayPixelsWide && g_CGDisplayPixelsHigh) {
+        w = g_CGDisplayPixelsWide(d);
+        h = g_CGDisplayPixelsHigh(d);
+    }
+    if (w == 0 || h == 0 || w > 16384u || h > 16384u) return -1;
+    *out_w = (uint32_t)w;
+    *out_h = (uint32_t)h;
+    return 0;
+}
+
+// ---- ScreenCaptureKit Display Capture (macOS 14+) ----
+// Stream setup, frame-status handling and backing-pixel sizing are adapted from vein
+// servers/macos/screen.m, MIT License, Copyright (c) 2026 Upcastr (github.com/blooddownunder/vein).
+// One SCStream per active display keeps only the newest complete frame as a retained CVPixelBuffer
+// (latest frame wins, no queue). The H.264/HEVC path hands that IOSurface straight to VideoToolbox;
+// the RGBA path does one BGRA->RGBA swizzle. CGDisplayCreateImage stays as the fallback on macOS 12-13,
+// without Screen Recording permission, in builds without -fblocks, or with BLOODDESK_MAC_CAPTURE=cg.
+static uint32_t g_sck_fps = 60u;
+
+static double sck_now(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0.0;
+    return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+}
+
+#if defined(__BLOCKS__)
+typedef void *MacId;
+typedef CVPixelBufferRef (*pCMSampleBufferGetImageBuffer)(CMSampleBufferRef);
+typedef CFArrayRef (*pCMSampleBufferGetSampleAttachmentsArray)(CMSampleBufferRef, uint8_t);
+typedef size_t (*pCVPixelBufferGetSize)(CVPixelBufferRef);
+typedef const void *(*pCFDictionaryGetValue)(CFDictionaryRef, const void *);
+typedef uint8_t (*pCFNumberGetValue)(CFNumberRef, CFIndex, void *);
+typedef CFTypeRef (*pCFRetain)(CFTypeRef);
+typedef struct { void *data; unsigned long height; unsigned long width; size_t row_bytes; } SckVImageBuffer;
+typedef long (*pVImagePermute)(const SckVImageBuffer *, const SckVImageBuffer *, const uint8_t *, uint32_t);
+typedef void (^SckContentBlock)(MacId content, MacId error);
+typedef void (^SckErrorBlock)(MacId error);
+
+enum { SCK_OFF = 0, SCK_STARTING, SCK_RUNNING, SCK_FAILED, SCK_USER_STOPPED };
+
+static struct {
+    int tried, ok;
+    MacId (*cls)(const char *);
+    MacId (*sel)(const char *);
+    void *send;
+    void *(*pool_push)(void);
+    void (*pool_pop)(void *);
+    pCMSampleBufferGetImageBuffer sb_image;
+    pCMSampleBufferGetSampleAttachmentsArray sb_attach;
+    pCVPixelBufferGetSize pb_w, pb_h;
+    pCFDictionaryGetValue dict_get;
+    pCFNumberGetValue num_get;
+    pCFRetain retain;
+    pVImagePermute permute;
+    CFStringRef k_status;
+    CFStringRef k_srgb;
+    MacId output;
+    dispatch_queue_t q;
+} g_sck;
+
+static pthread_mutex_t g_sck_mu = PTHREAD_MUTEX_INITIALIZER;
+static int g_sck_state = SCK_OFF;
+static MacId g_sck_stream = NULL;
+static CGDirectDisplayID g_sck_display = 0;
+static uint32_t g_sck_w = 0, g_sck_h = 0;
+static CVPixelBufferRef g_sck_frame = NULL;
+static uint64_t g_sck_seq = 0, g_sck_gen = 0;
+static double g_sck_retry_at = 0.0, g_sck_last_use = 0.0;
+static uint32_t g_sck_fails = 0;
+static dispatch_source_t g_sck_timer = NULL;
+static int g_sck_logged = 0;
+// Consumer-side bookkeeping (capture thread only).
+static uint64_t g_sck_rgba_seq = 0, g_sck_enc_seq = 0;
+static const uint8_t *g_sck_rgba_dst = NULL;
+static uint32_t g_sck_rgba_w = 0, g_sck_rgba_h = 0;
+
+static int sck_os_major(void) {
+    char v[32] = {0};
+    size_t n = sizeof(v) - 1;
+    if (sysctlbyname("kern.osproductversion", v, &n, NULL, 0) != 0) return 0;
+    return atoi(v);
+}
+
+static int sck_pb_matches(CVPixelBufferRef pb, uint32_t w, uint32_t h) {
+    return g_sck.pb_w(pb) == (size_t)w && g_sck.pb_h(pb) == (size_t)h;
+}
+
+static void sck_on_sample(MacId self, MacId cmd, MacId stream, CMSampleBufferRef sb, long type) {
+    (void)self; (void)cmd;
+    if (type != 0 /* SCStreamOutputTypeScreen */ || !sb) return;
+    CVPixelBufferRef pb = g_sck.sb_image(sb);
+    if (!pb) return;
+    // Only SCFrameStatusComplete (0) carries new pixels; Idle/Blank/Suspended keep the last frame.
+    CFArrayRef att = g_sck.sb_attach(sb, 0);
+    if (!att || g_CFArrayGetCount(att) < 1) return;
+    CFDictionaryRef info = (CFDictionaryRef)g_CFArrayGetValueAtIndex(att, 0);
+    CFNumberRef st = info ? (CFNumberRef)g_sck.dict_get(info, g_sck.k_status) : NULL;
+    int64_t status = -1;
+    if (!st || !g_sck.num_get(st, 4 /* kCFNumberSInt64Type */, &status) || status != 0) return;
+    CVPixelBufferRef old = NULL;
+    pthread_mutex_lock(&g_sck_mu);
+    if (stream == g_sck_stream) {
+        g_sck.retain(pb);
+        old = g_sck_frame;
+        g_sck_frame = pb;
+        g_sck_seq++;
+    }
+    pthread_mutex_unlock(&g_sck_mu);
+    if (old) g_CFRelease(old);
+}
+
+static void sck_release_later(MacId stream) {
+    if (!stream) return;
+    SckErrorBlock done = ^(MacId e) { (void)e; g_CFRelease(stream); };
+    ((void (*)(MacId, MacId, SckErrorBlock))g_sck.send)(stream, g_sck.sel("stopCaptureWithCompletionHandler:"), done);
+}
+
+static void sck_log_error(const char *what, MacId err) {
+    long code = err ? ((long (*)(MacId, MacId))g_sck.send)(err, g_sck.sel("code")) : 0;
+    MacId desc = err ? ((MacId (*)(MacId, MacId))g_sck.send)(err, g_sck.sel("localizedDescription")) : NULL;
+    const char *s = desc ? ((const char *(*)(MacId, MacId))g_sck.send)(desc, g_sck.sel("UTF8String")) : NULL;
+    fprintf(stderr, "[blooddesk] ScreenCaptureKit %s (%ld%s%s); using CoreGraphics until it recovers\n", what, code, s ? ": " : "", s ? s : "");
+    fflush(stderr);
+}
+
+static void sck_on_stop(MacId self, MacId cmd, MacId stream, MacId err) {
+    (void)self; (void)cmd;
+    long code = err ? ((long (*)(MacId, MacId))g_sck.send)(err, g_sck.sel("code")) : 0;
+    CVPixelBufferRef old = NULL;
+    int ours = 0;
+    pthread_mutex_lock(&g_sck_mu);
+    if (stream == g_sck_stream) {
+        ours = 1;
+        g_sck_stream = NULL;
+        g_sck_gen++;
+        old = g_sck_frame;
+        g_sck_frame = NULL;
+        if (code == -3817 /* SCStreamErrorUserStopped: Stop in the menu bar */) {
+            g_sck_state = SCK_USER_STOPPED;
+        } else {
+            // Display sleep, unplug, mode change or replayd restart: retry with backoff.
+            g_sck_state = SCK_FAILED;
+            g_sck_fails++;
+            g_sck_retry_at = sck_now() + (g_sck_fails < 5 ? 0.5 * (double)(1u << g_sck_fails) : 15.0);
+        }
+    }
+    pthread_mutex_unlock(&g_sck_mu);
+    if (old) g_CFRelease(old);
+    if (!ours) return;
+    if (code == -3817) {
+        fprintf(stderr, "[blooddesk] Screen sharing stopped from the menu bar; video paused until the viewer reconnects\n");
+        fflush(stderr);
+    } else {
+        sck_log_error("stream stopped", err);
+    }
+    // Release outside the delegate callback that SCStream is still running.
+    dispatch_async(g_sck.q, ^{ g_CFRelease(stream); });
+}
+
+static int sck_load(void) {
+    if (g_sck.tried) return g_sck.ok;
+    g_sck.tried = 1;
+    const char *mode = getenv("BLOODDESK_MAC_CAPTURE");
+    if (mode && strcmp(mode, "cg") == 0) return 0;
+    if (!(mode && strcmp(mode, "sck") == 0) && sck_os_major() < 14) return 0;
+    load_apple_frameworks();
+    void *lo = dlopen("/usr/lib/libobjc.A.dylib", RTLD_LAZY);
+    void *sck = dlopen("/System/Library/Frameworks/ScreenCaptureKit.framework/ScreenCaptureKit", RTLD_LAZY);
+    void *cf = dlopen("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation", RTLD_LAZY);
+    void *cg = dlopen("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics", RTLD_LAZY);
+    void *cv = dlopen("/System/Library/Frameworks/CoreVideo.framework/CoreVideo", RTLD_LAZY);
+    void *cm = dlopen("/System/Library/Frameworks/CoreMedia.framework/CoreMedia", RTLD_LAZY);
+    void *acc = dlopen("/System/Library/Frameworks/Accelerate.framework/Accelerate", RTLD_LAZY);
+    if (!lo || !sck || !cf || !cg || !cv || !cm || !g_CFRelease || !g_CFArrayGetCount || !g_CFArrayGetValueAtIndex ||
+        !g_CVPBLock || !g_CVPBUnlock || !g_CVPBBase || !g_CVPBStride) return 0;
+    g_sck.cls = (MacId (*)(const char *))dlsym(lo, "objc_getClass");
+    g_sck.sel = (MacId (*)(const char *))dlsym(lo, "sel_registerName");
+    g_sck.send = dlsym(lo, "objc_msgSend");
+    g_sck.pool_push = (void *(*)(void))dlsym(lo, "objc_autoreleasePoolPush");
+    g_sck.pool_pop = (void (*)(void *))dlsym(lo, "objc_autoreleasePoolPop");
+    MacId (*alloc_pair)(MacId, const char *, size_t) = (MacId (*)(MacId, const char *, size_t))dlsym(lo, "objc_allocateClassPair");
+    void (*reg_pair)(MacId) = (void (*)(MacId))dlsym(lo, "objc_registerClassPair");
+    uint8_t (*add_method)(MacId, MacId, void (*)(void), const char *) = (uint8_t (*)(MacId, MacId, void (*)(void), const char *))dlsym(lo, "class_addMethod");
+    uint8_t (*add_proto)(MacId, MacId) = (uint8_t (*)(MacId, MacId))dlsym(lo, "class_addProtocol");
+    MacId (*get_proto)(const char *) = (MacId (*)(const char *))dlsym(lo, "objc_getProtocol");
+    g_sck.sb_image = (pCMSampleBufferGetImageBuffer)dlsym(cm, "CMSampleBufferGetImageBuffer");
+    g_sck.sb_attach = (pCMSampleBufferGetSampleAttachmentsArray)dlsym(cm, "CMSampleBufferGetSampleAttachmentsArray");
+    g_sck.pb_w = (pCVPixelBufferGetSize)dlsym(cv, "CVPixelBufferGetWidth");
+    g_sck.pb_h = (pCVPixelBufferGetSize)dlsym(cv, "CVPixelBufferGetHeight");
+    g_sck.dict_get = (pCFDictionaryGetValue)dlsym(cf, "CFDictionaryGetValue");
+    g_sck.num_get = (pCFNumberGetValue)dlsym(cf, "CFNumberGetValue");
+    g_sck.retain = (pCFRetain)dlsym(cf, "CFRetain");
+    g_sck.permute = acc ? (pVImagePermute)dlsym(acc, "vImagePermuteChannels_ARGB8888") : NULL;
+    CFStringRef *ks = (CFStringRef *)dlsym(sck, "SCStreamFrameInfoStatus");
+    CFStringRef *kc = (CFStringRef *)dlsym(cg, "kCGColorSpaceSRGB");
+    g_sck.k_status = ks ? *ks : NULL;
+    g_sck.k_srgb = kc ? *kc : NULL;
+    if (!g_sck.cls || !g_sck.sel || !g_sck.send || !alloc_pair || !reg_pair || !add_method || !g_sck.sb_image ||
+        !g_sck.sb_attach || !g_sck.pb_w || !g_sck.pb_h || !g_sck.dict_get || !g_sck.num_get || !g_sck.retain ||
+        !g_sck.k_status || !g_sck.cls("SCStream") || !g_sck.cls("SCShareableContent")) return 0;
+    MacId oc = alloc_pair(g_sck.cls("NSObject"), "BloodDeskSCKOutput", 0);
+    if (oc) {
+        add_method(oc, g_sck.sel("stream:didOutputSampleBuffer:ofType:"), (void (*)(void))sck_on_sample, "v@:@^{opaqueCMSampleBuffer=}q");
+        add_method(oc, g_sck.sel("stream:didStopWithError:"), (void (*)(void))sck_on_stop, "v@:@@");
+        if (add_proto && get_proto) {
+            MacId p1 = get_proto("SCStreamOutput"), p2 = get_proto("SCStreamDelegate");
+            if (p1) add_proto(oc, p1);
+            if (p2) add_proto(oc, p2);
+        }
+        reg_pair(oc);
+    } else {
+        oc = g_sck.cls("BloodDeskSCKOutput");
+    }
+    if (!oc) return 0;
+    MacId o = ((MacId (*)(MacId, MacId))g_sck.send)(oc, g_sck.sel("alloc"));
+    g_sck.output = o ? ((MacId (*)(MacId, MacId))g_sck.send)(o, g_sck.sel("init")) : NULL;
+    g_sck.q = dispatch_queue_create("com.blooddesk.sck", DISPATCH_QUEUE_SERIAL);
+    g_sck.ok = (g_sck.output && g_sck.q) ? 1 : 0;
+    return g_sck.ok;
+}
+
+static void sck_fail(uint64_t gen, const char *what, MacId err) {
+    int ours = 0;
+    pthread_mutex_lock(&g_sck_mu);
+    if (gen == g_sck_gen && g_sck_state == SCK_STARTING) {
+        ours = 1;
+        g_sck_state = SCK_FAILED;
+        g_sck_fails++;
+        g_sck_retry_at = sck_now() + (g_sck_fails < 5 ? 0.5 * (double)(1u << g_sck_fails) : 15.0);
+    }
+    pthread_mutex_unlock(&g_sck_mu);
+    if (ours) sck_log_error(what, err);
+}
+
+static void sck_on_content(uint64_t gen, CGDirectDisplayID d, uint32_t w, uint32_t h, uint32_t fps, MacId content, MacId err) {
+    typedef MacId (*m0)(MacId, MacId);
+    void *snd = g_sck.send;
+    void *pool = g_sck.pool_push ? g_sck.pool_push() : NULL;
+    MacId display = NULL;
+    if (content && !err) {
+        MacId arr = ((m0)snd)(content, g_sck.sel("displays"));
+        unsigned long n = arr ? ((unsigned long (*)(MacId, MacId))snd)(arr, g_sck.sel("count")) : 0;
+        for (unsigned long i = 0; i < n; i++) {
+            MacId x = ((MacId (*)(MacId, MacId, unsigned long))snd)(arr, g_sck.sel("objectAtIndex:"), i);
+            if (x && ((uint32_t (*)(MacId, MacId))snd)(x, g_sck.sel("displayID")) == d) { display = x; break; }
+        }
+    }
+    if (!display) {
+        sck_fail(gen, err ? "cannot list displays" : "display not found", err);
+        if (pool) g_sck.pool_pop(pool);
+        return;
+    }
+    MacId cfg = ((m0)snd)(g_sck.cls("SCStreamConfiguration"), g_sck.sel("new"));
+    ((void (*)(MacId, MacId, size_t))snd)(cfg, g_sck.sel("setWidth:"), (size_t)w);
+    ((void (*)(MacId, MacId, size_t))snd)(cfg, g_sck.sel("setHeight:"), (size_t)h);
+    ((void (*)(MacId, MacId, uint32_t))snd)(cfg, g_sck.sel("setPixelFormat:"), 0x42475241u /* 'BGRA' */);
+    CMTime iv = { 1, (int32_t)fps, 1 /* kCMTimeFlags_Valid */, 0 };
+    ((void (*)(MacId, MacId, CMTime))snd)(cfg, g_sck.sel("setMinimumFrameInterval:"), iv);
+    ((void (*)(MacId, MacId, long))snd)(cfg, g_sck.sel("setQueueDepth:"), 4L);
+    ((void (*)(MacId, MacId, signed char))snd)(cfg, g_sck.sel("setShowsCursor:"), (signed char)1);
+    // sRGB tagging is a GPU-side conversion inside the compositor, not a per-frame CPU ICC pass.
+    if (g_sck.k_srgb) ((void (*)(MacId, MacId, CFStringRef))snd)(cfg, g_sck.sel("setColorSpaceName:"), g_sck.k_srgb);
+    MacId sel_res = g_sck.sel("setCaptureResolution:");
+    if (((signed char (*)(MacId, MacId, MacId))snd)(cfg, g_sck.sel("respondsToSelector:"), sel_res))
+        ((void (*)(MacId, MacId, long))snd)(cfg, sel_res, 1L /* SCCaptureResolutionBest */);
+    MacId empty = ((m0)snd)(g_sck.cls("NSArray"), g_sck.sel("array"));
+    MacId filter = ((m0)snd)(g_sck.cls("SCContentFilter"), g_sck.sel("alloc"));
+    filter = ((MacId (*)(MacId, MacId, MacId, MacId))snd)(filter, g_sck.sel("initWithDisplay:excludingWindows:"), display, empty);
+    MacId stream = ((m0)snd)(g_sck.cls("SCStream"), g_sck.sel("alloc"));
+    stream = filter ? ((MacId (*)(MacId, MacId, MacId, MacId, MacId))snd)(stream, g_sck.sel("initWithFilter:configuration:delegate:"), filter, cfg, g_sck.output) : NULL;
+    if (filter) g_CFRelease(filter);
+    g_CFRelease(cfg);
+    MacId add_err = NULL;
+    signed char added = stream ? ((signed char (*)(MacId, MacId, MacId, long, MacId, MacId *))snd)(
+        stream, g_sck.sel("addStreamOutput:type:sampleHandlerQueue:error:"), g_sck.output, 0L, (MacId)g_sck.q, &add_err) : 0;
+    if (!added) {
+        if (stream) g_CFRelease(stream);
+        sck_fail(gen, "cannot add stream output", add_err);
+        if (pool) g_sck.pool_pop(pool);
+        return;
+    }
+    int ours = 0;
+    pthread_mutex_lock(&g_sck_mu);
+    if (gen == g_sck_gen && g_sck_state == SCK_STARTING) {
+        ours = 1;
+        g_sck_stream = stream;
+        g_sck_display = d;
+        g_sck_w = w;
+        g_sck_h = h;
+    }
+    pthread_mutex_unlock(&g_sck_mu);
+    if (!ours) {
+        g_CFRelease(stream);
+        if (pool) g_sck.pool_pop(pool);
+        return;
+    }
+    SckErrorBlock started = ^(MacId e) {
+        int drop = 0;
+        pthread_mutex_lock(&g_sck_mu);
+        if (gen == g_sck_gen && g_sck_stream == stream) {
+            if (!e) {
+                g_sck_state = SCK_RUNNING;
+                g_sck_fails = 0;
+            } else {
+                drop = 1;
+                g_sck_stream = NULL;
+                g_sck_gen++;
+                g_sck_state = SCK_FAILED;
+                g_sck_fails++;
+                g_sck_retry_at = sck_now() + (g_sck_fails < 5 ? 0.5 * (double)(1u << g_sck_fails) : 15.0);
+            }
+        }
+        pthread_mutex_unlock(&g_sck_mu);
+        if (!e && !g_sck_logged) {
+            g_sck_logged = 1;
+            fprintf(stderr, "[blooddesk] Screen capture: ScreenCaptureKit %ux%u (display %u)\n", w, h, d);
+            fflush(stderr);
+        }
+        if (drop) {
+            sck_log_error("cannot start capture", e);
+            g_CFRelease(stream);
+        }
+    };
+    ((void (*)(MacId, MacId, SckErrorBlock))snd)(stream, g_sck.sel("startCaptureWithCompletionHandler:"), started);
+    if (pool) g_sck.pool_pop(pool);
+}
+
+// Detaches the live stream under g_sck_mu; the caller stops it after unlocking.
+static MacId sck_detach_locked(CVPixelBufferRef *old_frame) {
+    MacId s = g_sck_stream;
+    g_sck_stream = NULL;
+    g_sck_gen++;
+    *old_frame = g_sck_frame;
+    g_sck_frame = NULL;
+    g_sck_state = SCK_OFF;
+    return s;
+}
+
+// A capture nobody reads for 5 s is stopped, so the menu-bar recording indicator and the
+// compositor work end with the session. The next capture call restarts it.
+static void sck_idle_tick(void) {
+    MacId s = NULL;
+    CVPixelBufferRef old = NULL;
+    pthread_mutex_lock(&g_sck_mu);
+    if (g_sck_state != SCK_OFF && sck_now() - g_sck_last_use > 5.0) {
+        s = sck_detach_locked(&old);
+        if (g_sck_timer) {
+            dispatch_source_cancel(g_sck_timer);
+            dispatch_release(g_sck_timer);
+            g_sck_timer = NULL;
+        }
+    }
+    pthread_mutex_unlock(&g_sck_mu);
+    if (old) g_CFRelease(old);
+    sck_release_later(s);
+}
+
+static void sck_shutdown(void) {
+    if (!g_sck.ok) return;
+    MacId s = NULL;
+    CVPixelBufferRef old = NULL;
+    pthread_mutex_lock(&g_sck_mu);
+    s = sck_detach_locked(&old);
+    pthread_mutex_unlock(&g_sck_mu);
+    if (old) g_CFRelease(old);
+    if (!s) return;
+    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+    SckErrorBlock done = ^(MacId e) { (void)e; dispatch_semaphore_signal(sem); };
+    ((void (*)(MacId, MacId, SckErrorBlock))g_sck.send)(s, g_sck.sel("stopCaptureWithCompletionHandler:"), done);
+    (void)dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 500000000LL));
+}
+
+// Returns the newest frame (retained; caller releases) when it matches w x h on display d.
+// NULL means "use CoreGraphics for this frame" unless *paused is set (user pressed Stop).
+static CVPixelBufferRef sck_acquire(CGDirectDisplayID d, uint32_t w, uint32_t h, uint64_t *seq, int *paused) {
+    *paused = 0;
+    *seq = 0;
+    if (d == 0 || !sck_load()) return NULL;
+    static int exit_hooked = 0;
+    if (!exit_hooked) { exit_hooked = 1; atexit(sck_shutdown); }
+    double now = sck_now();
+    MacId stop_s = NULL;
+    CVPixelBufferRef old = NULL, out = NULL;
+    int start = 0;
+    uint64_t gen = 0;
+    uint32_t fps = g_sck_fps;
+    pthread_mutex_lock(&g_sck_mu);
+    g_sck_last_use = now;
+    if (!g_sck_timer) {
+        g_sck_timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, g_sck.q);
+        if (g_sck_timer) {
+            dispatch_source_set_timer(g_sck_timer, dispatch_time(DISPATCH_TIME_NOW, 1000000000LL), 1000000000ULL, 100000000ULL);
+            dispatch_source_set_event_handler(g_sck_timer, ^{ sck_idle_tick(); });
+            dispatch_resume(g_sck_timer);
+        }
+    }
+    if (g_sck_state == SCK_USER_STOPPED) {
+        *paused = 1;
+        pthread_mutex_unlock(&g_sck_mu);
+        return NULL;
+    }
+    // Monitor switch or resolution change: restart on the new display/size right away.
+    if ((g_sck_state == SCK_STARTING || g_sck_state == SCK_RUNNING) && (d != g_sck_display || w != g_sck_w || h != g_sck_h)) {
+        stop_s = sck_detach_locked(&old);
+        g_sck_fails = 0;
+    }
+    if (g_sck_state == SCK_OFF || (g_sck_state == SCK_FAILED && now >= g_sck_retry_at)) {
+        if (g_CGPreflightScreenCaptureAccess && !g_CGPreflightScreenCaptureAccess()) {
+            // No Screen Recording grant: never prompt from here; CoreGraphics reports it clearly.
+            g_sck_state = SCK_FAILED;
+            g_sck_retry_at = now + 30.0;
+        } else {
+            start = 1;
+            gen = ++g_sck_gen;
+            g_sck_state = SCK_STARTING;
+            g_sck_display = d;
+            g_sck_w = w;
+            g_sck_h = h;
+        }
+    }
+    if (g_sck_frame && sck_pb_matches(g_sck_frame, w, h)) {
+        out = g_sck_frame;
+        g_sck.retain(out);
+        *seq = g_sck_seq;
+    }
+    pthread_mutex_unlock(&g_sck_mu);
+    if (old) g_CFRelease(old);
+    sck_release_later(stop_s);
+    if (start) {
+        SckContentBlock got = ^(MacId content, MacId err) { sck_on_content(gen, d, w, h, fps, content, err); };
+        ((void (*)(MacId, MacId, signed char, signed char, SckContentBlock))g_sck.send)(
+            g_sck.cls("SCShareableContent"), g_sck.sel("getShareableContentExcludingDesktopWindows:onScreenWindowsOnly:completionHandler:"),
+            (signed char)0, (signed char)1, got);
+    }
+    return out;
+}
+
+// BGRA CVPixelBuffer -> tightly packed RGBA (alpha forced opaque). vImage uses NEON/SSE when present.
+static void sck_copy_rgba(CVPixelBufferRef pb, uint8_t *dst, uint32_t w, uint32_t h) {
+    const uint8_t *src = (const uint8_t *)g_CVPBBase(pb);
+    size_t bpr = g_CVPBStride(pb);
+    if (!src || bpr < (size_t)w * 4u) { memset(dst, 0, (size_t)w * h * 4u); return; }
+    static const uint8_t map[4] = { 2, 1, 0, 3 };
+    if (g_sck.permute) {
+        SckVImageBuffer s = { (void *)src, h, w, bpr };
+        SckVImageBuffer o = { dst, h, w, (size_t)w * 4u };
+        if (g_sck.permute(&s, &o, map, 0) == 0) return;
+    }
+    for (uint32_t y = 0; y < h; y++) {
+        const uint32_t *s = (const uint32_t *)(const void *)(src + (size_t)y * bpr);
+        uint32_t *o = (uint32_t *)(void *)(dst + (size_t)y * w * 4u);
+        for (uint32_t x = 0; x < w; x++) {
+            uint32_t v = s[x];
+            o[x] = (v & 0x0000FF00u) | ((v >> 16) & 0xFFu) | ((v & 0xFFu) << 16) | 0xFF000000u;
+        }
+    }
+}
+
+// >0 bytes written, 0 = unchanged since the last call into this buffer, -3 = paused, -99 = use CoreGraphics.
+static int32_t sck_capture_rgba(CGDirectDisplayID d, uint8_t *dst, uint32_t w, uint32_t h) {
+    uint64_t seq = 0;
+    int paused = 0;
+    CVPixelBufferRef pb = sck_acquire(d, w, h, &seq, &paused);
+    if (paused) return -3;
+    if (!pb) return -99;
+    if (seq == g_sck_rgba_seq && dst == g_sck_rgba_dst && w == g_sck_rgba_w && h == g_sck_rgba_h) {
+        g_CFRelease(pb);
+        return 0;
+    }
+    if (g_CVPBLock(pb, 1 /* kCVPixelBufferLock_ReadOnly */) != 0) {
+        g_CFRelease(pb);
+        return -99;
+    }
+    sck_copy_rgba(pb, dst, w, h);
+    g_CVPBUnlock(pb, 1);
+    g_CFRelease(pb);
+    g_sck_rgba_seq = seq;
+    g_sck_rgba_dst = dst;
+    g_sck_rgba_w = w;
+    g_sck_rgba_h = h;
+    return (int32_t)((size_t)w * h * 4u);
+}
+#else
+static CVPixelBufferRef sck_acquire(CGDirectDisplayID d, uint32_t w, uint32_t h, uint64_t *seq, int *paused) {
+    (void)d; (void)w; (void)h;
+    *seq = 0;
+    *paused = 0;
+    return NULL;
+}
+static int32_t sck_capture_rgba(CGDirectDisplayID d, uint8_t *dst, uint32_t w, uint32_t h) {
+    (void)d; (void)dst; (void)w; (void)h;
+    return -99;
+}
+static uint64_t g_sck_enc_seq = 0;
+#endif
+
 int32_t bd_win_screen_size(uint32_t *out_w, uint32_t *out_h) {
     bd_mac_watch_parent();
     CGDirectDisplayID d = active_mac_display();
     mac_check_screen_perm();
-    if (!g_CGDisplayPixelsWide || !g_CGDisplayPixelsHigh || d == 0) return -1;
-    size_t w = g_CGDisplayPixelsWide(d), h = g_CGDisplayPixelsHigh(d);
-    if (w == 0 || h == 0) return -1;
-    if (out_w) *out_w = (uint32_t)w;
-    if (out_h) *out_h = (uint32_t)h;
+    uint32_t w = 0, h = 0;
+    if (mac_display_pixel_size(d, &w, &h) != 0) return -1;
+    if (out_w) *out_w = w;
+    if (out_h) *out_h = h;
     return 0;
 }
 
 int32_t bd_win_capture_rgba(uint8_t *dst, size_t dst_cap, uint32_t *out_w, uint32_t *out_h) {
     CGDirectDisplayID d = active_mac_display();
-    if (!g_CGDisplayCreateImage || !g_CGBitmapContextCreate || !g_CGColorSpaceCreateDeviceRGB || d == 0) return -1;
     uint32_t w = 0, h = 0;
     if (bd_win_screen_size(&w, &h) != 0) return -1;
     size_t need = (size_t)w * (size_t)h * 4u;
     if (out_w) *out_w = w;
     if (out_h) *out_h = h;
     if (!dst || dst_cap < need) return -2;
+    int32_t src = sck_capture_rgba(d, dst, w, h);
+    if (src != -99) return src;
+    if (!g_CGDisplayCreateImage || !g_CGBitmapContextCreate || !g_CGColorSpaceCreateDeviceRGB || d == 0) return -1;
 
     CGImageRef img = g_CGDisplayCreateImage(d);
     if (!img) {
@@ -1376,6 +1896,7 @@ void bd_h264_close(void) {
     g_vt_prev_cap = 0;
     g_vt_has_prev = 0;
     g_vt_w = 0; g_vt_h = 0; g_vt_bitrate_bps = 0; g_vt_is_hevc = 0; g_vt_frame = 0;
+    g_sck_enc_seq = 0;
 }
 
 static int32_t init_vt_encoder(int is_hevc, int is_hdr10, uint32_t w, uint32_t h, uint32_t fps, uint32_t bitrate_bps) {
@@ -1415,6 +1936,8 @@ static int32_t init_vt_encoder(int is_hevc, int is_hdr10, uint32_t w, uint32_t h
 
     g_vt_sess = sess;
     g_vt_w = w; g_vt_h = h; g_vt_fps = fps ? fps : 60u; g_vt_bitrate_bps = (uint32_t)init_br; g_vt_is_hevc = is_hevc; g_vt_frame = 0;
+    g_sck_fps = g_vt_fps < 30u ? 30u : (g_vt_fps > 120u ? 120u : g_vt_fps);
+    g_sck_enc_seq = 0;
     return 0;
 }
 
@@ -1422,12 +1945,8 @@ int32_t bd_h264_init(uint32_t w, uint32_t h, uint32_t fps, uint32_t bitrate_bps)
 int32_t bd_hevc_init(uint32_t w, uint32_t h, uint32_t fps, uint32_t bitrate_bps) { return init_vt_encoder(1, 0, w, h, fps, bitrate_bps); }
 int32_t bd_hevc_init_hdr(uint32_t w, uint32_t h, uint32_t fps, uint32_t bitrate_bps) { return init_vt_encoder(1, 1, w, h, fps, bitrate_bps); }
 
-int32_t bd_h264_encode_rgba(const uint8_t *rgba, uint32_t src_w, uint32_t src_h, int32_t force_key, uint32_t bitrate_bps, uint8_t *out_buf, size_t out_cap, uint32_t *out_flags) {
-    if (out_flags) *out_flags = 0;
-    if (!g_vt_sess || !rgba || !out_buf || !g_CVPBCreate || !g_CVPBLock || !g_CVPBUnlock ||
-        !g_CVPBBase || !g_CVPBStride || !g_CFRelease ||
-        src_w < 64 || src_h < 64 || g_vt_w == 0 || g_vt_h == 0) return -1;
-    // Live adaptive bitrate update when target differs by >= 10% (no session restart).
+// Live adaptive bitrate update when target differs by >= 10% (no session restart).
+static void vt_update_bitrate(uint32_t bitrate_bps) {
     if (bitrate_bps > 0 && g_VTSetProp && g_CFNumberCreate && g_CFRelease) {
         uint32_t prev = g_vt_bitrate_bps;
         uint32_t diff = (bitrate_bps > prev) ? (bitrate_bps - prev) : (prev - bitrate_bps);
@@ -1449,6 +1968,57 @@ int32_t bd_h264_encode_rgba(const uint8_t *rgba, uint32_t src_w, uint32_t src_h,
             }
         }
     }
+}
+
+// Encodes one CVPixelBuffer synchronously. A buffer whose size differs from the session
+// (Smooth half-res, >4K screens) is scaled by VideoToolbox's own pixel transfer on the GPU.
+static int32_t vt_encode_pixbuf(CVPixelBufferRef pb, int32_t force_key, uint8_t *out_buf, size_t out_cap, uint32_t *out_flags) {
+    CFMutableDictionaryRef fprops = NULL;
+    if (force_key && g_CFDictionaryCreateMutable && g_CFStringCreateWithCString && g_kCFBooleanTrue &&
+        g_kCFTypeDictionaryKeyCallBacks && g_kCFTypeDictionaryValueCallBacks) {
+        fprops = g_CFDictionaryCreateMutable(NULL, 1, g_kCFTypeDictionaryKeyCallBacks, g_kCFTypeDictionaryValueCallBacks);
+        CFStringRef kFK = g_CFStringCreateWithCString(NULL, "ForceKeyFrame", 0x08000100u);
+        if (fprops && kFK && g_CFDictionarySetValue) g_CFDictionarySetValue(fprops, kFK, g_kCFBooleanTrue);
+        if (kFK) g_CFRelease(kFK);
+    }
+
+    pthread_mutex_lock(&g_vt_mu);
+    g_vt_out = out_buf;
+    g_vt_out_len = 0;
+    g_vt_out_cap = out_cap;
+    g_vt_out_flags = 0;
+    pthread_mutex_unlock(&g_vt_mu);
+
+    CMTime pts = { (int64_t)(g_vt_frame++), (int32_t)g_vt_fps, 1, 0 };
+    CMTime dur = { 1, (int32_t)g_vt_fps, 1, 0 };
+    int32_t rc = g_VTEncode(g_vt_sess, pb, pts, dur, fprops, NULL, NULL);
+    int32_t crc = 0;
+    if (rc == 0 && g_VTComplete) {
+        CMTime inv = { 0, 0, 0, 0 };
+        crc = g_VTComplete(g_vt_sess, inv);
+    }
+    if (fprops) g_CFRelease(fprops);
+
+    pthread_mutex_lock(&g_vt_mu);
+    size_t emitted = g_vt_out_len;
+    uint32_t eflags = g_vt_out_flags;
+    g_vt_out = NULL;
+    g_vt_out_len = 0;
+    g_vt_out_cap = 0;
+    pthread_mutex_unlock(&g_vt_mu);
+
+    if (crc != 0) return -3;
+    if (out_flags) *out_flags = eflags;
+    if (rc != 0 || emitted > (size_t)INT32_MAX) return -3;
+    return (int32_t)emitted;
+}
+
+int32_t bd_h264_encode_rgba(const uint8_t *rgba, uint32_t src_w, uint32_t src_h, int32_t force_key, uint32_t bitrate_bps, uint8_t *out_buf, size_t out_cap, uint32_t *out_flags) {
+    if (out_flags) *out_flags = 0;
+    if (!g_vt_sess || !rgba || !out_buf || !g_CVPBCreate || !g_CVPBLock || !g_CVPBUnlock ||
+        !g_CVPBBase || !g_CVPBStride || !g_CFRelease ||
+        src_w < 64 || src_h < 64 || g_vt_w == 0 || g_vt_h == 0) return -1;
+    vt_update_bitrate(bitrate_bps);
     // Skip encoding when frame is byte-identical to previous frame (0 KB/s idle desktop bandwidth).
     size_t rgba_sz = (size_t)src_w * (size_t)src_h * 4u;
     if (!force_key && g_vt_has_prev && g_vt_prev_rgba && g_vt_prev_cap >= rgba_sz && memcmp(g_vt_prev_rgba, rgba, rgba_sz) == 0) {
@@ -1499,52 +2069,36 @@ int32_t bd_h264_encode_rgba(const uint8_t *rgba, uint32_t src_w, uint32_t src_h,
         }
     }
     g_CVPBUnlock(pb, 0);
-
-    CFMutableDictionaryRef fprops = NULL;
-    if (force_key && g_CFDictionaryCreateMutable && g_CFStringCreateWithCString && g_kCFBooleanTrue &&
-        g_kCFTypeDictionaryKeyCallBacks && g_kCFTypeDictionaryValueCallBacks) {
-        fprops = g_CFDictionaryCreateMutable(NULL, 1, g_kCFTypeDictionaryKeyCallBacks, g_kCFTypeDictionaryValueCallBacks);
-        CFStringRef kFK = g_CFStringCreateWithCString(NULL, "ForceKeyFrame", 0x08000100u);
-        if (fprops && kFK && g_CFDictionarySetValue) g_CFDictionarySetValue(fprops, kFK, g_kCFBooleanTrue);
-        if (kFK) g_CFRelease(kFK);
-    }
-
-    pthread_mutex_lock(&g_vt_mu);
-    g_vt_out = out_buf;
-    g_vt_out_len = 0;
-    g_vt_out_cap = out_cap;
-    g_vt_out_flags = 0;
-    pthread_mutex_unlock(&g_vt_mu);
-
-    CMTime pts = { (int64_t)(g_vt_frame++), (int32_t)g_vt_fps, 1, 0 };
-    CMTime dur = { 1, (int32_t)g_vt_fps, 1, 0 };
-    int32_t rc = g_VTEncode(g_vt_sess, pb, pts, dur, fprops, NULL, NULL);
-    int32_t crc = 0;
-    if (rc == 0 && g_VTComplete) {
-        CMTime inv = { 0, 0, 0, 0 };
-        crc = g_VTComplete(g_vt_sess, inv);
-    }
-    if (fprops) g_CFRelease(fprops);
+    int32_t enc = vt_encode_pixbuf(pb, force_key, out_buf, out_cap, out_flags);
     g_CFRelease(pb);
-
-    pthread_mutex_lock(&g_vt_mu);
-    size_t emitted = g_vt_out_len;
-    uint32_t eflags = g_vt_out_flags;
-    g_vt_out = NULL;
-    g_vt_out_len = 0;
-    g_vt_out_cap = 0;
-    pthread_mutex_unlock(&g_vt_mu);
-
-    if (crc != 0) return -3;
-    if (out_flags) *out_flags = eflags;
-    if (rc != 0 || emitted > (size_t)INT32_MAX) return -3;
-    return (int32_t)emitted;
+    return enc;
 }
 
+// Zero-copy path: the newest ScreenCaptureKit IOSurface goes straight into VideoToolbox (no CPU
+// colour conversion, no RGBA copy, no memcmp). Returns 0 when nothing changed since the last
+// encode, and -99 when ScreenCaptureKit cannot serve this frame so the caller uses the RGBA path.
 int32_t bd_h264_capture_and_encode(int32_t force_key, uint32_t bitrate_bps, uint8_t *out_buf, size_t out_cap, uint32_t *out_flags) {
-    (void)force_key; (void)bitrate_bps; (void)out_buf; (void)out_cap;
     if (out_flags) *out_flags = 0;
-    return -99;
+    if (!g_vt_sess || !out_buf || out_cap < 1024u || !g_VTEncode || !g_CFRelease) return -99;
+    CGDirectDisplayID d = active_mac_display();
+    uint32_t w = 0, h = 0;
+    if (bd_win_screen_size(&w, &h) != 0) return -99;
+    uint64_t seq = 0;
+    int paused = 0;
+    CVPixelBufferRef pb = sck_acquire(d, w, h, &seq, &paused);
+    if (paused) return 0;
+    if (!pb) return -99;
+    if (!force_key && seq == g_sck_enc_seq) {
+        g_CFRelease(pb);
+        return 0;
+    }
+    vt_update_bitrate(bitrate_bps);
+    int32_t enc = vt_encode_pixbuf(pb, force_key, out_buf, out_cap, out_flags);
+    g_CFRelease(pb);
+    if (enc < 0) return -99;
+    g_sck_enc_seq = seq;
+    if (out_flags) *out_flags |= 0x80u; // bit 7 = zero-copy GPU capture pipeline active
+    return enc;
 }
 
 // ---- Security.framework Native P-256 ECDSA (zero OpenSSL needed on macOS!) ----
