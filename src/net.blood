@@ -2499,6 +2499,14 @@ priv fn ascii_lower_byte(c: u8) -> u8 {
     if c >= 'A' && c <= 'Z' { c + 32 } else { c }
 }
 
+priv fn ascii_starts_with_ignore_case(s: str, prefix: str) -> bool {
+    if s.len() < prefix.len() { return false }
+    for i in 0..prefix.len() {
+        if ascii_lower_byte(s.byte(i)) != ascii_lower_byte(prefix.byte(i)) { return false }
+    }
+    true
+}
+
 priv fn ascii_eq_ignore_case(a: str, b: str) -> bool {
     if a.len() != b.len() { return false }
     for i in 0..a.len() {
@@ -2540,7 +2548,7 @@ priv fn file_chunk_in_bounds(off: u64, chunk_len: u64, total: u64) -> bool {
 
 priv fn strip_default_port(h: str, is_tls: bool) -> view str {
     let suffix = if is_tls { ":443" } else { ":80" }
-    if h.len() > suffix.len() && h[(h.len() - suffix.len())..] == suffix {
+    if h.len() > suffix.len() && h.ends_with(suffix) {
         h[0..(h.len() - suffix.len())]
     } else {
         h[0..]
@@ -2570,8 +2578,8 @@ priv fn ws_origin_allowed(req_text: str) -> bool {
         .None => return false
     }
     let ot = origin.trim()
-    let origin_is_tls = (ot.len() >= 8 && ascii_eq_ignore_case(ot[0..8], "https://"))
-        || (ot.len() >= 6 && ascii_eq_ignore_case(ot[0..6], "wss://"))
+    let origin_is_tls = ascii_starts_with_ignore_case(ot, "https://")
+        || ascii_starts_with_ignore_case(ot, "wss://")
     let clean_o = blooddesk.qr.clean_public_host(origin)
     let clean_h = host.trim()
     if clean_o.is_empty() || clean_h.is_empty() { return false }
