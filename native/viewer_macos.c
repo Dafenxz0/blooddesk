@@ -1642,8 +1642,17 @@ static int mv_pb_load(void **out_pb, void **out_nsstr, void *(**out_sel)(const c
 
 static pthread_mutex_t g_mv_pb_mu = PTHREAD_MUTEX_INITIALIZER;
 
+// Same limit as the host (CLIPBOARD_MAX_BYTES). Longer text is cut before a UTF-8 character, never inside it.
+#define MV_CLIP_TEXT_MAX (1024u * 1024u)
+static size_t mv_clip_text_len(const uint8_t *s, size_t n) {
+    if (n <= MV_CLIP_TEXT_MAX) return n;
+    n = MV_CLIP_TEXT_MAX;
+    while (n > 0 && (s[n] & 0xC0u) == 0x80u) n--;
+    return n;
+}
+
 static void mv_pbcopy(const uint8_t *data, size_t len) {
-    if (!data || len == 0 || len > 65536) return;
+    if (!data || len == 0 || len > MV_CLIP_TEXT_MAX) return;
     pthread_mutex_lock(&g_mv_pb_mu);
     void *pb = NULL, *nsCls = NULL, *fSend = NULL;
     void *(*fSel)(const char *) = NULL;
@@ -1726,7 +1735,7 @@ static void mv_sync_pbpaste_to_host(MvApp *a) {
         if (u) {
             size_t n = strlen(u);
             if (n > 0) {
-                if (n > 65536) n = 65536;
+                n = mv_clip_text_len((const uint8_t *)u, n);
                 copy = (uint8_t *)malloc(n);
                 if (copy) {
                     memcpy(copy, u, n);
@@ -2323,6 +2332,16 @@ static int mv_run_selftest(void) {
         if (viewer.monitor_info != 0x0201) return -9;
         mv_monitor_info(&viewer, invalid[i], i == 0 ? 1 : 2);
         if (viewer.monitor_info) return -9;
+    }
+    // Clipboard text: more than 64 KB goes whole, over 1 MiB it ends before a character that does not fit
+    {
+        uint8_t *txt = (uint8_t *)malloc(MV_CLIP_TEXT_MAX + 1);
+        if (!txt) return -13;
+        memset(txt, 'a', MV_CLIP_TEXT_MAX + 1);
+        memcpy(txt + MV_CLIP_TEXT_MAX - 1, "\xC8\x99", 2); // U+0219 across the limit
+        int ok = mv_clip_text_len(txt, 70000) == 70000 && mv_clip_text_len(txt, MV_CLIP_TEXT_MAX + 1) == MV_CLIP_TEXT_MAX - 1;
+        free(txt);
+        if (!ok) { fprintf(stderr, "[blooddesk] clipboard text limit check FAILED\n"); return -13; }
     }
     printf("PASS: macOS native viewer self-test (NIST AES-256-GCM + X25519 + TargetParser + VideoToolbox + Security + AppKit/CG/QuartzCore + MonitorInfo)\n");
     return 0;
