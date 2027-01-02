@@ -20,6 +20,7 @@ int32_t bd_rgba_downscale_2x(
     if (!src || !dst || src_w < 2 || src_h < 2) return -1;
     uint32_t dw = src_w >> 1;
     uint32_t dh = src_h >> 1;
+    if ((size_t)dw > (size_t)INT32_MAX / 4u || (size_t)dh > (size_t)INT32_MAX / ((size_t)dw * 4u)) return -2;
     size_t need = (size_t)dw * (size_t)dh * 4u;
     if (dst_cap < need) return -2;
     size_t sstride = (size_t)src_w * 4u;

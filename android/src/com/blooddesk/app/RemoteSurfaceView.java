@@ -552,7 +552,7 @@ public final class RemoteSurfaceView extends FrameLayout implements TextureView.
         drainThread = null;
         if (dt != null && dt != Thread.currentThread()) {
             dt.interrupt();
-            try { dt.join(30L); } catch (InterruptedException ignored) {}
+            try { dt.join(250L); } catch (InterruptedException ignored) {}
         }
         MediaCodec c = h264Codec;
         h264Codec = null;

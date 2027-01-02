@@ -1098,17 +1098,30 @@ static int mv_tofu_check_der(const uint8_t *der, size_t dlen, const char *host, 
             }
         }
         fclose(f);
+    } else if (errno != ENOENT) {
+        fprintf(stderr, "[blooddesk] TLS error: cannot open %s (%s)\n", path, strerror(errno));
+        return 0;
     }
     int fd = open(path, O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW, 0600);
-    if (fd >= 0) {
-        struct stat st;
-        if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode)) {
-            fchmod(fd, 0600);
-            char rec[320];
-            int rn = snprintf(rec, sizeof(rec), "%s %s\n", key, fp);
-            if (rn > 0) { ssize_t w = write(fd, rec, (size_t)rn); (void)w; }
+    if (fd < 0) {
+        fprintf(stderr, "[blooddesk] TLS error: cannot write %s (%s)\n", path, strerror(errno));
+        return 0;
+    }
+    int pinned = 0;
+    struct stat st;
+    if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode)) {
+        fchmod(fd, 0600);
+        char rec[320];
+        int rn = snprintf(rec, sizeof(rec), "%s %s\n", key, fp);
+        if (rn > 0 && (size_t)rn < sizeof(rec)) {
+            ssize_t w = write(fd, rec, (size_t)rn);
+            if (w == (ssize_t)rn) pinned = 1;
         }
-        close(fd);
+    }
+    close(fd);
+    if (!pinned) {
+        fprintf(stderr, "[blooddesk] TLS error: failed to write TOFU pin to %s\n", path);
+        return 0;
     }
     fprintf(stderr, "[blooddesk] TOFU pinned %s -> sha256:%.16s... (%s)\n", key, fp, path);
     return 1;
@@ -1627,13 +1640,19 @@ static int mv_pb_load(void **out_pb, void **out_nsstr, void *(**out_sel)(const c
     return 1;
 }
 
+static pthread_mutex_t g_mv_pb_mu = PTHREAD_MUTEX_INITIALIZER;
+
 static void mv_pbcopy(const uint8_t *data, size_t len) {
     if (!data || len == 0 || len > 65536) return;
+    pthread_mutex_lock(&g_mv_pb_mu);
     void *pb = NULL, *nsCls = NULL, *fSend = NULL;
     void *(*fSel)(const char *) = NULL;
     void *(*fPP)(void) = NULL;
     void (*fPop)(void *) = NULL;
-    if (!mv_pb_load(&pb, &nsCls, &fSel, &fSend, &fPP, &fPop)) return;
+    if (!mv_pb_load(&pb, &nsCls, &fSel, &fSend, &fPP, &fPop)) {
+        pthread_mutex_unlock(&g_mv_pb_mu);
+        return;
+    }
     void *pool = fPP ? fPP() : NULL;
     void *ptype = ((void *(*)(void *, void *, const char *))fSend)(nsCls, fSel("stringWithUTF8String:"), "public.utf8-plain-text");
     void *ns = ((void *(*)(void *, void *))fSend)(nsCls, fSel("alloc"));
@@ -1644,20 +1663,28 @@ static void mv_pbcopy(const uint8_t *data, size_t len) {
     }
     if (ns) ((void (*)(void *, void *))fSend)(ns, fSel("release"));
     if (pool && fPop) fPop(pool);
+    pthread_mutex_unlock(&g_mv_pb_mu);
 }
 
 static void mv_pbcopy_png(const uint8_t *data, size_t len) {
     static const uint8_t PNG_MAGIC[8] = { 0x89u, 'P', 'N', 'G', 0x0Du, 0x0Au, 0x1Au, 0x0Au };
     if (!data || len < 8 || len > 16u * 1024u * 1024u || memcmp(data, PNG_MAGIC, 8) != 0) return;
+    pthread_mutex_lock(&g_mv_pb_mu);
     void *lo = dlopen("/usr/lib/libobjc.A.dylib", RTLD_LAZY);
     void *pb = NULL, *nsCls = NULL, *fSend = NULL;
     void *(*fSel)(const char *) = NULL;
     void *(*fPP)(void) = NULL;
     void (*fPop)(void *) = NULL;
-    if (!lo || !mv_pb_load(&pb, &nsCls, &fSel, &fSend, &fPP, &fPop)) return;
+    if (!lo || !mv_pb_load(&pb, &nsCls, &fSel, &fSend, &fPP, &fPop)) {
+        pthread_mutex_unlock(&g_mv_pb_mu);
+        return;
+    }
     void *(*fCls)(const char *) = (void *(*)(const char *))dlsym(lo, "objc_getClass");
     void *ndCls = fCls ? fCls("NSData") : NULL;
-    if (!ndCls) return;
+    if (!ndCls) {
+        pthread_mutex_unlock(&g_mv_pb_mu);
+        return;
+    }
     void *pool = fPP ? fPP() : NULL;
     void *ptype = ((void *(*)(void *, void *, const char *))fSend)(nsCls, fSel("stringWithUTF8String:"), "public.png");
     void *nd = ((void *(*)(void *, void *, const void *, unsigned long))fSend)(ndCls, fSel("dataWithBytes:length:"), data, (unsigned long)len);
@@ -1666,14 +1693,21 @@ static void mv_pbcopy_png(const uint8_t *data, size_t len) {
         ((uint8_t (*)(void *, void *, void *, void *))fSend)(pb, fSel("setData:forType:"), nd, ptype);
     }
     if (pool && fPop) fPop(pool);
+    pthread_mutex_unlock(&g_mv_pb_mu);
 }
 
 static void mv_sync_pbpaste_to_host(MvApp *a) {
+    uint8_t *copy = NULL;
+    size_t copy_len = 0;
+    pthread_mutex_lock(&g_mv_pb_mu);
     void *pb = NULL, *nsCls = NULL, *fSend = NULL;
     void *(*fSel)(const char *) = NULL;
     void *(*fPP)(void) = NULL;
     void (*fPop)(void *) = NULL;
-    if (!mv_pb_load(&pb, &nsCls, &fSel, &fSend, &fPP, &fPop)) return;
+    if (!mv_pb_load(&pb, &nsCls, &fSel, &fSend, &fPP, &fPop)) {
+        pthread_mutex_unlock(&g_mv_pb_mu);
+        return;
+    }
     void *pool = fPP ? fPP() : NULL;
     void *types = ((void *(*)(void *, void *))fSend)(pb, fSel("types"));
     int concealed = 0;
@@ -1693,11 +1727,20 @@ static void mv_sync_pbpaste_to_host(MvApp *a) {
             size_t n = strlen(u);
             if (n > 0) {
                 if (n > 65536) n = 65536;
-                mv_send_bdk(a, MV_KIND_CLIPBOARD, 0, (const uint8_t *)u, n);
+                copy = (uint8_t *)malloc(n);
+                if (copy) {
+                    memcpy(copy, u, n);
+                    copy_len = n;
+                }
             }
         }
     }
     if (pool && fPop) fPop(pool);
+    pthread_mutex_unlock(&g_mv_pb_mu);
+    if (copy && copy_len > 0) {
+        mv_send_bdk(a, MV_KIND_CLIPBOARD, 0, copy, copy_len);
+    }
+    free(copy);
 }
 
 static void mv_pbkdf2_hmac_sha256(const uint8_t *pw, size_t pw_len, const char *salt_hex, uint32_t iter, uint8_t out[32]) {

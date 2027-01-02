@@ -918,11 +918,6 @@ int32_t bd_h264_encode_rgba(
             capi_set_bitrate(g_capi, bitrate_bps);
             g_enc_bitrate = bitrate_bps;
         }
-        if (force_key || g_force_next_key) {
-            VARIANT vk; vk.vt = VT_UI4; vk.ulVal = 1;
-            ICodecAPI_SetValue(g_capi, &CODECAPI_AVEncVideoForceKeyFrame, &vk);
-            g_force_next_key = 0;
-        }
     }
 
     g_last_enc_timed_out = 0;
@@ -968,6 +963,12 @@ int32_t bd_h264_encode_rgba(
         }
     }
 
+    int want_key = (force_key || g_force_next_key);
+    if (g_capi && want_key) {
+        VARIANT vk; vk.vt = VT_UI4; vk.ulVal = 1;
+        ICodecAPI_SetValue(g_capi, &CODECAPI_AVEncVideoForceKeyFrame, &vk);
+    }
+
     size_t in_sz = g_is_hdr10 ? (nv12_sz * 2u) : nv12_sz;
     IMFSample *sample = NULL;
     IMFMediaBuffer *buf = NULL;
@@ -999,6 +1000,7 @@ int32_t bd_h264_encode_rgba(
     IMFMediaBuffer_Release(buf);
     IMFSample_Release(sample);
     if (FAILED(hr)) return -4;
+    if (want_key) g_force_next_key = 0;
 
     memcpy(g_nv12_prev, g_nv12_cur, nv12_sz);
     g_has_prev = 1;
@@ -1651,11 +1653,6 @@ static int32_t encode_nv12_buffer_ex(
             capi_set_bitrate(g_capi, bitrate_bps);
             g_enc_bitrate = bitrate_bps;
         }
-        if (force_key || g_force_next_key) {
-            VARIANT vk; vk.vt = VT_UI4; vk.ulVal = 1;
-            ICodecAPI_SetValue(g_capi, &CODECAPI_AVEncVideoForceKeyFrame, &vk);
-            g_force_next_key = 0;
-        }
     }
 
     g_last_enc_timed_out = 0;
@@ -1700,6 +1697,12 @@ static int32_t encode_nv12_buffer_ex(
         }
     }
 
+    int want_key = (force_key || g_force_next_key);
+    if (g_capi && want_key) {
+        VARIANT vk; vk.vt = VT_UI4; vk.ulVal = 1;
+        ICodecAPI_SetValue(g_capi, &CODECAPI_AVEncVideoForceKeyFrame, &vk);
+    }
+
     IMFSample *sample = NULL;
     if (FAILED(MFCreateSample(&sample)) || !sample) {
         IMFMediaBuffer_Release(buf);
@@ -1715,6 +1718,7 @@ static int32_t encode_nv12_buffer_ex(
     IMFMediaBuffer_Release(buf);
     IMFSample_Release(sample);
     if (FAILED(hr)) return -4;
+    if (want_key) g_force_next_key = 0;
 
     if (g_is_async && g_evg) {
         for (int tries = 0; tries < 8; tries++) {

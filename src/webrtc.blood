@@ -488,9 +488,14 @@ priv fn sanitize_sdp_fmtp(raw: str) -> str {
 priv fn extract_sdp_mid(sdp: str) -> str {
     if sdp.len() > MAX_SDP_OFFER_BYTES { return "0" }
     let lines = sdp.split("\n")
+    let in_video = false
     for i in 0..lines.len() {
         let l = lines[i].trim()
-        if l.starts_with("a=mid:") {
+        if l.starts_with("m=") {
+            in_video = l.starts_with("m=video ")
+            continue
+        }
+        if in_video && l.starts_with("a=mid:") {
             let cand = l[6..l.len()]
             if cand.is_empty() || cand.len() > 64 { return "0" }
             for j in 0..cand.len() {
@@ -568,16 +573,17 @@ pub fn build_sdp_answer(
     if use_fec { pts_buf.push_str(" ${parsed.flexfec_pt.to_u64()}") }
     let pts_list = pts_buf.to_str() ?? pt_s.clone()
     let primary_ip = if cand_ips.len() > 0 { cand_ips[0].clone() } else { "127.0.0.1" }
+    let ip_ver = if primary_ip.contains(":") { "IP6" } else { "IP4" }
 
     let out = std.bytes.Bytes.with_capacity(1500)
     out.push_str("v=0\r\n")
-    out.push_str("o=- 424242 2 IN IP4 $primary_ip\r\n")
+    out.push_str("o=- 424242 2 IN $ip_ver $primary_ip\r\n")
     out.push_str("s=BloodDesk\r\n")
     out.push_str("t=0 0\r\n")
     out.push_str("a=ice-lite\r\n")
     out.push_str("a=group:BUNDLE $mid\r\n")
     out.push_str("m=video ${udp_port.to_u64()} UDP/TLS/RTP/SAVPF $pts_list\r\n")
-    out.push_str("c=IN IP4 $primary_ip\r\n")
+    out.push_str("c=IN $ip_ver $primary_ip\r\n")
     out.push_str("a=mid:$mid\r\n")
     out.push_str("a=sendonly\r\n")
     out.push_str("a=rtcp-mux\r\n")
@@ -648,7 +654,7 @@ priv fn stun_check_attrs(req: [u8], local_ufrag: str, ice_pwd: str) -> bool {
         let padded = if rem == 0 { alen } else { alen + (4 - rem) }
         if off + 4 + padded > end { return false }
         if atype == 0x0006 {
-            if saw_mi { return false }
+            if saw_username || saw_mi { return false }
             if !local_ufrag.is_empty() {
                 let uvb = std.bytes.of_str(local_ufrag).view_of()
                 if alen <= uvb.len { return false }
@@ -1012,12 +1018,11 @@ pub fn WebRtcSession.init_from_offer(
     }
     let fp = format_cert_fingerprint(cert_der.view_of())
 
-    let uport = blooddesk.platform.DeskPlatform.udp_open(0)
-    if uport <= 0 || uport > 65_535 { return .None }
-
     let rnd = std.sys.Random.bytes(88) catch {
         std.os.Errno { .. } => return .None
     }
+    let uport = blooddesk.platform.DeskPlatform.udp_open(0)
+    if uport <= 0 || uport > 65_535 { return .None }
     let srv_rand: [u8; 32] = [0; 32]
     let srv_sk: [u8; 32] = [0; 32]
     for i in 0..32 {
@@ -1146,9 +1151,9 @@ pub fn WebRtcSession.on_udp_packet(
             let _ = blooddesk.platform.DeskPlatform.udp_send(peer_ip, peer_port, resp.view_of())
         }
     } else if b0 >= 20 && b0 <= 63 {
-        // DTLS 1.2 (RFC 6347) — validate record header and keep first valid peer pinned.
+        // DTLS 1.2 (RFC 6347) — require STUN-authenticated pinned peer first (ICE-lite).
         if !is_valid_dtls_datagram(pkt) { return }
-        if s.peer_port != 0 && (peer_ip != s.peer_ip || peer_port != s.peer_port) { return }
+        if s.peer_port == 0 || peer_ip != s.peer_ip || peer_port != s.peer_port { return }
         handle_dtls_datagram(mut s, pkt, peer_ip, peer_port)
     } else if b0 >= 128 && b0 <= 191 && s.ready {
         // SRTCP (NACK / PLI / FIR / RR)
@@ -1472,10 +1477,7 @@ priv fn process_client_hello(mut s: WebRtcSession, ch_hs: [u8], _mseq: u16, peer
     let fvec: Vec<u8> = Vec.filled<u8>(fv.len, 0)
     for i in 0..fv.len { fvec[i] = fv[i] }
 
-    if s.peer_port == 0 {
-        s.peer_ip = peer_ip
-        s.peer_port = peer_port
-    }
+    if s.peer_port == 0 || peer_ip != s.peer_ip || peer_port != s.peer_port { return }
     let now_hs = std.perf.now_ns()
     s.flight1_pkts = []
     let _ = blooddesk.platform.DeskPlatform.udp_send(s.peer_ip, s.peer_port, fvec.view_of())

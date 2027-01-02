@@ -567,3 +567,89 @@ test "extract_request_token and is_loopback_host reject non-ascii prefix boundar
     assert is_loopback_host("127.0.0.1:8080")
     assert is_loopback_host("[::1]:8080")
 }
+
+test "run_shell_client rejects empty PIN with exit code 2 before connecting" {
+    provide {
+        std.sim.SimClockStore(),
+        std.sim.SimNetStore(),
+        std.sim.SimTapeStore(),
+        std.sim.NetEnv,
+        std.sys.Random.Live,
+        std.sys.Stdio.Null,
+        blooddesk.platform.NativeHost,
+        blooddesk.platform.DeskPlatform.Live,
+    } {
+        assert run_shell_client("127.0.0.1:21118", "") == 2
+    }
+}
+
+test "tick_relay_keepalive rotates relay index on failure when multiple relays configured" {
+    provide {
+        std.sim.SimClockStore(),
+        std.sim.SimNetStore(),
+        std.sim.SimTapeStore(),
+        std.sim.NetEnv,
+        blooddesk.platform.NativeHost,
+        blooddesk.platform.DeskPlatform.Live,
+    } {
+        let addrs: Vec<std.sys.SocketAddr> = []
+        match resolve_socket_addr("127.0.0.1:21116") {
+            .Some(sa) => addrs.push(sa)
+            .None => assert false
+        }
+        match resolve_socket_addr("127.0.0.1:21117") {
+            .Some(sa) => addrs.push(sa)
+            .None => assert false
+        }
+        let seed: [u8; 32] = [7; 32]
+        let ident = blooddesk.crypto.PeerIdentity.from_seed(seed)
+        let ka = RelayKeepalive {
+            addrs: move addrs
+            idx: 0
+            device_id: blooddesk.crypto.device_id_from_pubkey(ident.pubkey)
+            pubkey_hex: blooddesk.crypto.pubkey_to_hex(ident.pubkey)
+            identity: ident
+            relay_key: ""
+            next_reg_ns: 0
+            backoff_ns: RELAY_BACKOFF_MIN_NS
+            last_reg_ts_ns: 0
+        }
+        tick_relay_keepalive(mut ka, "127.0.0.1", 21118, 1_000)
+        assert ka.idx == 1
+        tick_relay_keepalive(mut ka, "127.0.0.1", 21118, ka.next_reg_ns)
+        assert ka.idx == 0
+    }
+}
+
+test "ActiveBridge half-close still drains opposite direction before closing" {
+    provide {
+        std.sim.SimClockStore(),
+        std.sim.SimNetStore(),
+        std.sim.SimTapeStore(),
+        std.sim.NetEnv,
+    } {
+        let (peer_a, srv_a) = std.sim.SimNet.pair()?
+        defer std.sys.Net.close_quiet(move peer_a)
+        let ba = BridgePeer { conn: blooddesk.lan_tls.Conn.plain(move srv_a), is_ws: true, ws_buf: std.bytes.Bytes.with_capacity(64), ws_off: 0 }
+        defer ba.conn.close()
+        let (peer_b, srv_b) = std.sim.SimNet.pair()?
+        defer std.sys.Net.close_quiet(move peer_b)
+        let bb = BridgePeer { conn: blooddesk.lan_tls.Conn.plain(move srv_b), is_ws: false, ws_buf: std.bytes.Bytes.with_capacity(0), ws_off: 0 }
+        defer bb.conn.close()
+        // Send a masked RFC 6455 OP_CLOSE from peer_a while peer_b has buffered final bytes.
+        let ws_close: [u8; 6] = [0x88, 0x80, 0, 0, 0, 0]
+        send_all(peer_a, ws_close)?
+        send_all(peer_b, std.bytes.of_str("FINAL-REPLY").view_of())?
+        let pbuf = std.bytes.Bytes.with_capacity(64)
+        let wtmp = std.bytes.Bytes.with_capacity(64)
+        let (alive_a, moved_a) = pump_bridge_dir(mut ba, mut bb, mut pbuf, mut wtmp)
+        let (alive_b, moved_b) = pump_bridge_dir(mut bb, mut ba, mut pbuf, mut wtmp)
+        assert !alive_a && moved_a == 0
+        assert alive_b && moved_b == 11
+        let rx_a = std.bytes.Bytes.with_capacity(64)
+        let _ = std.sys.Net.recv_upto(peer_a, mut rx_a, 64)?
+        let fr = blooddesk.web.ws_decode_frame(rx_a.view_of(), 64)?
+        assert fr.opcode == blooddesk.web.OP_BINARY
+        assert std.text.from_utf8_slice(fr.payload.view_of())? == "FINAL-REPLY"
+    }
+}

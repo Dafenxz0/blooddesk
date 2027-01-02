@@ -113,7 +113,7 @@ elif [ "$CHANNEL" = "nightly" ]; then
   if command -v python3 >/dev/null 2>&1; then
     TAG="$(python3 -c 'import json,sys; d=json.load(sys.stdin); print((d[0] if isinstance(d,list) and d else d).get("tag_name",""))' < "$JSON_TMP" 2>/dev/null || true)"
   else
-    TAG="$(tr -d '\r\n' < "$JSON_TMP" | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)"
+    TAG="$(tr -d '\r\n' < "$JSON_TMP" | grep -o '"tag_name"[[:space:]]*:[[:space:]]*"[^"]*"' | head -n 1 | sed 's/.*"\([^"]*\)"$/\1/')"
   fi
   rm -f "$JSON_TMP"
   if ! printf '%s\n' "$TAG" | grep -Eq '^v?[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.]+)?$'; then

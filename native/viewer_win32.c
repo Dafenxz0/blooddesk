@@ -2409,6 +2409,7 @@ static DWORD WINAPI vw_upload_thread(LPVOID param) {
 
         DWORD http_sc = 0;
         int ok = 0;
+        int tofu_failed = 0;
         if (hSes && hCon && hReq && g_vw.running) {
             DWORD redir = WINHTTP_DISABLE_REDIRECTS;
             WinHttpSetOption(hReq, WINHTTP_OPTION_DISABLE_FEATURE, &redir, sizeof(redir));
@@ -2428,21 +2429,32 @@ static DWORD WINAPI vw_upload_thread(LPVOID param) {
                 tofu_ctx.tok_hdr = wtok_hdr;
                 send_hdr = L"Content-Type: application/octet-stream\r\n";
                 send_ctx = (DWORD_PTR)&tofu_ctx;
+                EnterCriticalSection(&g_vw.upload_cs);
+                if (g_vw.hUpReq != hReq) {
+                    LeaveCriticalSection(&g_vw.upload_cs);
+                    goto upload_done;
+                }
                 WinHttpSetStatusCallback(hReq, vw_upload_status_cb, WINHTTP_CALLBACK_FLAG_SEND_REQUEST, 0);
+                LeaveCriticalSection(&g_vw.upload_cs);
             }
             BOOL sent_req = WinHttpSendRequest(hReq, send_hdr, (DWORD)-1L,
                     WINHTTP_NO_REQUEST_DATA, 0, (DWORD)total, send_ctx);
             if (is_lan_tls) {
-                WinHttpSetStatusCallback(hReq, NULL, 0, 0);
+                EnterCriticalSection(&g_vw.upload_cs);
+                if (g_vw.hUpReq == hReq) {
+                    WinHttpSetStatusCallback(hReq, NULL, 0, 0);
+                }
+                LeaveCriticalSection(&g_vw.upload_cs);
+            }
+            if (is_lan_tls && tofu_ctx.failed) {
+                tofu_failed = 1;
+                vw_set_status(tofu_ctx.err[0] ? tofu_ctx.err : "TLS TOFU verification failed");
+                if (IsWindow(g_vw.hwnd)) PostMessageW(g_vw.hwnd, WM_BD_STATUS, 0, 0);
+                ok = 0;
+                http_sc = 0;
+                goto upload_done;
             }
             if (sent_req) {
-                if (is_lan_tls && tofu_ctx.failed) {
-                    vw_set_status(tofu_ctx.err[0] ? tofu_ctx.err : "TLS TOFU verification failed");
-                    if (IsWindow(g_vw.hwnd)) PostMessageW(g_vw.hwnd, WM_BD_STATUS, 0, 0);
-                    ok = 0;
-                    http_sc = 0;
-                    goto upload_done;
-                }
                 uint8_t chunk[65536];
                 uint64_t sent = 0;
                 int last_pct = -1;
@@ -2483,6 +2495,7 @@ upload_done:
 
         char res_msg[128];
         if (ok) snprintf(res_msg, sizeof(res_msg), "Uploaded %.64s", name_utf8);
+        else if (tofu_failed) snprintf(res_msg, sizeof(res_msg), "Upload aborted: TLS pin mismatch");
         else if (http_sc > 0) snprintf(res_msg, sizeof(res_msg), "Upload failed (HTTP %lu)", (unsigned long)http_sc);
         else snprintf(res_msg, sizeof(res_msg), "Upload failed: %.64s", name_utf8);
         vw_set_upload_text(res_msg);
@@ -2897,7 +2910,19 @@ static int vw_tofu_check_cert(HINTERNET hReq, const char *host, uint16_t port, c
         if (err_out && err_cap) snprintf(err_out, err_cap, "TLS error: known_hosts path too long");
         return 0;
     }
-    FILE *f = _wfopen(path, L"rb");
+    DWORD attr = GetFileAttributesW(path);
+    if (attr != INVALID_FILE_ATTRIBUTES && (attr & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) != 0) {
+        if (err_out && err_cap) snprintf(err_out, err_cap, "TLS error: known_hosts must not be a reparse point");
+        return 0;
+    }
+    if (attr == INVALID_FILE_ATTRIBUTES) {
+        DWORD le = GetLastError();
+        if (le != ERROR_FILE_NOT_FOUND && le != ERROR_PATH_NOT_FOUND) {
+            if (err_out && err_cap) snprintf(err_out, err_cap, "TLS error: cannot inspect known_hosts");
+            return 0;
+        }
+    }
+    FILE *f = (attr != INVALID_FILE_ATTRIBUTES) ? _wfopen(path, L"rb") : NULL;
     if (f) {
         char line[512];
         while (fgets(line, sizeof(line), f)) {
@@ -2922,6 +2947,11 @@ static int vw_tofu_check_cert(HINTERNET hReq, const char *host, uint16_t port, c
         fclose(f);
     }
     // TOFU: first seen — record fingerprint
+    attr = GetFileAttributesW(path);
+    if (attr != INVALID_FILE_ATTRIBUTES && (attr & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) != 0) {
+        if (err_out && err_cap) snprintf(err_out, err_cap, "TLS error: known_hosts must not be a reparse point");
+        return 0;
+    }
     f = _wfopen(path, L"ab");
     if (f) {
         fprintf(f, "%s %s\n", key, fp);

@@ -6,6 +6,7 @@ import android.graphics.Color;
 import android.graphics.Paint;
 import android.graphics.RectF;
 import android.graphics.Typeface;
+import android.os.SystemClock;
 import android.util.SparseIntArray;
 import android.view.HapticFeedbackConstants;
 import android.view.MotionEvent;
@@ -40,6 +41,9 @@ public final class GamePadOverlayView extends View {
     private final Listener listener;
     private final PadBtn[] buttons;
     private final SparseIntArray pointerToBtn = new SparseIntArray();
+    private View passThroughTarget;
+    private boolean forwardingToTarget = false;
+    private long fwdDownTime = 0L;
     private final Paint fillPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint pressFillPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint borderPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
@@ -90,12 +94,23 @@ public final class GamePadOverlayView extends View {
         textPaint.setColor(Color.argb(232, 245, 246, 248));
     }
 
+    public void setPassThroughTarget(View target) {
+        this.passThroughTarget = target;
+    }
+
     public void setHapticsEnabled(boolean enabled) {
         this.hapticsEnabled = enabled;
     }
 
     public void releaseAll() {
         pointerToBtn.clear();
+        if (forwardingToTarget && passThroughTarget != null) {
+            long now = SystemClock.uptimeMillis();
+            MotionEvent cancel = MotionEvent.obtain(fwdDownTime, now, MotionEvent.ACTION_CANCEL, 0f, 0f, 0);
+            passThroughTarget.dispatchTouchEvent(cancel);
+            cancel.recycle();
+        }
+        forwardingToTarget = false;
         for (PadBtn b : buttons) {
             if (b.pressCount > 0) {
                 b.pressCount = 0;
@@ -182,6 +197,77 @@ public final class GamePadOverlayView extends View {
         else listener.onGameKey(b.code, down);
     }
 
+    private void forwardUnclaimed(MotionEvent ev, int action, int actionIdx) {
+        if (passThroughTarget == null) return;
+        int total = ev.getPointerCount();
+        int unclaimed = 0;
+        int mappedIdx = -1;
+        for (int p = 0; p < total; p++) {
+            if (pointerToBtn.get(ev.getPointerId(p), -1) < 0) {
+                if (p == actionIdx) mappedIdx = unclaimed;
+                unclaimed++;
+            }
+        }
+        if (unclaimed == 0) {
+            if (action == MotionEvent.ACTION_CANCEL && forwardingToTarget) {
+                MotionEvent cancel = MotionEvent.obtain(fwdDownTime, ev.getEventTime(), MotionEvent.ACTION_CANCEL, 0f, 0f, 0);
+                passThroughTarget.dispatchTouchEvent(cancel);
+                cancel.recycle();
+                forwardingToTarget = false;
+            }
+            return;
+        }
+        int mappedAction;
+        if (action == MotionEvent.ACTION_POINTER_DOWN) {
+            if (unclaimed == 1) {
+                mappedAction = MotionEvent.ACTION_DOWN;
+                fwdDownTime = ev.getEventTime();
+                forwardingToTarget = true;
+            } else {
+                mappedAction = MotionEvent.ACTION_POINTER_DOWN | (Math.max(0, mappedIdx) << MotionEvent.ACTION_POINTER_INDEX_SHIFT);
+            }
+        } else if (action == MotionEvent.ACTION_POINTER_UP || action == MotionEvent.ACTION_UP) {
+            if (!forwardingToTarget) return;
+            if (unclaimed == 1) {
+                mappedAction = MotionEvent.ACTION_UP;
+                forwardingToTarget = false;
+            } else {
+                mappedAction = MotionEvent.ACTION_POINTER_UP | (Math.max(0, mappedIdx) << MotionEvent.ACTION_POINTER_INDEX_SHIFT);
+            }
+        } else if (action == MotionEvent.ACTION_MOVE) {
+            if (!forwardingToTarget) return;
+            mappedAction = MotionEvent.ACTION_MOVE;
+        } else if (action == MotionEvent.ACTION_CANCEL) {
+            if (!forwardingToTarget) return;
+            mappedAction = MotionEvent.ACTION_CANCEL;
+            forwardingToTarget = false;
+        } else {
+            return;
+        }
+        MotionEvent.PointerProperties[] props = new MotionEvent.PointerProperties[unclaimed];
+        MotionEvent.PointerCoords[] coords = new MotionEvent.PointerCoords[unclaimed];
+        float dx = getLeft() - passThroughTarget.getLeft();
+        float dy = getTop() - passThroughTarget.getTop();
+        int k = 0;
+        for (int p = 0; p < total; p++) {
+            if (pointerToBtn.get(ev.getPointerId(p), -1) < 0) {
+                props[k] = new MotionEvent.PointerProperties();
+                coords[k] = new MotionEvent.PointerCoords();
+                ev.getPointerProperties(p, props[k]);
+                ev.getPointerCoords(p, coords[k]);
+                coords[k].x += dx;
+                coords[k].y += dy;
+                k++;
+            }
+        }
+        MotionEvent fwd = MotionEvent.obtain(
+                fwdDownTime, ev.getEventTime(), mappedAction, unclaimed, props, coords,
+                ev.getMetaState(), ev.getButtonState(), ev.getXPrecision(), ev.getYPrecision(),
+                ev.getDeviceId(), ev.getEdgeFlags(), ev.getSource(), ev.getFlags());
+        passThroughTarget.dispatchTouchEvent(fwd);
+        fwd.recycle();
+    }
+
     @Override
     public boolean onTouchEvent(MotionEvent ev) {
         if (getVisibility() != VISIBLE) return false;
@@ -191,7 +277,13 @@ public final class GamePadOverlayView extends View {
 
         if (action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_POINTER_DOWN) {
             int bi = hitButton(ev.getX(idx), ev.getY(idx));
-            if (bi < 0) return pointerToBtn.size() > 0;
+            if (bi < 0) {
+                if (action == MotionEvent.ACTION_POINTER_DOWN && passThroughTarget != null) {
+                    forwardUnclaimed(ev, action, idx);
+                    return true;
+                }
+                return pointerToBtn.size() > 0 || forwardingToTarget;
+            }
             pointerToBtn.put(pid, bi);
             PadBtn b = buttons[bi];
             if (b.pressCount == 0) {
@@ -203,7 +295,7 @@ public final class GamePadOverlayView extends View {
             return true;
         }
         if (action == MotionEvent.ACTION_MOVE) {
-            if (pointerToBtn.size() == 0) return false;
+            if (pointerToBtn.size() == 0 && !forwardingToTarget) return false;
             // Allow smooth thumb sliding across WASD diamond!
             boolean changed = false;
             for (int p = 0; p < ev.getPointerCount(); p++) {
@@ -223,6 +315,7 @@ public final class GamePadOverlayView extends View {
                 }
             }
             if (changed) invalidate();
+            if (forwardingToTarget) forwardUnclaimed(ev, action, idx);
             return true;
         }
         if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_POINTER_UP) {
@@ -235,12 +328,17 @@ public final class GamePadOverlayView extends View {
                 invalidate();
                 return true;
             }
+            if (forwardingToTarget) {
+                forwardUnclaimed(ev, action, idx);
+                return true;
+            }
             return pointerToBtn.size() > 0;
         }
         if (action == MotionEvent.ACTION_CANCEL) {
+            forwardUnclaimed(ev, action, idx);
             releaseAll();
             return true;
         }
-        return pointerToBtn.size() > 0;
+        return pointerToBtn.size() > 0 || forwardingToTarget;
     }
 }

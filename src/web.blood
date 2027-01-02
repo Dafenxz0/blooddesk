@@ -285,7 +285,7 @@ pub fn viewer_html(
 <html lang="en">
 <head>
 <meta charset="utf-8" />
-<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no" />
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover" />
 <meta name="theme-color" content="#090A0E" />
 <meta name="mobile-web-app-capable" content="yes" />
 <link rel="manifest" href="/manifest.webmanifest" />
@@ -329,20 +329,22 @@ pub fn viewer_html(
 
   /* RustDesk-style top floating session pill (collapsible to maximize screen) */
   .dock-wrap {
-    position: fixed; top: 0; left: 50%; transform: translateX(-50%); z-index: 20;
+    position: fixed; top: env(safe-area-inset-top, 0px); left: 50%; transform: translateX(-50%); z-index: 20;
+    padding-left: env(safe-area-inset-left, 0px); padding-right: env(safe-area-inset-right, 0px);
     display: flex; flex-direction: column; align-items: center;
     transition: transform 200ms var(--ease);
   }
   .dock-wrap.hidden-ui { display: none; }
-  .dock-wrap.collapsed { transform: translate(-50%, -44px); }
+  .dock-wrap.collapsed { transform: translate(-50%, calc(-44px - env(safe-area-inset-top, 0px))); }
   .dock {
     height: 44px; padding: 0 8px 0 12px;
-    max-width: 100vw; overflow-x: auto; overflow-y: hidden; scrollbar-width: none;
+    max-width: calc(100vw - 24px); overflow-x: auto; overflow-y: hidden; -webkit-overflow-scrolling: touch; scrollbar-width: none;
     background: rgba(17, 19, 25, 0.94); border: 1px solid var(--border-hi); border-top: 0;
     border-radius: 0 0 12px 12px;
     display: flex; align-items: center; gap: 6px;
     box-shadow: 0 10px 30px rgba(0, 0, 0, 0.45);
   }
+  .dock::-webkit-scrollbar { display: none; }
   .dock-handle {
     width: 44px; height: 14px; border: 1px solid var(--border-hi); border-top: 0;
     border-radius: 0 0 8px 8px; background: rgba(17, 19, 25, 0.92); color: var(--muted);
@@ -399,8 +401,9 @@ pub fn viewer_html(
 
   /* Native top-layer popovers for secondary menus (Quality, Keys, Clipboard) */
   .pop {
-    position: fixed; top: 52px; left: 50%; transform: translateX(-50%);
+    position: fixed; top: calc(52px + env(safe-area-inset-top, 0px)); left: 50%; transform: translateX(-50%);
     width: min(320px, calc(100vw - 24px)); margin: 0;
+    max-height: calc(100dvh - 64px); overflow-y: auto;
     padding: 12px; border-radius: 12px;
     background: var(--surface); border: 1px solid var(--border-hi); color: var(--text);
     box-shadow: 0 16px 40px rgba(0, 0, 0, 0.55);
@@ -436,12 +439,14 @@ pub fn viewer_html(
   /* Pre-connect darkroom screen */
   #overlay {
     position: absolute; inset: 0; background: var(--bg);
-    display: flex; align-items: center; justify-content: center; padding: 20px; z-index: 10;
+    display: flex; align-items: center; justify-content: center;
+    padding: calc(20px + env(safe-area-inset-top, 0px)) calc(20px + env(safe-area-inset-right, 0px)) calc(20px + env(safe-area-inset-bottom, 0px)) calc(20px + env(safe-area-inset-left, 0px));
+    overflow-y: auto; z-index: 10;
     transition: opacity 180ms var(--ease);
   }
   #overlay.hidden { opacity: 0; pointer-events: none; }
   .card {
-    width: 100%; max-width: 368px; background: var(--surface);
+    width: 100%; max-width: 368px; margin: auto; background: var(--surface);
     border: 1px solid var(--border-hi); border-radius: 16px; padding: 24px;
   }
   .card-head { display: flex; align-items: center; gap: 12px; margin-bottom: 20px; }
@@ -494,7 +499,8 @@ pub fn viewer_html(
   }
 
   .toast {
-    position: fixed; bottom: 16px; right: 16px; z-index: 30;
+    position: fixed; bottom: calc(16px + env(safe-area-inset-bottom, 0px)); right: calc(16px + env(safe-area-inset-right, 0px)); z-index: 30;
+    max-width: calc(100vw - 32px - env(safe-area-inset-left, 0px) - env(safe-area-inset-right, 0px));
     padding: 8px 14px; border-radius: 8px; background: var(--surface-2);
     border: 1px solid var(--border-hi); color: var(--text); font-size: 12px;
     opacity: 0; transform: translateY(8px); pointer-events: none;
@@ -504,7 +510,6 @@ pub fn viewer_html(
 
   @media (max-width: 720px) {
     .dock { gap: 3px; padding: 0 6px 0 8px; }
-    .hide-sm { display: none; }
     .btn { padding: 0 7px; font-size: 11px; }
   }
   @media (prefers-reduced-motion: reduce) {
@@ -819,10 +824,10 @@ pub fn viewer_html(
   }
 
   let ws = null, pc = null, rtcActive = false, rtcPrevBytes = 0, pingTimer = 0, lastPingSent = 0, toastTimer = 0;
-  let rtcStarting = false, rtcFailed = false, rtcStartTimer = 0;
+  let rtcStarting = false, rtcFailed = false, rtcStartTimer = 0, rtcDiscTimer = 0;
   let lastRxMs = 0, wasAuthed = false, userDisconnect = false, reconnectTimer = 0, reconnectDelay = 1000, initRetryLeft = 0, staleNotified = false;
   let connState = 'idle', authRejected = false;
-  let allowControl = true, actualScale = false, audioOn = false, matchActive = false, httpToken = '';
+  let allowControl = true, actualScale = false, audioOn = false, matchActive = false, httpToken = '', pendingHttpToken = '';
   let monCount = 1, activeMon = 0, nextXferId = 1;
   let challengeNonce = null, challengeHostPk = null, challengeSalt = '';
   let authSeq = 0;
@@ -849,7 +854,7 @@ pub fn viewer_html(
   // Shortcut modifier the host expects: Command (91) on a Mac host, Ctrl (17) elsewhere.
   let hostIsMac = false;
   function shortcutVk() { return hostIsMac ? 91 : 17; }
-  let wheelAccY = 0, pasteHandled = false, pasteTimer = 0, pasteSeq = 0;
+  let wheelAccX = 0, wheelAccY = 0, pasteHandled = false, pasteTimer = 0, pasteSeq = 0;
   const textEnc = new TextEncoder();
   const MAX_CLIPBOARD_BYTES = 1048000;
   function sendClipboardSafe(text) {
@@ -1110,7 +1115,7 @@ pub fn viewer_html(
   }
   function resetE2ee() {
     authSeq++;
-    e2eeActive = false; e2eePending = null; e2eeKeyPair = null;
+    e2eeActive = false; e2eePending = null; e2eeKeyPair = null; pendingHttpToken = '';
     e2eeCliSk = null; e2eeCliPk = null; e2eePinProof = null; e2eePwProof = null;
     e2eeTxSeq = 1; e2eeRxNextSeq = 1; e2eeTxChain = Promise.resolve(); e2eeRxChain = Promise.resolve();
     e2eeTxQueue.length = 0;
@@ -1127,45 +1132,53 @@ pub fn viewer_html(
     if (e2eeActive || e2eePending || connState !== 'auth') return;
     if (!challengeNonce || !challengeHostPk || !ws || ws.readyState !== 1) return;
     const mySeq = ++authSeq, sock = ws;
-    const rawSec = pinInput.value;
-    const trimmedSec = rawSec.trim();
-    const secStr = /^\\d{6}$/.test(trimmedSec) ? trimmedSec : rawSec;
-    const te = textEnc;
-    const cliSk = crypto.getRandomValues(new Uint8Array(32));
-    const cliPk = x25519(cliSk, X25519_BASE);
-    const pinP = authProofBytesV4(challengeNonce, challengeHostPk, cliPk, te.encode(secStr));
-    let passP = new Uint8Array(32);
-    if (challengeSalt) {
-      const dol = challengeSalt.indexOf('$');
-      let pwHex = '';
-      if (dol > 0) {
-        const saltHex = challengeSalt.slice(0, dol);
-        const iterStr = challengeSalt.slice(dol + 1);
-        if (!/^\\d+$/.test(iterStr)) {
-          authRejected = true; wasAuthed = false;
-          errEl.textContent = T().connFailed; dot.classList.add('err');
-          try { sock.close(); } catch {}
-          return;
+    try {
+      const rawSec = pinInput.value;
+      const trimmedSec = rawSec.trim();
+      const secStr = /^\\d{6}$/.test(trimmedSec) ? trimmedSec : rawSec;
+      const te = textEnc;
+      const cliSk = crypto.getRandomValues(new Uint8Array(32));
+      const cliPk = x25519(cliSk, X25519_BASE);
+      const pinP = authProofBytesV4(challengeNonce, challengeHostPk, cliPk, te.encode(secStr));
+      let passP = new Uint8Array(32);
+      if (challengeSalt) {
+        const dol = challengeSalt.indexOf('$');
+        let pwHex = '';
+        if (dol > 0) {
+          const saltHex = challengeSalt.slice(0, dol);
+          const iterStr = challengeSalt.slice(dol + 1);
+          if (!/^\\d+$/.test(iterStr)) {
+            authRejected = true; wasAuthed = false;
+            errEl.textContent = T().connFailed; dot.classList.add('err');
+            try { sock.close(); } catch {}
+            return;
+          }
+          const iter = Number(iterStr);
+          if (!Number.isSafeInteger(iter) || iter < 10000 || iter > 1000000) {
+            authRejected = true; wasAuthed = false;
+            errEl.textContent = T().connFailed; dot.classList.add('err');
+            try { sock.close(); } catch {}
+            return;
+          }
+          pwHex = bytesHex(await pbkdf2HmacSha256(te.encode(secStr), te.encode('BDK-PASS-V2:' + saltHex), iter));
+        } else {
+          pwHex = bytesHex(sha256Bytes(te.encode('BDK-PASS-V1:' + challengeSalt + ':' + secStr)));
         }
-        const iter = Number(iterStr);
-        if (!Number.isSafeInteger(iter) || iter < 10000 || iter > 1000000) {
-          authRejected = true; wasAuthed = false;
-          errEl.textContent = T().connFailed; dot.classList.add('err');
-          try { sock.close(); } catch {}
-          return;
-        }
-        pwHex = bytesHex(await pbkdf2HmacSha256(te.encode(secStr), te.encode('BDK-PASS-V2:' + saltHex), iter));
-      } else {
-        pwHex = bytesHex(sha256Bytes(te.encode('BDK-PASS-V1:' + challengeSalt + ':' + secStr)));
+        if (mySeq !== authSeq || ws !== sock || sock.readyState !== 1 || e2eeActive || e2eePending || connState !== 'auth') return;
+        passP = authProofBytesV4(challengeNonce, challengeHostPk, cliPk, te.encode(pwHex));
       }
       if (mySeq !== authSeq || ws !== sock || sock.readyState !== 1 || e2eeActive || e2eePending || connState !== 'auth') return;
-      passP = authProofBytesV4(challengeNonce, challengeHostPk, cliPk, te.encode(pwHex));
+      e2eeCliSk = cliSk; e2eeCliPk = cliPk; e2eePinProof = pinP; e2eePwProof = passP;
+      const pl = new Uint8Array(96);
+      pl.set(cliPk, 0); pl.set(pinP, 32); pl.set(passP, 64);
+      if (sock.readyState === 1) sock.send(buildRawBdk(4, 2, 0, pl));
+    } catch {
+      if (mySeq !== authSeq || ws !== sock) return;
+      authRejected = true; wasAuthed = false;
+      errEl.textContent = T().connFailed; dot.classList.add('err');
+      connectBtn.disabled = false; connectBtn.textContent = T().connect;
+      try { sock.close(); } catch {}
     }
-    if (mySeq !== authSeq || ws !== sock || sock.readyState !== 1 || e2eeActive || e2eePending || connState !== 'auth') return;
-    e2eeCliSk = cliSk; e2eeCliPk = cliPk; e2eePinProof = pinP; e2eePwProof = passP;
-    const pl = new Uint8Array(96);
-    pl.set(cliPk, 0); pl.set(pinP, 32); pl.set(passP, 64);
-    if (sock.readyState === 1) sock.send(buildRawBdk(4, 2, 0, pl));
   }
 
   // On-demand Web Audio IMA-ADPCM 24 kHz mono player
@@ -1329,7 +1342,11 @@ pub fn viewer_html(
       const ok = await uploadFile(items[i].file, items.length > 1 ? ((i + 1) + '/' + items.length + ' ') : '', items[i].name);
       if (ok) okCount++;
     }
-    if (items.length > 1 && okCount === items.length) showToast('✓ ' + okCount + '/' + items.length);
+    if (okCount < items.length) {
+      if (items.length > 1) showToast('✕ ' + okCount + '/' + items.length + ' (' + (items.length - okCount) + ' failed)', 5000);
+    } else if (items.length > 1) {
+      showToast('✓ ' + okCount + '/' + items.length);
+    }
     refreshFiles();
   }
   async function uploadFile(file, prefix, uploadName) {
@@ -1346,10 +1363,10 @@ pub fn viewer_html(
         let j = null;
         try { j = await res.json(); } catch {}
         if (res.ok && j && j.ok === true && j.bytes === file.size) { showToast('✓ ' + tag); return true; }
-        showToast('✕ ' + tag + ' (' + ((j && j.error) ? j.error : ('HTTP ' + res.status)) + ')');
+        showToast('✕ ' + tag + ' (' + ((j && j.error) ? j.error : ('HTTP ' + res.status)) + ')', 4500);
         return false;
       } catch {
-        showToast('✕ ' + tag);
+        showToast('✕ ' + tag, 4500);
         return false;
       }
     }
@@ -1574,8 +1591,10 @@ pub fn viewer_html(
   async function inflateRaw(u8) {
     const ds = new DecompressionStream('deflate-raw');
     const w = ds.writable.getWriter();
-    w.write(u8); w.close();
-    return new Uint8Array(await new Response(ds.readable).arrayBuffer());
+    const outP = new Response(ds.readable).arrayBuffer();
+    w.write(u8).catch(() => {});
+    w.close().catch(() => {});
+    return new Uint8Array(await outP);
   }
 
   const MAX_DEC_W = 7680, MAX_DEC_H = 4320;
@@ -1761,6 +1780,7 @@ pub fn viewer_html(
     for (const [k, f, p] of q) sendPacketEncrypted(ws, k, f, p);
   }
   function sendPacketFlags(kind, flags, pl) {
+    if (connState !== 'live') return;
     if (!ws || ws.readyState !== 1) return;
     if (e2eeActive) { sendPacketEncrypted(ws, kind, flags, new Uint8Array(pl)); return; }
     if (e2eePending) {
@@ -1826,6 +1846,7 @@ pub fn viewer_html(
 
   function stopBloodRtc() {
     clearTimeout(rtcStartTimer); rtcStartTimer = 0;
+    clearTimeout(rtcDiscTimer); rtcDiscTimer = 0;
     rtcStarting = false;
     if (pc) { try { pc.close(); } catch {} pc = null; }
     rtcActive = false;
@@ -1910,7 +1931,22 @@ pub fn viewer_html(
       peer.oniceconnectionstatechange = () => {
         if (pc !== peer) return;
         const st = peer.iceConnectionState;
-        if (st === 'failed' || st === 'closed') failBloodRtc();
+        if (st === 'connected' || st === 'completed') {
+          clearTimeout(rtcDiscTimer); rtcDiscTimer = 0;
+        } else if (st === 'disconnected') {
+          if (!rtcDiscTimer) {
+            rtcDiscTimer = setTimeout(() => {
+              rtcDiscTimer = 0;
+              if (pc === peer && peer.iceConnectionState === 'disconnected') failBloodRtc();
+            }, 3500);
+          }
+        } else if (st === 'failed' || st === 'closed') {
+          failBloodRtc();
+        }
+      };
+      peer.onconnectionstatechange = () => {
+        if (pc !== peer) return;
+        if (peer.connectionState === 'failed') failBloodRtc();
       };
       const offer = await peer.createOffer();
       await peer.setLocalDescription(offer);
@@ -1986,6 +2022,29 @@ pub fn viewer_html(
             e2eeActive = true;
             e2eeRxNextSeq = seq + 1;
             if (e2eeBadge) e2eeBadge.style.display = 'inline-flex';
+            if (connState !== 'live') {
+              connState = 'live';
+              wasAuthed = true;
+              userDisconnect = false;
+              staleNotified = false;
+              reconnectDelay = 1000;
+              clearTimeout(reconnectTimer); reconnectTimer = 0;
+              lastRxMs = performance.now();
+              lastPingSent = lastRxMs;
+              connectBtn.disabled = false;
+              connectBtn.textContent = T().connect;
+              httpToken = pendingHttpToken;
+              pendingHttpToken = '';
+              overlay.classList.add('hidden');
+              dockWrap.classList.remove('hidden-ui');
+              dot.classList.remove('err'); dot.classList.add('live');
+              canvas.focus(); sendPing();
+              fetchHostStatus();
+              // Sync current client quality preference to the fresh host session so reconnects never desync.
+              sendPacket(26, new Uint8Array([qualMode]));
+              clearInterval(pingTimer); pingTimer = setInterval(heartbeat, 1000);
+              if (qualMode !== 0) startBloodRtc(); else stopBloodRtc();
+            }
             flushE2eeTxQueue();
           } else {
             plain = await gcmOpen(e2eeKeyPair.h2c, rxNonce, E2EE_AAD, encBytes);
@@ -2008,6 +2067,7 @@ pub fn viewer_html(
           challengeSalt = (slen > 0 && 65 + slen <= plen) ? new TextDecoder().decode(new Uint8Array(frameBuf, frameOff + 65, slen)) : '';
           sendChallengeAuth();
         } else if (kind === 5) {
+          if (e2eeActive || e2eePending || connState !== 'auth') return;
           if (flags !== 1 || !e2eeCliSk || !challengeHostPk || !e2eeCliPk || !e2eePinProof) {
             authRejected = true; wasAuthed = false;
             errEl.textContent = 'Host did not enable E2EE'; dot.classList.add('err');
@@ -2028,26 +2088,7 @@ pub fn viewer_html(
           e2eePending = { pin: pinKeys, pw: pwKeys };
           e2eeActive = false; e2eeTxSeq = 1; e2eeRxNextSeq = 1; e2eeTxQueue.length = 0;
           e2eeCliSk = null;
-          connState = 'live';
-          wasAuthed = true;
-          userDisconnect = false;
-          staleNotified = false;
-          reconnectDelay = 1000;
-          clearTimeout(reconnectTimer); reconnectTimer = 0;
-          lastRxMs = performance.now();
-          lastPingSent = lastRxMs;
-          connectBtn.disabled = false;
-          connectBtn.textContent = T().connect;
-          httpToken = plen > 0 ? new TextDecoder().decode(new Uint8Array(frameBuf, frameOff, plen)) : '';
-          overlay.classList.add('hidden');
-          dockWrap.classList.remove('hidden-ui');
-          dot.classList.remove('err'); dot.classList.add('live');
-          canvas.focus(); sendPing();
-          fetchHostStatus();
-          // Sync current client quality preference to the fresh host session so reconnects never desync.
-          sendPacket(26, new Uint8Array([qualMode]));
-          clearInterval(pingTimer); pingTimer = setInterval(heartbeat, 1000);
-          if (qualMode !== 0) startBloodRtc(); else stopBloodRtc();
+          pendingHttpToken = plen > 0 ? new TextDecoder().decode(new Uint8Array(frameBuf, frameOff, plen)) : '';
         } else if (kind === 33 && plen > 0 && pc) {
           const ansSdp = new TextDecoder().decode(new Uint8Array(frameBuf, frameOff, plen));
           pc.setRemoteDescription({ type: 'answer', sdp: ansSdp }).catch(() => { failBloodRtc(); });
@@ -2202,15 +2243,6 @@ pub fn viewer_html(
     if (rtcActive && rtcVideo.videoWidth > 0) return [rtcVideo.videoWidth, rtcVideo.videoHeight];
     return [canvas.width, canvas.height];
   }
-  function mapCoords(e) {
-    const r = activeSurf().getBoundingClientRect();
-    const [w, h] = surfDims();
-    return [
-      Math.max(0, Math.min(w - 1, Math.round((e.clientX - r.left) * w / r.width))),
-      Math.max(0, Math.min(h - 1, Math.round((e.clientY - r.top) * h / r.height))),
-      w, h
-    ];
-  }
   function mapBtn(b) { return b === 0 ? 0 : (b === 2 ? 1 : (b === 1 ? 2 : -1)); }
   function releaseHeldVks() {
     for (const vk of heldVks) {
@@ -2238,6 +2270,7 @@ pub fn viewer_html(
     macCmdPending = false;
     macCmdModVk = 0;
     cancelTouch();
+    wheelAccX = 0;
     wheelAccY = 0;
   }
   function sendCtrlV() {
@@ -2322,6 +2355,11 @@ pub fn viewer_html(
       sendUnicodeText(e.key);
       return;
     }
+    if (((e.getModifierState && e.getModifierState('AltGraph')) || (isMac && e.altKey && !e.ctrlKey && !e.metaKey)) && e.key && [...e.key].length === 1) {
+      e.preventDefault();
+      sendUnicodeText(e.key);
+      return;
+    }
     const vk = eventToVk(e);
     // Between two Macs, Control+V is its own shortcut and only Cmd+V pastes.
     const plainCtrlV = isMac && hostIsMac && e.ctrlKey && !e.metaKey;
@@ -2397,11 +2435,14 @@ pub fn viewer_html(
     sendKey(vk, false);
   });
   async function imageItemToPng(file) {
-    if (!file || file.size > MAX_CLIP_IMAGE_BYTES) return null;
+    if (!file) return null;
+    if (file.size > MAX_CLIP_IMAGE_BYTES) return 'too_large';
     if (file.type === 'image/png') {
       const u8 = new Uint8Array(await file.arrayBuffer());
-      if (u8.length > MAX_CLIP_IMAGE_BYTES || !isPngBytes(u8) || u8.length < 24) return null;
+      if (u8.length > MAX_CLIP_IMAGE_BYTES) return 'too_large';
+      if (u8.length < 24 || !isPngBytes(u8)) return null;
       const pdv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
+      if (pdv.getUint32(8, false) !== 13 || u8[12] !== 0x49 || u8[13] !== 0x48 || u8[14] !== 0x44 || u8[15] !== 0x52) return null;
       const pw = pdv.getUint32(16, false), ph = pdv.getUint32(20, false);
       return (pw > 0 && ph > 0 && pw <= 8192 && ph <= 8192) ? u8 : null;
     }
@@ -2411,14 +2452,18 @@ pub fn viewer_html(
       if (bmp.width <= 0 || bmp.height <= 0 || bmp.width > 8192 || bmp.height > 8192) return null;
       const c = document.createElement('canvas');
       c.width = bmp.width; c.height = bmp.height;
-      c.getContext('2d').drawImage(bmp, 0, 0);
+      const cg = c.getContext('2d');
+      if (!cg) return null;
+      cg.drawImage(bmp, 0, 0);
       const blob = await new Promise((res) => c.toBlob(res, 'image/png'));
-      if (!blob || blob.size > MAX_CLIP_IMAGE_BYTES) return null;
+      if (!blob) return null;
+      if (blob.size > MAX_CLIP_IMAGE_BYTES) return 'too_large';
       const u8 = new Uint8Array(await blob.arrayBuffer());
       return isPngBytes(u8) ? u8 : null;
     } finally { bmp.close(); }
   }
   window.addEventListener('paste', (e) => {
+    if (connState !== 'live') return;
     if (hostLimits.view_only || hostLimits.no_clipboard || hostLimits.no_keyboard) return;
     if (!allowControl || !ws || ws.readyState !== 1) return;
     const ae = document.activeElement;
@@ -2433,13 +2478,15 @@ pub fn viewer_html(
       e.preventDefault();
       const f = imgItem.getAsFile();
       const sock = ws;
-      imageItemToPng(f).then((png) => {
+      imageItemToPng(f).then((res) => {
         if (ws !== sock || !sock || sock.readyState !== 1 || connState !== 'live' || !allowControl || hostLimits.view_only || hostLimits.no_clipboard || hostLimits.no_keyboard) return;
-        if (png) {
-          sendPacket(39, png);
+        if (res && res !== 'too_large') {
+          sendPacket(39, res);
           sendCtrlV();
+        } else if (res === 'too_large' || (f && f.size > MAX_CLIP_IMAGE_BYTES)) {
+          showToast('Image too large (max 4 MB)');
         } else if (f) {
-          showToast(f.size > MAX_CLIP_IMAGE_BYTES ? 'Image too large (max 4 MB)' : 'Image paste failed');
+          showToast('Image paste failed');
         }
       }).catch(() => {
         if (ws === sock && sock && sock.readyState === 1 && connState === 'live') showToast('Image paste failed');
@@ -2480,8 +2527,12 @@ pub fn viewer_html(
     const r = activeSurf().getBoundingClientRect();
     if (r.width <= 0 || r.height <= 0) return;
     const [w, h] = surfDims();
-    const x = Math.max(0, Math.min(w - 1, Math.round((cx - r.left) * w / r.width)));
-    const y = Math.max(0, Math.min(h - 1, Math.round((cy - r.top) * h / r.height)));
+    if (w <= 0 || h <= 0) return;
+    const s = Math.min(r.width / w, r.height / h);
+    const rw = w * s, rh = h * s;
+    const ox = (r.width - rw) * 0.5, oy = (r.height - rh) * 0.5;
+    const x = Math.max(0, Math.min(w - 1, Math.round((cx - r.left - ox) * w / rw)));
+    const y = Math.max(0, Math.min(h - 1, Math.round((cy - r.top - oy) * h / rh)));
     const b = new Uint8Array(8), dv = new DataView(b.buffer);
     dv.setUint16(0, x, true); dv.setUint16(2, y, true); dv.setUint16(4, w, true); dv.setUint16(6, h, true);
     sendPacket(20, b);
@@ -2519,11 +2570,7 @@ pub fn viewer_html(
       const btn = mapBtn(e.button);
       if (btn < 0) return;
       e.preventDefault();
-      if (performance.now() - lastTouchMs > 1000 && kbTrap && kbTrap.focus) {
-        try { kbTrap.focus({ preventScroll: true }); } catch { kbTrap.focus(); }
-      } else {
-        surf.focus();
-      }
+      surf.focus();
       sendMovePt(e.clientX, e.clientY);
       heldBtns.add(btn);
       sendPacket(21, new Uint8Array([btn, 1]));
@@ -2532,15 +2579,23 @@ pub fn viewer_html(
     surf.addEventListener('wheel', (e) => {
       if (!allowControl || hostLimits.view_only) return; e.preventDefault();
       const mult = e.deltaMode === 1 ? 34 : (e.deltaMode === 2 ? 400 : 1);
+      const dx = (e.deltaX || 0) * mult;
       const dy = (e.deltaY || 0) * mult;
-      if (dy === 0) return;
+      if (dx === 0 && dy === 0) return;
+      if ((dx > 0 && wheelAccX < 0) || (dx < 0 && wheelAccX > 0)) wheelAccX = 0;
       if ((dy > 0 && wheelAccY < 0) || (dy < 0 && wheelAccY > 0)) wheelAccY = 0;
+      wheelAccX += dx;
       wheelAccY += dy;
-      const steps = Math.trunc(wheelAccY / 100);
-      if (steps !== 0) {
-        wheelAccY -= steps * 100;
-        const outY = Math.max(-32760, Math.min(32760, -steps * 120));
-        const b = new Uint8Array(4); new DataView(b.buffer).setInt16(2, outY, true); sendPacket(22, b);
+      const stepsX = Math.trunc(wheelAccX / 100);
+      const stepsY = Math.trunc(wheelAccY / 100);
+      if (stepsX !== 0 || stepsY !== 0) {
+        wheelAccX -= stepsX * 100;
+        wheelAccY -= stepsY * 100;
+        const outX = Math.max(-32760, Math.min(32760, stepsX * 120));
+        const outY = Math.max(-32760, Math.min(32760, -stepsY * 120));
+        const b = new Uint8Array(4), dv = new DataView(b.buffer);
+        dv.setInt16(0, outX, true); dv.setInt16(2, outY, true);
+        sendPacket(22, b);
       }
     }, { passive: false });
     surf.addEventListener('keydown', handleSurfaceKeyDown);

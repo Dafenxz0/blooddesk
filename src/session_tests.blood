@@ -175,9 +175,13 @@ test "rendezvous directory registration lookup relay and ttl eviction" {
     let dir = RendezvousDirectory.new()
     assert dir.register(482_917_304, "192.168.1.10", 21118, "abcdef01", 1_000, 1_000)
     assert dir.active_count() == 1
-    // Reject stale or replayed registration timestamps.
+    // Reject stale or replayed registration timestamps within the 15s grace window.
     assert !dir.register(482_917_304, "192.168.1.10", 21118, "abcdef01", 1_500, 1_000)
     assert !dir.register(482_917_304, "192.168.1.10", 21118, "abcdef01", 1_500, 999)
+    // After REG_REPLAY_GRACE_NS (15s), a restarted host or NTP step-back may re-register with an older ts_ns.
+    let after_grace = 1_000 + REG_REPLAY_GRACE_NS
+    assert dir.register(482_917_304, "192.168.1.10", 21118, "abcdef01", after_grace, 999)
+    assert !dir.register(482_917_304, "192.168.1.10", 21118, "abcdef01", after_grace + 500, 999)
 
     // Reject oversized peer fields (> 256 bytes).
     let long_s = std.bytes.Bytes.with_capacity(257)
@@ -186,31 +190,32 @@ test "rendezvous directory registration lookup relay and ttl eviction" {
     assert !dir.register(100_000_001, too_long, 21118, "ab", 1_000, 1_000)
     assert !dir.register(100_000_001, "10.0.0.1", 21118, too_long, 1_000, 1_000)
 
-    let found = dir.lookup(482_917_304, 10_000)
+    let t0 = after_grace + 9_000
+    let found = dir.lookup(482_917_304, t0)
     assert found is .Some(_)
     if found is .Some(rec) {
         assert rec.relay_ready
     }
 
-    assert dir.allocate_relay(482_917_304, 901_234_567, 10_000, 0) is .None
-    let ticket = dir.allocate_relay(482_917_304, 901_234_567, 10_000, 0xdead_beef_1234_5678)
+    assert dir.allocate_relay(482_917_304, 901_234_567, t0, 0) is .None
+    let ticket = dir.allocate_relay(482_917_304, 901_234_567, t0, 0xdead_beef_1234_5678)
     assert ticket is .Some(_)
     if ticket is .Some(tk) {
-        assert dir.allocate_relay(482_917_304, 901_234_567, 10_000, tk.token) is .None
-        let claimed = dir.claim_relay(tk.token, 15_000)
+        assert dir.allocate_relay(482_917_304, 901_234_567, t0, tk.token) is .None
+        let claimed = dir.claim_relay(tk.token, t0 + 5_000)
         assert claimed is .Some(_)
         // One-time relay tickets cannot be claimed twice.
-        assert dir.claim_relay(tk.token, 15_000) is .None
+        assert dir.claim_relay(tk.token, t0 + 5_000) is .None
     }
 
     // Expired tickets are rejected by claim_relay and removed by evict_stale.
-    let exp_tk = dir.allocate_relay(482_917_304, 901_234_567, 10_000, 0x1111_2222_3333_4444)
+    let exp_tk = dir.allocate_relay(482_917_304, 901_234_567, t0, 0x1111_2222_3333_4444)
     assert exp_tk is .Some(_)
-    assert dir.claim_relay(0x1111_2222_3333_4444, 10_000 + TICKET_TTL_NS + 1) is .None
-    assert dir.allocate_relay(482_917_304, 901_234_567, 10_000, 0x5555_6666_7777_8888) is .Some(_)
+    assert dir.claim_relay(0x1111_2222_3333_4444, t0 + TICKET_TTL_NS + 1) is .None
+    assert dir.allocate_relay(482_917_304, 901_234_567, t0, 0x5555_6666_7777_8888) is .Some(_)
 
     // After PEER_TTL_NS passes, peer expires and is evicted (along with expired tickets).
-    let future = 1_000 + PEER_TTL_NS + 1
+    let future = after_grace + PEER_TTL_NS + 1
     assert dir.lookup(482_917_304, future) is .None
     let evicted = dir.evict_stale(future)
     assert evicted == 1

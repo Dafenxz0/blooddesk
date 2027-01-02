@@ -180,7 +180,8 @@ test "viewer_html ships E2EE v2 (X25519 + PBKDF2 + AES-256-GCM) and bidirectiona
     assert html.contains("e2eeBadge")
     assert html.contains("MAX_CLIP_IMAGE_BYTES = 4 * 1024 * 1024")
     assert html.contains("kind === 39")
-    assert html.contains("sendPacket(39, png)")
+    assert html.contains("sendPacket(39, res)")
+    assert html.contains("res !== 'too_large'")
     assert html.contains("image/png")
     assert !html.contains("BDK-AUTH-V2:")
     // Hardened JS auth/state/UX checks.
@@ -195,4 +196,38 @@ test "viewer_html ships E2EE v2 (X25519 + PBKDF2 + AES-256-GCM) and bidirectiona
     assert html.contains("rtcVideo.onloadeddata = null;")
     assert html.contains("rtcVideo.onplaying = null;")
     assert html.contains("Image paste failed")
+}
+
+test "viewer_html round-2 security, input, mobile, and WebRTC hardening" {
+    let html = viewer_html("482 917 304", 1920, 1080, "", "")
+    // Pre-auth packet guard + deferred AuthOk activation until first kind === 15.
+    assert html.contains("if (connState !== 'live') return;\r\n    if (!ws || ws.readyState !== 1) return;") || html.contains("if (connState !== 'live') return;\n    if (!ws || ws.readyState !== 1) return;")
+    assert html.contains("pendingHttpToken = plen > 0")
+    assert html.contains("httpToken = pendingHttpToken;")
+    assert html.contains("if (e2eeActive || e2eePending || connState !== 'auth') return;")
+    // Contained letterbox coordinate mapping and dead mapCoords removal.
+    assert html.contains("Math.min(r.width / w, r.height / h)")
+    assert !html.contains("function mapCoords(")
+    // Option / AltGr Unicode input + horizontal wheel accumulation.
+    assert html.contains("e.getModifierState('AltGraph')")
+    assert html.contains("wheelAccX += dx;")
+    assert html.contains("dv.setInt16(0, outX, true); dv.setInt16(2, outY, true);")
+    // inflateRaw handles writer rejections without unhandled promise rejection.
+    assert html.contains("const outP = new Response(ds.readable).arrayBuffer();")
+    assert html.contains("w.write(u8).catch(() => {});")
+    // Mobile viewport, safe areas, scrollable dock without .hide-sm hiding controls, scrollable overlay/popovers.
+    assert html.contains("viewport-fit=cover")
+    assert html.contains("env(safe-area-inset-top")
+    assert html.contains("env(safe-area-inset-bottom")
+    assert html.contains("-webkit-overflow-scrolling: touch")
+    assert html.contains("max-width: calc(100vw - 24px)")
+    assert html.contains("max-height: calc(100dvh - 64px); overflow-y: auto;")
+    assert !html.contains(".hide-sm { display: none; }")
+    // WebRTC disconnected grace timer + connectionState failed + PNG IHDR / too_large / getContext guard.
+    assert html.contains("rtcDiscTimer")
+    assert html.contains("peer.connectionState === 'failed'")
+    assert html.contains("pdv.getUint32(8, false) !== 13 || u8[12] !== 0x49")
+    assert html.contains("return 'too_large';")
+    assert html.contains("if (!cg) return null;")
+    assert html.contains("if (okCount < items.length)")
 }

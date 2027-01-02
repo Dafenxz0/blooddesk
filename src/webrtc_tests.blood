@@ -493,3 +493,47 @@ test "RTP, RTX, FEC, TWCC, FlexFEC, and NACK sequences wrap past 65535 without t
         assert s.stat_nack_hit == 3
     }
 }
+
+test "DTLS ignores peers before STUN, STUN rejects duplicate USERNAME, SDP scopes mid and IPv6" {
+    provide {
+        blooddesk.platform.NativeHost,
+        blooddesk.platform.DeskPlatform.Live,
+    } {
+        let s = WebRtcSession.new_inactive()
+        s.active = true
+        s.dtls_stage = 0
+        // Valid DTLS 1.2 ClientHello header shape must NOT pin peer or advance stage before STUN.
+        let dtls_ch: [u8; 63] = [0; 63]
+        dtls_ch[0] = 22; dtls_ch[1] = 0xfe; dtls_ch[2] = 0xfd
+        dtls_ch[12] = 50
+        dtls_ch[13] = 1
+        dtls_ch[16] = 38; dtls_ch[24] = 38
+        dtls_ch[25] = 0xfe; dtls_ch[26] = 0xfd
+        s.on_udp_packet(dtls_ch, 0x0200007f, 12345)
+        assert s.peer_ip == 0 && s.peer_port == 0 && s.dtls_stage == 0
+    }
+
+    // Duplicate USERNAME attribute must be rejected by stun_check_attrs.
+    let dup = std.bytes.Bytes.with_capacity(56)
+    push_u16_be(mut dup, 0x0001)
+    push_u16_be(mut dup, 32)
+    push_u32_be(mut dup, 0x2112a442)
+    for i in 0..12 { dup.push_byte((i + 1).to_u8()) }
+    for _ in 0..2 {
+        push_u16_be(mut dup, 0x0006)
+        push_u16_be(mut dup, 10)
+        dup.push_bytes(std.bytes.of_str("abcd:efghi").view_of())
+        dup.push_byte(0); dup.push_byte(0)
+    }
+    assert !stun_check_attrs(dup.view_of(), "abcd", "")
+
+    // extract_sdp_mid must pick the m=video mid, and build_sdp_answer must emit IN IP6 for IPv6 primary candidate.
+    let av_sdp = "v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=mid:audio0\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\na=mid:vid1\r\na=rtpmap:96 H264/90000\r\n"
+    assert extract_sdp_mid(av_sdp) == "vid1"
+    let pv6 = parse_sdp_offer(av_sdp)
+    let v6ips: Vec<str> = ["::1"]
+    let ans_v6 = build_sdp_answer(av_sdp, pv6, .H264, "u", "p", "AA", 1, 5000, v6ips)
+    assert (try ans_v6.find("o=- 424242 2 IN IP6 ::1\r\n")) is .Ok(_)
+    assert (try ans_v6.find("c=IN IP6 ::1\r\n")) is .Ok(_)
+    assert (try ans_v6.find("a=mid:vid1\r\n")) is .Ok(_)
+}

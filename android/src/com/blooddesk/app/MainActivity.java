@@ -922,6 +922,7 @@ public final class MainActivity extends Activity implements BdkClient.Listener,
 
         // 3. Translucent Multi-Touch Gaming Overlay (WoW WASD + Space + L/R Camera + 1-4)
         gamePadOverlay = new GamePadOverlayView(this, this);
+        gamePadOverlay.setPassThroughTarget(surfaceView);
         gamePadOverlay.setHapticsEnabled(prefs.haptics);
         gamePadOverlay.setVisibility(prefs.gamePadEnabled ? View.VISIBLE : View.GONE);
         root.addView(gamePadOverlay, new FrameLayout.LayoutParams(

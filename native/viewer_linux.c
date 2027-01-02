@@ -1250,17 +1250,30 @@ static int lv_tofu_check_cert(SSL *ssl, const char *host, uint16_t port) {
             }
         }
         fclose(f);
+    } else if (errno != ENOENT) {
+        fprintf(stderr, "[blooddesk] TLS error: cannot open %s (%s)\n", path, strerror(errno));
+        return -1;
     }
     int fd = open(path, O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW, 0600);
-    if (fd >= 0) {
-        struct stat st;
-        if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode)) {
-            fchmod(fd, 0600);
-            char rec[320];
-            int rn = snprintf(rec, sizeof(rec), "%s %s\n", key, fp);
-            if (rn > 0) { ssize_t w = write(fd, rec, (size_t)rn); (void)w; }
+    if (fd < 0) {
+        fprintf(stderr, "[blooddesk] TLS error: cannot write %s (%s)\n", path, strerror(errno));
+        return -1;
+    }
+    int pinned = 0;
+    struct stat st;
+    if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode)) {
+        fchmod(fd, 0600);
+        char rec[320];
+        int rn = snprintf(rec, sizeof(rec), "%s %s\n", key, fp);
+        if (rn > 0 && (size_t)rn < sizeof(rec)) {
+            ssize_t w = write(fd, rec, (size_t)rn);
+            if (w == (ssize_t)rn) pinned = 1;
         }
-        close(fd);
+    }
+    close(fd);
+    if (!pinned) {
+        fprintf(stderr, "[blooddesk] TLS error: failed to write TOFU pin to %s\n", path);
+        return -1;
     }
     fprintf(stderr, "[blooddesk] TOFU pinned %s -> sha256:%.16s... (%s)\n", key, fp, path);
     return 0;
@@ -1764,22 +1777,25 @@ static void lv_audio_handle_frame(LvApp *a, const uint8_t *pl, size_t plen) {
     const uint8_t *bp = (const uint8_t *)out;
     size_t rem = nsamples * sizeof(int16_t);
     uint8_t *tmp = NULL;
-    if (a->audio_has_odd) {
+    int prev_odd = a->audio_has_odd;
+    if (prev_odd) {
         tmp = (uint8_t *)malloc(rem + 1u);
-        if (tmp) {
-            tmp[0] = a->audio_odd;
-            memcpy(tmp + 1u, bp, rem);
-            bp = tmp;
-            rem += 1u;
-            a->audio_has_odd = 0;
+        if (!tmp) {
+            if (out != pcm) free(out);
+            return;
         }
+        tmp[0] = a->audio_odd;
+        memcpy(tmp + 1u, bp, rem);
+        bp = tmp;
+        rem += 1u;
     }
     ssize_t wr;
     do { wr = write(a->audio_fd, bp, rem); } while (wr < 0 && errno == EINTR);
     if (wr > 0) {
-        if ((size_t)wr < rem && (((size_t)wr) & 1u) != 0) {
-            a->audio_odd = bp[wr];
-            a->audio_has_odd = 1;
+        int new_odd = prev_odd ^ (int)(((size_t)wr) & 1u);
+        a->audio_has_odd = new_odd;
+        if (new_odd) {
+            a->audio_odd = ((size_t)wr < rem) ? bp[wr] : 0;
         }
     } else if (wr < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
         lv_audio_close(a);

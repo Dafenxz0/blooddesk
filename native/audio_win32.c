@@ -22,6 +22,8 @@ static const GUID BD_IID_IAudioClient =
 static const GUID BD_IID_IAudioCaptureClient =
     { 0xC8ADBD64, 0xE71E, 0x48a0, { 0xA4, 0xDE, 0x18, 0x5C, 0x39, 0x5C, 0xD3, 0x17 } };
 
+static const GUID BD_KSDATAFORMAT_SUBTYPE_PCM =
+    { 0x00000001, 0x0000, 0x0010, { 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71 } };
 static const GUID BD_KSDATAFORMAT_SUBTYPE_IEEE_FLOAT =
     { 0x00000003, 0x0000, 0x0010, { 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71 } };
 
@@ -184,13 +186,15 @@ int32_t bd_audio_start(void) {
     g_src_ch   = wfx->nChannels > 0 ? wfx->nChannels : 2u;
     g_src_bits = wfx->wBitsPerSample > 0 ? wfx->wBitsPerSample : 16u;
     g_src_float = (wfx->wFormatTag == WAVE_FORMAT_IEEE_FLOAT);
+    int is_pcm = (wfx->wFormatTag == WAVE_FORMAT_PCM);
     if (wfx->wFormatTag == WAVE_FORMAT_EXTENSIBLE && wfx->cbSize >= 22) {
         const WAVEFORMATEXTENSIBLE *ex = (const WAVEFORMATEXTENSIBLE *)wfx;
         g_src_float = (memcmp(&ex->SubFormat, &BD_KSDATAFORMAT_SUBTYPE_IEEE_FLOAT, sizeof(GUID)) == 0);
+        is_pcm = (memcmp(&ex->SubFormat, &BD_KSDATAFORMAT_SUBTYPE_PCM, sizeof(GUID)) == 0);
     }
     int fmt_ok = g_src_float
         ? (g_src_bits == 32u)
-        : (g_src_bits == 16u || g_src_bits == 24u || g_src_bits == 32u);
+        : (is_pcm && (g_src_bits == 16u || g_src_bits == 24u || g_src_bits == 32u));
     if (!fmt_ok) { CoTaskMemFree(wfx); bd_audio_stop(); return -9; }
 
     if (rs_init(g_src_rate) != 0) { CoTaskMemFree(wfx); bd_audio_stop(); return -8; }

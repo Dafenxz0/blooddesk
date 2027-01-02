@@ -393,8 +393,7 @@ static void on_format(void *arg, uint32_t id, const struct spa_pod *pod) {
     }
     pthread_mutex_unlock(&P.px_mu);
 
-    uint32_t none = 0u;
-    atomic_compare_exchange_strong(&P.first_w, &none, w);
+    atomic_store(&P.first_w, w);
     atomic_store(&P.now_w, w);
     atomic_store(&P.now_h, h);
 
@@ -583,6 +582,9 @@ static int on_response(sd_bus_message *m, void *arg, sd_bus_error *e) {
     P.answered = 1;
     P.answer = 2u;
     uint32_t code = 2u;
+    char new_tok[sizeof(P.token)];
+    new_tok[0] = '\0';
+    int got_tok = 0;
     if (p_sd_bus_message_read(m, "u", &code) < 0 || p_sd_bus_message_enter_container(m, 'a', "{sv}") < 0) return 0;
     while (p_sd_bus_message_enter_container(m, 'e', "sv") > 0) {
         const char *k = NULL;
@@ -595,8 +597,8 @@ static int on_response(sd_bus_message *m, void *arg, sd_bus_error *e) {
         } else if (k && strcmp(k, "restore_token") == 0) {
             r = p_sd_bus_message_read(m, "v", "s", &s);
             if (r >= 0 && s) {
-                snprintf(P.token, sizeof(P.token), "%s", s);
-                keep_token();
+                snprintf(new_tok, sizeof(new_tok), "%s", s);
+                got_tok = 1;
             }
         } else if (k && strcmp(k, "devices") == 0) {
             r = p_sd_bus_message_read(m, "v", "u", &P.devices);
@@ -606,6 +608,10 @@ static int on_response(sd_bus_message *m, void *arg, sd_bus_error *e) {
             r = p_sd_bus_message_skip(m, "v");
         }
         if (r < 0 || p_sd_bus_message_exit_container(m) < 0) return 0;
+    }
+    if (code == 0u && got_tok) {
+        snprintf(P.token, sizeof(P.token), "%s", new_tok);
+        keep_token();
     }
     P.answer = code;
     return 0;
@@ -802,7 +808,20 @@ retry_open:
             }
         }
     }
-    if ((no = ask_portal(m, why, sizeof(why))) != 0u) goto fail;
+    if ((no = ask_portal(m, why, sizeof(why))) != 0u) {
+        if (!has_remote && no != 1u) {
+            /* Retry without persist_mode/restore_token for portals that reject them on SelectSources. */
+            used_token = 0;
+            m = call_new(BD_PORTAL_CAST, "SelectSources", NULL, 1, 1);
+            if (m) {
+                p_sd_bus_message_append(m, "{sv}{sv}", "types", "u", (uint32_t)1u, "multiple", "b", (int)0);
+                if (cursor_mode != 0u) p_sd_bus_message_append(m, "{sv}", "cursor_mode", "u", (uint32_t)cursor_mode);
+            }
+            if ((no = ask_portal(m, why, sizeof(why))) != 0u) goto fail;
+        } else {
+            goto fail;
+        }
+    }
 
     P.node = 0u;
     P.devices = 0u;
@@ -1010,6 +1029,7 @@ static void *portal_thread(void *arg) {
                     atomic_store(&P.active, 1);
                     continue;
                 }
+                if (P.state == PS_LOCKED) continue;
                 fprintf(stderr, "[blooddesk] portal PipeWire stream ended\n");
                 atomic_store(&P.active, 0);
                 atomic_store(&P.failed, 1);

@@ -272,6 +272,12 @@ static int mg_start_host(const char *self_exe, int high_fps, pid_t *out_pid, int
 static pid_t g_mg_viewer_pids[32];
 
 static void mg_launch_viewer(const char *self_exe, const char *target, const char *pin, int smooth) {
+    int wst = 0;
+    for (int i = 0; i < 32; ++i) {
+        if (g_mg_viewer_pids[i] > 0 && waitpid(g_mg_viewer_pids[i], &wst, WNOHANG) != 0) {
+            g_mg_viewer_pids[i] = 0;
+        }
+    }
     pid_t pid = fork();
     if (pid == 0) {
         if (pin && pin[0]) setenv("BDK_PIN", pin, 1);
@@ -558,7 +564,13 @@ int32_t bd_gui_run(int32_t auto_wan) {
                         continue;
                     }
                 } else if (kc == 36 /* Return */) {
-                    if (mg_connect(&c, self_exe, target_in, pin_in, quality)) continue;
+                    MgId fr = ((mg_m0)c.fSend)(win, c.fSel("firstResponder"));
+                    MgId del = (fr && ((uint8_t (*)(MgId, MgSel, MgSel))c.fSend)(fr, c.fSel("respondsToSelector:"), c.fSel("delegate")))
+                        ? ((mg_m0)c.fSend)(fr, c.fSel("delegate"))
+                        : NULL;
+                    if (fr == target_in || fr == pin_in || del == target_in || del == pin_in) {
+                        if (mg_connect(&c, self_exe, target_in, pin_in, quality)) continue;
+                    }
                 }
             }
             ((mg_v1)c.fSend)(nsApp, c.fSel("sendEvent:"), ev);

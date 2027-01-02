@@ -39,7 +39,7 @@ test "multi-ip leaf cert passes strict tls verification for lan tailscale and lo
             validity
         })?
         let ips: Vec<[u8; 4]> = [[192, 168, 1, 42], [100, 64, 0, 9], [127, 0, 0, 1]]
-        let leaf_opt = build_multi_ip_leaf_p256(ips, validity, ca_der.view_of(), ca_key, leaf_key, leaf_ser)
+        let leaf_opt = build_multi_ip_leaf_p256_v4v6(ips, [], validity, ca_der.view_of(), ca_key, leaf_key, leaf_ser)
         let leaf = match move leaf_opt {
             .Some(d) => move d
             .None => { assert false; return }
@@ -105,4 +105,97 @@ test "tls_rx_want clamps reads so rx_raw never overshoots MAX_TLS_RX_RAW" {
     assert tls_rx_want(MAX_TLS_RX_RAW - 100, 4096) == 100
     assert tls_rx_want(MAX_TLS_RX_RAW, 4096) == 0
     assert tls_rx_want(MAX_TLS_RX_RAW + 1, 4096) == 0
+}
+
+test "parse_ipv6_octets handles compression, case, brackets, and rejects invalid inputs" {
+    match parse_ipv6_octets("::1") {
+        .Some(lo) => {
+            for i in 0..15 { assert lo[i] == 0 }
+            assert lo[15] == 1
+        }
+        .None => assert false
+    }
+
+    match parse_ipv6_octets("::") {
+        .Some(unspec) => {
+            for i in 0..16 { assert unspec[i] == 0 }
+        }
+        .None => assert false
+    }
+
+    match parse_ipv6_octets("[2001:0DB8::aB:1]") {
+        .Some(mixed) => {
+            assert mixed[0] == 0x20 && mixed[1] == 0x01 && mixed[2] == 0x0d && mixed[3] == 0xb8
+            for i in 4..12 { assert mixed[i] == 0 }
+            assert mixed[12] == 0x00 && mixed[13] == 0xab && mixed[14] == 0x00 && mixed[15] == 0x01
+        }
+        .None => assert false
+    }
+
+    match parse_ipv6_octets("fe80:0000:0000:0000:0000:0000:0000:0001") {
+        .Some(full) => {
+            assert full[0] == 0xfe && full[1] == 0x80 && full[15] == 1
+        }
+        .None => assert false
+    }
+
+    assert parse_ipv6_octets("2001:db8:::1") is .None
+    assert parse_ipv6_octets("1:2::3::4") is .None
+    assert parse_ipv6_octets("1:2:3:4:5:6:7::8") is .None
+    assert parse_ipv6_octets("1:2:3:4:5:6:7") is .None
+    assert parse_ipv6_octets("1:2:3:4:5:6:7:8:9") is .None
+    assert parse_ipv6_octets(":1::2") is .None
+    assert parse_ipv6_octets("1::2:") is .None
+    assert parse_ipv6_octets("2001:db8::gggg") is .None
+}
+
+test "build_multi_ip_leaf_p256_v4v6 emits 16-byte IPv6 SAN entries alongside IPv4" {
+    provide { std.sys.Host } {
+        let rnd = std.sys.Random.bytes(96)?
+        let ca_key: [u8; 32] = [0; 32]
+        let leaf_key: [u8; 32] = [0; 32]
+        let ca_ser: [u8; 16] = [0; 16]
+        let leaf_ser: [u8; 16] = [0; 16]
+        for i in 0..32 { ca_key[i] = rnd[i]; leaf_key[i] = rnd[32 + i] }
+        for i in 0..16 { ca_ser[i] = rnd[64 + i]; leaf_ser[i] = rnd[80 + i] }
+        ca_ser[0] = (ca_ser[0] & 0x7f) | 0x01
+        leaf_ser[0] = (leaf_ser[0] & 0x7f) | 0x02
+        let now = std.sys.Clock.wall()
+        let day_ns: i64 = 86_400_000_000_000
+        let validity = tls.CertValidity {
+            not_before: std.time.Timestamp { ns: now.ns - day_ns }
+            not_after: std.time.Timestamp { ns: now.ns + 365 * day_ns }
+        }
+        let ca_der = tls.cert_ca_p256(tls.CertAuthority {
+            common_name: "BloodDesk LAN CA"
+            key: ca_key
+            serial: ca_ser
+            validity
+        })?
+        let ip4s: Vec<[u8; 4]> = [[127, 0, 0, 1]]
+        let lo6: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]
+        let ip6s: Vec<[u8; 16]> = [lo6]
+        let leaf = match move build_multi_ip_leaf_p256_v4v6(ip4s, ip6s, validity, ca_der.view_of(), ca_key, leaf_key, leaf_ser) {
+            .Some(d) => move d
+            .None => { assert false; return }
+        }
+        let lv = leaf.view_of()
+        let found_v4 = false
+        let found_v6 = false
+        for i in 0..(lv.len - 6) {
+            if lv[i] == 0x87 && lv[i + 1] == 0x04 && lv[i + 2] == 127 && lv[i + 5] == 1 {
+                found_v4 = true
+            }
+        }
+        for i in 0..(lv.len - 18) {
+            if lv[i] == 0x87 && lv[i + 1] == 0x10 && lv[i + 17] == 1 {
+                let zeros = true
+                for k in 0..15 {
+                    if lv[i + 2 + k] != 0 { zeros = false; break }
+                }
+                if zeros { found_v6 = true }
+            }
+        }
+        assert found_v4 && found_v6
+    }
 }

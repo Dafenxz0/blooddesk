@@ -588,10 +588,14 @@ static int is_valid_download_name(const char *nm, size_t nlen) {
     return !is_part_name(nm, nlen);
 }
 
-static int mac_ensure_real_dir(const char *path) {
-    mkdir(path, 0755);
+static int mac_is_real_dir(const char *path) {
     struct stat st;
     return lstat(path, &st) == 0 && S_ISDIR(st.st_mode);
+}
+
+static int mac_ensure_real_dir(const char *path) {
+    mkdir(path, 0755);
+    return mac_is_real_dir(path);
 }
 
 static int sanitize_mac_download(const uint8_t *name, size_t name_len, char *full, size_t full_cap) {
@@ -617,9 +621,11 @@ static int resolve_existing_mac_download(const uint8_t *name, size_t name_len, c
     if (!is_valid_download_name((const char *)name, name_len)) return 0;
     const char *home = getenv("HOME");
     if (!home || !home[0]) return 0;
-    char dir[448];
-    int nd = snprintf(dir, sizeof(dir), "%s/Downloads/BloodDesk", home);
-    if (nd <= 0 || (size_t)nd >= sizeof(dir)) return 0;
+    char dl[384], dir[448];
+    int n1 = snprintf(dl, sizeof(dl), "%s/Downloads", home);
+    if (n1 <= 0 || (size_t)n1 >= sizeof(dl) || !mac_is_real_dir(dl)) return 0;
+    int nd = snprintf(dir, sizeof(dir), "%s/BloodDesk", dl);
+    if (nd <= 0 || (size_t)nd >= sizeof(dir) || !mac_is_real_dir(dir)) return 0;
     DIR *dp = opendir(dir);
     if (!dp) return 0;
     int found = 0;
@@ -875,9 +881,11 @@ int32_t bd_win_file_list(uint8_t *dst, size_t cap) {
     if (!dst || cap < 2u) return 0;
     const char *home = getenv("HOME");
     if (!home || !home[0]) return 0;
-    char dir[448];
-    int nd = snprintf(dir, sizeof(dir), "%s/Downloads/BloodDesk", home);
-    if (nd <= 0 || (size_t)nd >= sizeof(dir)) return 0;
+    char dl[384], dir[448];
+    int n1 = snprintf(dl, sizeof(dl), "%s/Downloads", home);
+    if (n1 <= 0 || (size_t)n1 >= sizeof(dl) || !mac_is_real_dir(dl)) return 0;
+    int nd = snprintf(dir, sizeof(dir), "%s/BloodDesk", dl);
+    if (nd <= 0 || (size_t)nd >= sizeof(dir) || !mac_is_real_dir(dir)) return 0;
     DIR *dp = opendir(dir);
     if (!dp) return 0;
     size_t pos = 0;
@@ -1046,6 +1054,7 @@ static pthread_mutex_t g_sck_mu = PTHREAD_MUTEX_INITIALIZER;
 static int g_sck_state = SCK_OFF;
 static int g_sck_nv12 = 0;
 static int g_sck_has_audio = 0;
+static int g_sck_audio_unavail = 0;
 static int g_aud_sck_want = 0;
 static MacId g_sck_stream = NULL;
 static CGDirectDisplayID g_sck_display = 0;
@@ -1089,7 +1098,7 @@ static void sck_on_audio_sample(CMSampleBufferRef sb) {
     if (!g_sck.sb_aud_bl || !g_sck.fmt_asbd || !g_CMGetFmt || !g_CFRelease) return;
     CMFormatDescriptionRef fmt = g_CMGetFmt(sb);
     const BdASBD *asbd = fmt ? g_sck.fmt_asbd(fmt) : NULL;
-    if (!asbd || asbd->mFormatID != 0x6C70636Du /* 'lpcm' */ || asbd->mSampleRate <= 0.0) return;
+    if (!asbd || asbd->mFormatID != 0x6C70636Du /* 'lpcm' */ || !(asbd->mSampleRate >= 8000.0 && asbd->mSampleRate <= 384000.0)) return;
     int is_float = (asbd->mFormatFlags & 1u /* kAudioFormatFlagIsFloat */) != 0;
     int is_signed = (asbd->mFormatFlags & 4u /* kAudioFormatFlagIsSignedInteger */) != 0;
     int is_non_interleaved = (asbd->mFormatFlags & 0x20u /* kAudioFormatFlagIsNonInterleaved */) != 0;
@@ -1381,18 +1390,26 @@ static void sck_on_content(uint64_t gen, CGDirectDisplayID d, uint32_t w, uint32
     pthread_mutex_unlock(&g_sck_mu);
     int audio_cfg = 0;
     MacId sel_aud = g_sck.sel("setCapturesAudio:");
-    if (want_audio && ((signed char (*)(MacId, MacId, MacId))snd)(cfg, g_sck.sel("respondsToSelector:"), sel_aud)) {
-        ((void (*)(MacId, MacId, signed char))snd)(cfg, sel_aud, (signed char)1);
-        MacId sel_excl = g_sck.sel("setExcludesCurrentProcessAudio:");
-        if (((signed char (*)(MacId, MacId, MacId))snd)(cfg, g_sck.sel("respondsToSelector:"), sel_excl))
-            ((void (*)(MacId, MacId, signed char))snd)(cfg, sel_excl, (signed char)1);
-        MacId sel_sr = g_sck.sel("setSampleRate:");
-        if (((signed char (*)(MacId, MacId, MacId))snd)(cfg, g_sck.sel("respondsToSelector:"), sel_sr))
-            ((void (*)(MacId, MacId, long))snd)(cfg, sel_sr, 24000L);
-        MacId sel_ch = g_sck.sel("setChannelCount:");
-        if (((signed char (*)(MacId, MacId, MacId))snd)(cfg, g_sck.sel("respondsToSelector:"), sel_ch))
-            ((void (*)(MacId, MacId, long))snd)(cfg, sel_ch, 1L);
-        audio_cfg = 1;
+    if (want_audio) {
+        if (((signed char (*)(MacId, MacId, MacId))snd)(cfg, g_sck.sel("respondsToSelector:"), sel_aud)) {
+            ((void (*)(MacId, MacId, signed char))snd)(cfg, sel_aud, (signed char)1);
+            MacId sel_excl = g_sck.sel("setExcludesCurrentProcessAudio:");
+            if (((signed char (*)(MacId, MacId, MacId))snd)(cfg, g_sck.sel("respondsToSelector:"), sel_excl))
+                ((void (*)(MacId, MacId, signed char))snd)(cfg, sel_excl, (signed char)1);
+            MacId sel_sr = g_sck.sel("setSampleRate:");
+            if (((signed char (*)(MacId, MacId, MacId))snd)(cfg, g_sck.sel("respondsToSelector:"), sel_sr))
+                ((void (*)(MacId, MacId, long))snd)(cfg, sel_sr, 24000L);
+            MacId sel_ch = g_sck.sel("setChannelCount:");
+            if (((signed char (*)(MacId, MacId, MacId))snd)(cfg, g_sck.sel("respondsToSelector:"), sel_ch))
+                ((void (*)(MacId, MacId, long))snd)(cfg, sel_ch, 1L);
+            audio_cfg = 1;
+        } else {
+            pthread_mutex_lock(&g_sck_mu);
+            g_sck_audio_unavail = 1;
+            g_aud_sck_want = 0;
+            pthread_mutex_unlock(&g_sck_mu);
+            __atomic_store_n(&g_aud_running, 0, __ATOMIC_RELEASE);
+        }
     }
     MacId empty = ((m0)snd)(g_sck.cls("NSArray"), g_sck.sel("array"));
     MacId filter = ((m0)snd)(g_sck.cls("SCContentFilter"), g_sck.sel("alloc"));
@@ -1418,6 +1435,11 @@ static void sck_on_content(uint64_t gen, CGDirectDisplayID d, uint32_t w, uint32
             audio_added = 1;
         } else {
             sck_log_error("cannot add audio output", aud_err);
+            pthread_mutex_lock(&g_sck_mu);
+            g_sck_audio_unavail = 1;
+            g_aud_sck_want = 0;
+            pthread_mutex_unlock(&g_sck_mu);
+            __atomic_store_n(&g_aud_running, 0, __ATOMIC_RELEASE);
         }
     }
     int ours = 0;
@@ -1489,7 +1511,7 @@ static void sck_idle_tick(void) {
     MacId s = NULL;
     CVPixelBufferRef old = NULL;
     pthread_mutex_lock(&g_sck_mu);
-    if (g_sck_state != SCK_OFF && sck_now() - g_sck_last_use > 5.0) {
+    if (g_sck_state != SCK_OFF && !__atomic_load_n(&g_aud_running, __ATOMIC_ACQUIRE) && sck_now() - g_sck_last_use > 5.0) {
         s = sck_detach_locked(&old);
         if (g_sck_timer) {
             dispatch_source_cancel(g_sck_timer);
@@ -1997,8 +2019,11 @@ int32_t bd_win_clipboard_get(uint8_t *dst, size_t dst_cap) {
                 const char *u = ns ? ((const char *(*)(void *, void *))g_pb_send)(ns, g_pb_sel("UTF8String")) : NULL;
                 if (u) {
                     size_t len = strlen(u);
-                    if (len > dst_cap) len = dst_cap;
-                    if (len > (size_t)INT32_MAX) len = (size_t)INT32_MAX;
+                    size_t limit = dst_cap < (size_t)INT32_MAX ? dst_cap : (size_t)INT32_MAX;
+                    if (len > limit) {
+                        len = limit;
+                        while (len > 0 && ((uint8_t)u[len] & 0xC0u) == 0x80u) len--;
+                    }
                     memcpy(dst, u, len);
                     out = (int32_t)len;
                 }
@@ -2092,6 +2117,7 @@ static size_t g_vt_out_cap = 0;
 static uint32_t g_vt_out_flags = 0;
 static uint8_t *g_vt_prev_rgba = NULL;
 static size_t g_vt_prev_cap = 0;
+static uint32_t g_vt_prev_w = 0, g_vt_prev_h = 0;
 static int g_vt_has_prev = 0;
 
 // Rapid-motion settle detection: emit one crisp IDR when motion calms after sustained large P-frames.
@@ -2233,6 +2259,8 @@ void bd_h264_close(void) {
     free(g_vt_prev_rgba);
     g_vt_prev_rgba = NULL;
     g_vt_prev_cap = 0;
+    g_vt_prev_w = 0;
+    g_vt_prev_h = 0;
     g_vt_has_prev = 0;
     g_vt_retry_key = 0;
     vt_motion_reset();
@@ -2437,7 +2465,7 @@ int32_t bd_h264_encode_rgba(const uint8_t *rgba, uint32_t src_w, uint32_t src_h,
     int eff_key = force_key || g_vt_force_settle;
     // Skip encoding when frame is byte-identical to previous frame (0 KB/s idle desktop bandwidth).
     size_t rgba_sz = (size_t)src_w * (size_t)src_h * 4u;
-    if (!eff_key && !g_vt_retry_key && g_vt_has_prev && g_vt_prev_rgba && g_vt_prev_cap >= rgba_sz && memcmp(g_vt_prev_rgba, rgba, rgba_sz) == 0) {
+    if (!eff_key && !g_vt_retry_key && g_vt_has_prev && g_vt_prev_w == src_w && g_vt_prev_h == src_h && g_vt_prev_rgba && g_vt_prev_cap >= rgba_sz && memcmp(g_vt_prev_rgba, rgba, rgba_sz) == 0) {
         if (!vt_motion_settle_due(now_s)) return 0;
         eff_key = 1;
     }
@@ -2488,6 +2516,8 @@ int32_t bd_h264_encode_rgba(const uint8_t *rgba, uint32_t src_w, uint32_t src_h,
         }
         if (g_vt_prev_rgba && g_vt_prev_cap >= rgba_sz) {
             memcpy(g_vt_prev_rgba, rgba, rgba_sz);
+            g_vt_prev_w = src_w;
+            g_vt_prev_h = src_h;
             g_vt_has_prev = 1;
         }
         vt_motion_note_encoded(enc, out_flags ? *out_flags : 0u, now_s);
@@ -2725,6 +2755,7 @@ int32_t bd_display_match(int32_t action, int32_t mon_idx, uint32_t req_w, uint32
         g_mac_orig_mode = NULL;
         return rc == 0 ? 0 : -1;
     }
+    active_mac_display();
     CGDirectDisplayID d = (mon_idx >= 0 && (uint32_t)mon_idx < g_mac_mon_cnt) ? g_mac_mons[mon_idx] : active_mac_display();
     if (!g_mac_orig_mode && g_CGDisplayCopyDisplayMode) {
         g_mac_orig_mode = g_CGDisplayCopyDisplayMode(d);
@@ -2775,11 +2806,17 @@ int32_t bd_audio_start(void) {
     if (sck_os_major() < 14 || !sck_load()) return -1;
     if (!g_sck.sb_aud_bl || !g_sck.fmt_asbd || !g_CMGetFmt) return -1;
     if (g_CGPreflightScreenCaptureAccess && !g_CGPreflightScreenCaptureAccess()) return -1;
+    MacId cfg_cls = g_sck.cls("SCStreamConfiguration");
+    MacId sel_aud = g_sck.sel("setCapturesAudio:");
+    if (!cfg_cls || !sel_aud || !((signed char (*)(MacId, MacId, MacId))g_sck.send)(
+            cfg_cls, g_sck.sel("instancesRespondToSelector:"), sel_aud)) {
+        return -1;
+    }
 
     MacId old_stream = NULL;
     CVPixelBufferRef old_frame = NULL;
     pthread_mutex_lock(&g_sck_mu);
-    if (g_sck_state == SCK_USER_STOPPED) {
+    if (g_sck_state == SCK_USER_STOPPED || g_sck_audio_unavail) {
         pthread_mutex_unlock(&g_sck_mu);
         return -1;
     }
@@ -2814,8 +2851,21 @@ int32_t bd_audio_start(void) {
         int paused = 0;
         CVPixelBufferRef pb = sck_acquire(d, w, h, nv12, &seq, &paused);
         if (pb) g_CFRelease(pb);
+        pthread_mutex_lock(&g_sck_mu);
+        int ok = !g_sck_audio_unavail && (g_sck_state == SCK_STARTING || g_sck_state == SCK_RUNNING);
+        if (!ok) g_aud_sck_want = 0;
+        pthread_mutex_unlock(&g_sck_mu);
+        if (!ok) {
+            __atomic_store_n(&g_aud_running, 0, __ATOMIC_RELEASE);
+            return -1;
+        }
+        return 0;
     }
-    return 0;
+    pthread_mutex_lock(&g_sck_mu);
+    g_aud_sck_want = 0;
+    pthread_mutex_unlock(&g_sck_mu);
+    __atomic_store_n(&g_aud_running, 0, __ATOMIC_RELEASE);
+    return -1;
 }
 
 int32_t bd_audio_read_adpcm(uint8_t *out, size_t out_cap) {
@@ -2880,12 +2930,14 @@ void bd_audio_stop(void) {
     }
     pthread_mutex_unlock(&g_sck_mu);
     if (rm_stream) {
+        void *pool = g_sck.pool_push ? g_sck.pool_push() : NULL;
         MacId rm_sel = g_sck.sel("removeStreamOutput:type:error:");
         if (((signed char (*)(MacId, MacId, MacId))g_sck.send)(rm_stream, g_sck.sel("respondsToSelector:"), rm_sel)) {
             MacId rm_err = NULL;
             (void)((signed char (*)(MacId, MacId, MacId, long, MacId *))g_sck.send)(
                 rm_stream, rm_sel, g_sck.output, 1L, &rm_err);
         }
+        if (pool && g_sck.pool_pop) g_sck.pool_pop(pool);
         g_CFRelease(rm_stream);
     }
 }

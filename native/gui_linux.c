@@ -25,7 +25,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
-#define BD_LINUX_CUR_VER "4.0.1"
+#define BD_LINUX_CUR_VER "4.1.0"
 #define BD_LINUX_REPO    "Dafenxz0/blooddesk"
 // The release binary that replaces this one in an update.
 #if defined(__aarch64__)
@@ -276,8 +276,8 @@ typedef struct {
 static void *check_update_linux_thread(void *arg) {
     UpdateCheckCtx *uctx = (UpdateCheckCtx *)arg;
     const char *cmd = uctx->nightly
-        ? "curl --proto '=https' --proto-redir '=https' -fsSL --max-time 6 -H 'User-Agent: BloodDesk/4.0.0' 'https://api.github.com/repos/Dafenxz0/blooddesk/releases?per_page=1' 2>/dev/null"
-        : "curl --proto '=https' --proto-redir '=https' -fsSL --max-time 6 -H 'User-Agent: BloodDesk/4.0.0' https://api.github.com/repos/Dafenxz0/blooddesk/releases/latest 2>/dev/null";
+        ? "curl --proto '=https' --proto-redir '=https' -fsSL --max-time 6 -H 'User-Agent: BloodDesk/" BD_LINUX_CUR_VER "' 'https://api.github.com/repos/Dafenxz0/blooddesk/releases?per_page=1' 2>/dev/null"
+        : "curl --proto '=https' --proto-redir '=https' -fsSL --max-time 6 -H 'User-Agent: BloodDesk/" BD_LINUX_CUR_VER "' https://api.github.com/repos/Dafenxz0/blooddesk/releases/latest 2>/dev/null";
     FILE *p = popen(cmd, "r");
     if (p) {
         char buf[8192];
@@ -316,18 +316,36 @@ static void *check_update_linux_thread(void *arg) {
 
 static void open_browser_url(const char *url);
 
-static int apply_update_linux_now(GuiState *st, char *self_path, size_t self_cap) {
-    if (!st->update_avail || !st->update_tag[0] || !self_path || self_cap < 16) return 0;
-    st->update_busy = 1;
+typedef struct {
+    _Atomic int ref;
+    _Atomic int state; // 0 = running, 1 = ready to execv, -1 = failed
+    char tag[32];
+    char self_path[512];
+    char err_msg[256];
+} UpdateApplyCtx;
+
+static void set_update_mkstemp_err(UpdateApplyCtx *ctx, int err, const char *self_path) {
+    if (err == EACCES || err == EROFS) {
+        snprintf(ctx->err_msg, sizeof(ctx->err_msg),
+            "Update directory is read-only (%s); check permissions", strerror(err));
+        fprintf(stderr, "[blooddesk] Update aborted: %s (%s)\n", ctx->err_msg, self_path);
+    } else {
+        snprintf(ctx->err_msg, sizeof(ctx->err_msg), "Update temp file failed (%s)", strerror(err));
+        fprintf(stderr, "[blooddesk] Update aborted: %s\n", ctx->err_msg);
+    }
+}
+
+static void *apply_update_linux_thread(void *arg) {
+    UpdateApplyCtx *ctx = (UpdateApplyCtx *)arg;
+    char *self_path = ctx->self_path;
     self_path[0] = '\0';
-    ssize_t n = readlink("/proc/self/exe", self_path, self_cap - 1);
-    if (n <= 0 || (size_t)n + 5 >= self_cap) {
+    ssize_t n = readlink("/proc/self/exe", self_path, sizeof(ctx->self_path) - 1);
+    if (n <= 0 || (size_t)n + 5 >= sizeof(ctx->self_path)) {
         self_path[0] = '\0';
-        char rel[160];
-        snprintf(rel, sizeof(rel), "https://github.com/%s/releases/tag/%s", BD_LINUX_REPO, st->update_tag);
-        open_browser_url(rel);
-        st->update_busy = 0;
-        return 0;
+        snprintf(ctx->err_msg, sizeof(ctx->err_msg), "Cannot resolve executable path for self-update");
+        atomic_store_explicit(&ctx->state, -1, memory_order_release);
+        if (atomic_fetch_sub_explicit(&ctx->ref, 1, memory_order_acq_rel) == 1) free(ctx);
+        return NULL;
     }
     self_path[n] = '\0';
     char tmp[520], sums_tmp[540];
@@ -336,17 +354,16 @@ static int apply_update_linux_now(GuiState *st, char *self_path, size_t self_cap
     char url[256], sums_url[256];
     int un = snprintf(url, sizeof(url),
         "https://github.com/%s/releases/download/%s/" BD_LINUX_ASSET,
-        BD_LINUX_REPO, st->update_tag);
+        BD_LINUX_REPO, ctx->tag);
     int sun = snprintf(sums_url, sizeof(sums_url),
         "https://github.com/%s/releases/download/%s/SHA256SUMS",
-        BD_LINUX_REPO, st->update_tag);
+        BD_LINUX_REPO, ctx->tag);
     int rc = -1;
-    int have_tmp = 0, have_sums = 0;
+    int have_tmp = 0;
     char expected_sha[65] = {0};
     if (sn > 0 && (size_t)sn < sizeof(sums_tmp) && sun > 0 && (size_t)sun < sizeof(sums_url)) {
         int sfd = mkstemp(sums_tmp);
         if (sfd >= 0) {
-            have_sums = 1;
             close(sfd);
             pid_t spid = fork();
             if (spid == 0) {
@@ -371,18 +388,20 @@ static int apply_update_linux_now(GuiState *st, char *self_path, size_t self_cap
                 }
             }
             unlink(sums_tmp);
-            have_sums = 0;
+        } else {
+            set_update_mkstemp_err(ctx, errno, self_path);
+            atomic_store_explicit(&ctx->state, -1, memory_order_release);
+            if (atomic_fetch_sub_explicit(&ctx->ref, 1, memory_order_acq_rel) == 1) free(ctx);
+            return NULL;
         }
     }
     if (!expected_sha[0]) {
-        fprintf(stderr, "[blooddesk] Update aborted: SHA256SUMS missing or lacks %s\n", BD_LINUX_ASSET);
-        char rel[160];
-        snprintf(rel, sizeof(rel), "https://github.com/%s/releases/tag/%s", BD_LINUX_REPO, st->update_tag);
-        open_browser_url(rel);
-        st->update_busy = 0;
-        return 0;
+        snprintf(ctx->err_msg, sizeof(ctx->err_msg), "Update aborted: SHA256SUMS missing or lacks %s", BD_LINUX_ASSET);
+        fprintf(stderr, "[blooddesk] %s\n", ctx->err_msg);
+        atomic_store_explicit(&ctx->state, -1, memory_order_release);
+        if (atomic_fetch_sub_explicit(&ctx->ref, 1, memory_order_acq_rel) == 1) free(ctx);
+        return NULL;
     }
-    (void)have_sums;
     if (tn > 0 && (size_t)tn < sizeof(tmp) && un > 0 && (size_t)un < sizeof(url)) {
         int tfd = mkstemp(tmp);
         if (tfd >= 0) {
@@ -406,6 +425,8 @@ static int apply_update_linux_now(GuiState *st, char *self_path, size_t self_cap
                 do { wr = waitpid(pid, &status, 0); } while (wr < 0 && errno == EINTR);
                 if (wr == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0) rc = 0;
             }
+        } else {
+            set_update_mkstemp_err(ctx, errno, self_path);
         }
     }
     int ok = 0;
@@ -442,7 +463,8 @@ static int apply_update_linux_now(GuiState *st, char *self_path, size_t self_cap
                             strncasecmp(sline, expected_sha, 64) == 0) {
                             if (fchmod(rfd, 0755) == 0) ok = 1;
                         } else {
-                            fprintf(stderr, "[blooddesk] Update aborted: SHA-256 mismatch for %s\n", BD_LINUX_ASSET);
+                            snprintf(ctx->err_msg, sizeof(ctx->err_msg), "Update aborted: SHA-256 mismatch for %s", BD_LINUX_ASSET);
+                            fprintf(stderr, "[blooddesk] %s\n", ctx->err_msg);
                         }
                     } else {
                         close(hp[0]); close(hp[1]);
@@ -453,14 +475,16 @@ static int apply_update_linux_now(GuiState *st, char *self_path, size_t self_cap
         }
     }
     if (ok && rename(tmp, self_path) == 0) {
-        return 1;
+        atomic_store_explicit(&ctx->state, 1, memory_order_release);
+    } else {
+        if (have_tmp) unlink(tmp);
+        if (!ctx->err_msg[0]) {
+            snprintf(ctx->err_msg, sizeof(ctx->err_msg), "Update failed; opening release page");
+        }
+        atomic_store_explicit(&ctx->state, -1, memory_order_release);
     }
-    if (have_tmp) unlink(tmp);
-    char rel[160];
-    snprintf(rel, sizeof(rel), "https://github.com/%s/releases/tag/%s", BD_LINUX_REPO, st->update_tag);
-    open_browser_url(rel);
-    st->update_busy = 0;
-    return 0;
+    if (atomic_fetch_sub_explicit(&ctx->ref, 1, memory_order_acq_rel) == 1) free(ctx);
+    return NULL;
 }
 
 // The PIN, code, address and QR belong to one host run: once it ends they no longer open anything.
@@ -762,6 +786,7 @@ int32_t bd_linux_gui_run(int32_t auto_wan) {
 
     st.update_nightly = load_linux_channel_nightly();
     UpdateCheckCtx *uctx = NULL;
+    UpdateApplyCtx *upd_apply = NULL;
     const char *autotest = getenv("BLOODDESK_GUI_AUTOTEST");
     int is_autotest = (autotest && autotest[0] == '1');
     if (!is_autotest) {
@@ -799,6 +824,33 @@ int32_t bd_linux_gui_run(int32_t auto_wan) {
             snprintf(st.update_tag, sizeof(st.update_tag), "%s", uctx->tag);
             st.update_avail = 1;
         }
+        if (upd_apply) {
+            int ust = atomic_load_explicit(&upd_apply->state, memory_order_acquire);
+            if (ust == 1) {
+                char self_path[512];
+                snprintf(self_path, sizeof(self_path), "%s", upd_apply->self_path);
+                if (atomic_fetch_sub_explicit(&upd_apply->ref, 1, memory_order_acq_rel) == 1) free(upd_apply);
+                upd_apply = NULL;
+                stop_host_graceful(&st);
+                if (fFreeGC) fFreeGC(dpy, gc);
+                if (fClose) fClose(dpy);
+                if (self_path[0]) {
+                    char *rargv[] = { self_path, "ui", NULL };
+                    execv(self_path, rargv);
+                }
+                return 0;
+            } else if (ust < 0) {
+                if (upd_apply->err_msg[0]) {
+                    snprintf(st.last_err, sizeof(st.last_err), "%s", upd_apply->err_msg);
+                }
+                char rel[160];
+                snprintf(rel, sizeof(rel), "https://github.com/%s/releases/tag/%s", BD_LINUX_REPO, upd_apply->tag);
+                open_browser_url(rel);
+                if (atomic_fetch_sub_explicit(&upd_apply->ref, 1, memory_order_acq_rel) == 1) free(upd_apply);
+                upd_apply = NULL;
+                st.update_busy = 0;
+            }
+        }
         if (st.copied_ticks > 0) st.copied_ticks--;
 
         // Draw Obsidian Darkroom UI
@@ -828,7 +880,8 @@ int32_t bd_linux_gui_run(int32_t auto_wan) {
         // Optional 1-click crimson Update button when a newer GitHub Release exists
         if (st.update_avail && st.update_tag[0]) {
             char ulbl[40];
-            snprintf(ulbl, sizeof(ulbl), st.update_busy ? "Updating..." : "Update %s", st.update_tag);
+            if (st.update_busy) snprintf(ulbl, sizeof(ulbl), "Updating...");
+            else snprintf(ulbl, sizeof(ulbl), "Update %s", st.update_tag);
             fSetFg(dpy, gc, 0xD9143Aul); fFillRect(dpy, win, gc, btn_update.x, btn_update.y, (unsigned int)btn_update.w, (unsigned int)btn_update.h);
             fSetFg(dpy, gc, 0xFF3358ul); fDrawRect(dpy, win, gc, btn_update.x, btn_update.y, (unsigned int)btn_update.w, (unsigned int)btn_update.h);
             fSetFg(dpy, gc, 0xFFFFFFul); fDrawStr(dpy, win, gc, btn_update.x + 12, btn_update.y + 19, ulbl, (int)strlen(ulbl));
@@ -962,17 +1015,21 @@ int32_t bd_linux_gui_run(int32_t auto_wan) {
                         if (pthread_create(&utid2, NULL, check_update_linux_thread, uctx) == 0) pthread_detach(utid2);
                         else { free(uctx); uctx = NULL; }
                     }
-                } else if (st.update_avail && !st.update_busy && pt_in(btn_update, px, py)) {
-                    char self_path[512] = {0};
-                    if (apply_update_linux_now(&st, self_path, sizeof(self_path))) {
-                        stop_host_graceful(&st);
-                        if (fFreeGC) fFreeGC(dpy, gc);
-                        if (fClose) fClose(dpy);
-                        if (self_path[0]) {
-                            char *rargv[] = { self_path, "ui", NULL };
-                            execv(self_path, rargv);
+                } else if (st.update_avail && !st.update_busy && !upd_apply && pt_in(btn_update, px, py)) {
+                    upd_apply = (UpdateApplyCtx *)calloc(1, sizeof(*upd_apply));
+                    if (upd_apply) {
+                        atomic_init(&upd_apply->ref, 2);
+                        atomic_init(&upd_apply->state, 0);
+                        snprintf(upd_apply->tag, sizeof(upd_apply->tag), "%s", st.update_tag);
+                        st.update_busy = 1;
+                        pthread_t atid;
+                        if (pthread_create(&atid, NULL, apply_update_linux_thread, upd_apply) == 0) {
+                            pthread_detach(atid);
+                        } else {
+                            free(upd_apply);
+                            upd_apply = NULL;
+                            st.update_busy = 0;
                         }
-                        return 0;
                     }
                 } else if (pt_in(btn_reveal, px, py)) {
                     st.revealed = !st.revealed;
@@ -990,6 +1047,7 @@ int32_t bd_linux_gui_run(int32_t auto_wan) {
 
     stop_host_graceful(&st);
     if (uctx && atomic_fetch_sub_explicit(&uctx->ref, 1, memory_order_acq_rel) == 1) free(uctx);
+    if (upd_apply && atomic_fetch_sub_explicit(&upd_apply->ref, 1, memory_order_acq_rel) == 1) free(upd_apply);
     if (fFreeGC) fFreeGC(dpy, gc);
     if (fClose) fClose(dpy);
     return 0;

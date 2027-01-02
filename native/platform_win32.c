@@ -1525,9 +1525,12 @@ static int32_t win_dib_to_png(const uint8_t *dib, size_t dib_sz, uint8_t *dst, s
             const BITMAPV4HEADER *v4 = (const BITMAPV4HEADER *)dib;
             has_alpha = (v4->bV4AlphaMask != 0u);
         }
-        if (bih->biClrUsed > 0) {
-            hdr_off += (size_t)bih->biClrUsed * 4u;
-        }
+    }
+    if (bih->biClrUsed > 0) {
+        if (bih->biClrUsed > 256u) return 0;
+        size_t pal_sz = (size_t)bih->biClrUsed * 4u;
+        if (hdr_off >= dib_sz || pal_sz > dib_sz - hdr_off) return 0;
+        hdr_off += pal_sz;
     }
     if (hdr_off >= dib_sz) return 0;
     size_t bpp = (size_t)(bih->biBitCount / 8u);
@@ -1770,12 +1773,16 @@ static int win_is_reserved_name(const char *s, size_t len) {
     return 0;
 }
 
-static int win_ensure_real_dir(const wchar_t *path) {
-    CreateDirectoryW(path, NULL);
+static int win_is_real_dir(const wchar_t *path) {
     DWORD attr = GetFileAttributesW(path);
     return attr != INVALID_FILE_ATTRIBUTES &&
            (attr & FILE_ATTRIBUTE_DIRECTORY) != 0 &&
            (attr & FILE_ATTRIBUTE_REPARSE_POINT) == 0;
+}
+
+static int win_ensure_real_dir(const wchar_t *path) {
+    CreateDirectoryW(path, NULL);
+    return win_is_real_dir(path);
 }
 
 static int win_downloads_dir(wchar_t *dir_out, size_t dir_cap) {
@@ -1879,10 +1886,12 @@ static int sanitize_download_path(const uint8_t *name, size_t name_len, wchar_t 
 static int resolve_existing_download_win(const uint8_t *name, size_t name_len, wchar_t *full_out, size_t full_cap) {
     if (!name || !full_out || full_cap < 64u) return 0;
     if (!is_valid_download_name((const char *)name, name_len)) return 0;
-    wchar_t dir[MAX_PATH], pat[MAX_PATH];
-    DWORD n = GetEnvironmentVariableW(L"USERPROFILE", dir, MAX_PATH);
+    wchar_t home[MAX_PATH], dl[MAX_PATH], sub[MAX_PATH], pat[MAX_PATH];
+    DWORD n = GetEnvironmentVariableW(L"USERPROFILE", home, MAX_PATH);
     if (n == 0 || n >= MAX_PATH - 48) return 0;
-    _snwprintf(pat, MAX_PATH, L"%ls\\Downloads\\BloodDesk\\*", dir);
+    if (_snwprintf(dl, MAX_PATH, L"%ls\\Downloads", home) <= 0 || !win_is_real_dir(dl)) return 0;
+    if (_snwprintf(sub, MAX_PATH, L"%ls\\BloodDesk", dl) <= 0 || !win_is_real_dir(sub)) return 0;
+    if (_snwprintf(pat, MAX_PATH, L"%ls\\*", sub) <= 0) return 0;
     WIN32_FIND_DATAW fd;
     HANDLE h = FindFirstFileW(pat, &fd);
     if (h == INVALID_HANDLE_VALUE) return 0;
@@ -1895,7 +1904,7 @@ static int resolve_existing_download_win(const uint8_t *name, size_t name_len, w
         if (ulen <= 1) continue;
         size_t flen = (size_t)(ulen - 1);
         if (flen == name_len && memcmp(utf8, name, name_len) == 0) {
-            int nw = _snwprintf(full_out, full_cap, L"%ls\\Downloads\\BloodDesk\\%ls", dir, fd.cFileName);
+            int nw = _snwprintf(full_out, full_cap, L"%ls\\%ls", sub, fd.cFileName);
             found = (nw > 0 && (size_t)nw < full_cap);
             break;
         }
@@ -2107,9 +2116,15 @@ int32_t bd_win_file_write_chunk(
             return (win_is_disk_full(fl_err, fl_werr) || win_is_disk_full(cl_err, cl_werr)) ? -57 : -5;
         }
         wchar_t final_path[MAX_PATH + 16];
-        win_pick_unique_path(g_wr_path, final_path, MAX_PATH + 16);
-        BOOL mv = MoveFileExW(g_wr_tmp, final_path, 0);
-        DWORD mv_werr = mv ? 0 : GetLastError();
+        BOOL mv = FALSE;
+        DWORD mv_werr = 0;
+        for (int attempt = 0; attempt < 8; attempt++) {
+            win_pick_unique_path(g_wr_path, final_path, MAX_PATH + 16);
+            mv = MoveFileExW(g_wr_tmp, final_path, 0);
+            if (mv) break;
+            mv_werr = GetLastError();
+            if (mv_werr != ERROR_ALREADY_EXISTS && mv_werr != ERROR_FILE_EXISTS) break;
+        }
         if (!mv) DeleteFileW(g_wr_tmp);
         g_wr_tmp[0] = L'\0';
         g_wr_path[0] = L'\0';
@@ -2175,10 +2190,12 @@ int64_t bd_win_file_size(const uint8_t *name, size_t name_len) {
 // Returns the byte count of the full list; when it is larger than `cap`, call again with a buffer of that size.
 int32_t bd_win_file_list(uint8_t *dst, size_t cap) {
     if (!dst || cap < 2u) return 0;
-    wchar_t home[MAX_PATH], pat[MAX_PATH];
+    wchar_t home[MAX_PATH], dl[MAX_PATH], sub[MAX_PATH], pat[MAX_PATH];
     DWORD n = GetEnvironmentVariableW(L"USERPROFILE", home, MAX_PATH);
     if (n == 0 || n >= MAX_PATH - 48) return 0;
-    _snwprintf(pat, MAX_PATH, L"%ls\\Downloads\\BloodDesk\\*", home);
+    if (_snwprintf(dl, MAX_PATH, L"%ls\\Downloads", home) <= 0 || !win_is_real_dir(dl)) return 0;
+    if (_snwprintf(sub, MAX_PATH, L"%ls\\BloodDesk", dl) <= 0 || !win_is_real_dir(sub)) return 0;
+    if (_snwprintf(pat, MAX_PATH, L"%ls\\*", sub) <= 0) return 0;
     WIN32_FIND_DATAW fd;
     HANDLE h = FindFirstFileW(pat, &fd);
     if (h == INVALID_HANDLE_VALUE) return 0;
@@ -2450,7 +2467,14 @@ int32_t bd_display_set_mode(int32_t mon_idx, uint32_t width, uint32_t height, ui
                     dm.dmFields |= DM_DISPLAYFREQUENCY;
                 }
                 LONG rc = ChangeDisplaySettingsExW(dd.DeviceName, &dm, NULL, CDS_UPDATEREGISTRY, NULL);
-                return rc == DISP_CHANGE_SUCCESSFUL ? 0 : (int32_t)rc;
+                if (rc == DISP_CHANGE_SUCCESSFUL) {
+                    refresh_monitors();
+                    dxgi_shutdown();
+                    g_dxgi_next_try_ms = 0;
+                    reset_cursor_caches();
+                    return 0;
+                }
+                return (int32_t)rc;
             }
             cur++;
         }
@@ -3078,6 +3102,7 @@ int32_t bd_ask_approval(const uint8_t *label, size_t label_len) {
             g_ask_thread = NULL;
             g_ask_tid = 0;
             g_ask_done = 0;
+            g_ask_result = 0;
         }
         LeaveCriticalSection(&g_ask_cs);
         return res;
@@ -3087,11 +3112,11 @@ int32_t bd_ask_approval(const uint8_t *label, size_t label_len) {
     LeaveCriticalSection(&g_ask_cs);
     DWORD wr = WaitForSingleObject(th, 1000u);
     DWORD code = 0;
-    if (wr != WAIT_TIMEOUT) GetExitCodeThread(th, &code);
+    int got_code = (wr == WAIT_OBJECT_0 && GetExitCodeThread(th, &code));
     EnterCriticalSection(&g_ask_cs);
     g_ask_waiters--;
     int res = -1;
-    if (wr != WAIT_TIMEOUT && g_ask_thread == th) {
+    if (got_code && g_ask_thread == th && !g_ask_done) {
         g_ask_done = 1;
         g_ask_result = (code == 1u) ? 1 : 0;
     }
@@ -3102,6 +3127,7 @@ int32_t bd_ask_approval(const uint8_t *label, size_t label_len) {
             g_ask_thread = NULL;
             g_ask_tid = 0;
             g_ask_done = 0;
+            g_ask_result = 0;
         }
     }
     LeaveCriticalSection(&g_ask_cs);
@@ -3137,6 +3163,7 @@ void bd_ask_approval_cancel(void) {
             g_ask_thread = NULL;
             g_ask_tid = 0;
             g_ask_done = 0;
+            g_ask_result = 0;
         }
     }
     LeaveCriticalSection(&g_ask_cs);
@@ -3417,7 +3444,7 @@ int32_t bd_shell_write(const uint8_t *src, size_t len) {
         DWORD wrote = 0;
         if (!WriteFile(g_sh_in_w, src + total, chunk, &wrote, NULL)) {
             DWORD e = GetLastError();
-            if (e == ERROR_NO_DATA || e == ERROR_MORE_DATA) {
+            if (e == ERROR_MORE_DATA) {
                 if (GetTickCount64() >= deadline) break;
                 Sleep(5u);
                 continue;

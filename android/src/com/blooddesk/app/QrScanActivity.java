@@ -75,6 +75,7 @@ public final class QrScanActivity extends Activity implements TextureView.Surfac
     private int sensorOrientation = 90;
     private boolean hasFlash = false;
     private boolean torchOn = false;
+    private volatile boolean cameraClosing = false;
 
     private final QRCodeReader qrReader = new QRCodeReader();
     private final Map<DecodeHintType, Object> qrHints = new EnumMap<>(DecodeHintType.class);
@@ -239,21 +240,16 @@ public final class QrScanActivity extends Activity implements TextureView.Surfac
 
     private void openCamera(int viewW, int viewH) {
         try {
+            cameraClosing = false;
             CameraManager cm = (CameraManager) getSystemService(Context.CAMERA_SERVICE);
             if (cm == null) { finish(); return; }
+            CameraCharacteristics chosen = null;
             for (String id : cm.getCameraIdList()) {
                 CameraCharacteristics cc = cm.getCameraCharacteristics(id);
                 Integer facing = cc.get(CameraCharacteristics.LENS_FACING);
                 if (facing != null && facing == CameraCharacteristics.LENS_FACING_BACK) {
                     cameraId = id;
-                    Integer ori = cc.get(CameraCharacteristics.SENSOR_ORIENTATION);
-                    sensorOrientation = (ori != null) ? ori : 90;
-                    Boolean flash = cc.get(CameraCharacteristics.FLASH_INFO_AVAILABLE);
-                    hasFlash = flash != null && flash;
-                    StreamConfigurationMap map = cc.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP);
-                    if (map != null) {
-                        previewSize = pickBestSize(map.getOutputSizes(ImageFormat.YUV_420_888));
-                    }
+                    chosen = cc;
                     break;
                 }
             }
@@ -261,6 +257,17 @@ public final class QrScanActivity extends Activity implements TextureView.Surfac
                 String[] ids = cm.getCameraIdList();
                 if (ids.length == 0) { finish(); return; }
                 cameraId = ids[0];
+                chosen = cm.getCameraCharacteristics(cameraId);
+            }
+            if (chosen != null) {
+                Integer ori = chosen.get(CameraCharacteristics.SENSOR_ORIENTATION);
+                sensorOrientation = (ori != null) ? ori : 90;
+                Boolean flash = chosen.get(CameraCharacteristics.FLASH_INFO_AVAILABLE);
+                hasFlash = flash != null && flash;
+                StreamConfigurationMap map = chosen.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP);
+                if (map != null) {
+                    previewSize = pickBestSize(map.getOutputSizes(ImageFormat.YUV_420_888));
+                }
             }
             runOnUiThread(() -> {
                 torchBtn.setVisibility(hasFlash ? View.VISIBLE : View.GONE);
@@ -268,7 +275,13 @@ public final class QrScanActivity extends Activity implements TextureView.Surfac
             });
             cm.openCamera(cameraId, new CameraDevice.StateCallback() {
                 @Override public void onOpened(CameraDevice cam) {
-                    cameraDevice = cam;
+                    synchronized (QrScanActivity.this) {
+                        if (cameraClosing) {
+                            try { cam.close(); } catch (Throwable ignored) {}
+                            return;
+                        }
+                        cameraDevice = cam;
+                    }
                     startPreviewSession();
                 }
                 @Override public void onDisconnected(CameraDevice cam) { closeCamera(); }
@@ -294,19 +307,40 @@ public final class QrScanActivity extends Activity implements TextureView.Surfac
         return best;
     }
 
+    @SuppressWarnings("deprecation")
     private void configurePreviewTransform(int viewW, int viewH) {
         if (previewView == null || viewW <= 0 || viewH <= 0) return;
-        int bufW = (sensorOrientation == 90 || sensorOrientation == 270) ? previewSize.getHeight() : previewSize.getWidth();
-        int bufH = (sensorOrientation == 90 || sensorOrientation == 270) ? previewSize.getWidth() : previewSize.getHeight();
-        float scaleX = (float) bufW / (float) viewW;
-        float scaleY = (float) bufH / (float) viewH;
-        float maxScale = Math.max(scaleX, scaleY);
-        float sx = scaleX / maxScale;
-        float sy = scaleY / maxScale;
-        // Fill full portrait viewport without stretching (center crop)
-        float invMin = 1f / Math.min(sx, sy);
+        int rotation = getWindowManager().getDefaultDisplay().getRotation();
         Matrix m = new Matrix();
-        m.setScale(sx * invMin, sy * invMin, viewW * 0.5f, viewH * 0.5f);
+        RectF viewRect = new RectF(0, 0, viewW, viewH);
+        float centerX = viewRect.centerX();
+        float centerY = viewRect.centerY();
+        if (rotation == Surface.ROTATION_90 || rotation == Surface.ROTATION_270) {
+            RectF bufferRect = new RectF(0, 0, previewSize.getHeight(), previewSize.getWidth());
+            bufferRect.offset(centerX - bufferRect.centerX(), centerY - bufferRect.centerY());
+            m.setRectToRect(viewRect, bufferRect, Matrix.ScaleToFit.FILL);
+            float scale = Math.max(
+                    (float) viewH / previewSize.getHeight(),
+                    (float) viewW / previewSize.getWidth());
+            m.postScale(scale, scale, centerX, centerY);
+            m.postRotate(90f * (rotation - 2), centerX, centerY);
+        } else {
+            int displayDeg = (rotation == Surface.ROTATION_180) ? 180 : 0;
+            int rel = (sensorOrientation - displayDeg + 360) % 360;
+            int bufW = (rel == 90 || rel == 270) ? previewSize.getHeight() : previewSize.getWidth();
+            int bufH = (rel == 90 || rel == 270) ? previewSize.getWidth() : previewSize.getHeight();
+            float scaleX = (float) bufW / (float) viewW;
+            float scaleY = (float) bufH / (float) viewH;
+            float maxScale = Math.max(scaleX, scaleY);
+            float sx = scaleX / maxScale;
+            float sy = scaleY / maxScale;
+            // Fill full portrait viewport without stretching (center crop)
+            float invMin = 1f / Math.min(sx, sy);
+            m.setScale(sx * invMin, sy * invMin, centerX, centerY);
+            if (rotation == Surface.ROTATION_180) {
+                m.postRotate(180f, centerX, centerY);
+            }
+        }
         previewView.setTransform(m);
     }
 
@@ -332,8 +366,13 @@ public final class QrScanActivity extends Activity implements TextureView.Surfac
                     Arrays.asList(previewSurface, imageReader.getSurface()),
                     new CameraCaptureSession.StateCallback() {
                         @Override public void onConfigured(CameraCaptureSession session) {
-                            if (cameraDevice == null) return;
-                            captureSession = session;
+                            synchronized (QrScanActivity.this) {
+                                if (cameraClosing || cameraDevice == null) {
+                                    try { session.close(); } catch (Throwable ignored) {}
+                                    return;
+                                }
+                                captureSession = session;
+                            }
                             try {
                                 session.setRepeatingRequest(previewReq.build(), null, camHandler);
                             } catch (Throwable ignored) {}
@@ -425,7 +464,8 @@ public final class QrScanActivity extends Activity implements TextureView.Surfac
         torchBtn.setBackground(bg);
     }
 
-    private void closeCamera() {
+    private synchronized void closeCamera() {
+        cameraClosing = true;
         // The torch goes out with the camera; this can run on the camera thread.
         runOnUiThread(() -> {
             if (!torchOn) return;

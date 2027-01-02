@@ -51,13 +51,21 @@ public final class AppUpdater {
         }
     }
 
+    private static boolean hasPrerelease(String raw) {
+        if (raw == null) return false;
+        String s = raw.trim();
+        if (s.startsWith("v") || s.startsWith("V")) s = s.substring(1);
+        return s.indexOf('-') > 0;
+    }
+
     public static boolean isNewerVersion(String latestTag, String currentVersion) {
         int[] l = parseSemver(latestTag);
         int[] c = parseSemver(currentVersion);
         if (l == null || c == null) return false;
         if (l[0] != c[0]) return l[0] > c[0];
         if (l[1] != c[1]) return l[1] > c[1];
-        return l[2] > c[2];
+        if (l[2] != c[2]) return l[2] > c[2];
+        return !hasPrerelease(latestTag) && hasPrerelease(currentVersion);
     }
 
     public static String extractTagName(String json) {
@@ -177,8 +185,10 @@ public final class AppUpdater {
             if (code >= 300 && code < 400) {
                 String loc = conn.getHeaderField("Location");
                 conn.disconnect();
-                if (loc == null || !isAllowedDownloadUrl(loc)) throw new SecurityException("Invalid redirect");
-                target = loc;
+                if (loc == null || loc.isEmpty()) throw new SecurityException("Invalid redirect");
+                String resolved = new URL(new URL(target), loc).toString();
+                if (!isAllowedDownloadUrl(resolved)) throw new SecurityException("Invalid redirect");
+                target = resolved;
                 continue;
             }
             if (code != 200) {
