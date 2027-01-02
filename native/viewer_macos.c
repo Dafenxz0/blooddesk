@@ -1076,8 +1076,8 @@ static int mv_nw_connect(MvConn *c, const MvTarget *t) {
     const char *sni_ptr = sni_copy[0] ? sni_copy : NULL;
     dispatch_queue_t vq = ns->q;
     int allow_self_signed = mv_is_private_or_loopback_ipv4(t->host);
-    char host_copy[192] = {0};
-    snprintf(host_copy, sizeof(host_copy), "%s", t->host);
+    struct { char s[192]; } host_box = {{0}};
+    snprintf(host_box.s, sizeof(host_box.s), "%s", t->host);
     uint16_t port_copy = t->port;
     void *params = g_mvnw.fParamsTls(^(void *tls_opts) {
         void *sec = g_mvnw.fCopySec(tls_opts);
@@ -1101,7 +1101,7 @@ static int mv_nw_connect(MvConn *c, const MvTarget *t) {
                             const uint8_t *dp = g_mvnw.fDataPtr(der_obj);
                             long dl = g_mvnw.fDataLen(der_obj);
                             if (dp && dl > 0) {
-                                ok = (mv_tofu_check_der(dp, (size_t)dl, host_copy, port_copy) != 0);
+                                ok = (mv_tofu_check_der(dp, (size_t)dl, host_box.s, port_copy) != 0);
                             }
                             g_mvnw.fCFRelease(der_obj);
                         }
