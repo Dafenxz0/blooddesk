@@ -1492,6 +1492,7 @@ typedef struct {
     volatile int jpeg_warned;
     volatile int title_dirty;
     uint64_t last_rx_us;
+    uint16_t monitor_info; // Atomic [count, active] from the authenticated host
     uint32_t tx_seq;
     uint32_t remote_w, remote_h;
     char status_msg[128];
@@ -1529,6 +1530,25 @@ static int mv_send_bdk(MvApp *a, uint8_t kind, uint8_t flags, const uint8_t *pl,
     }
     pthread_mutex_unlock(&a->send_mu);
     return rc;
+}
+
+static void mv_monitor_info(MvApp *a, const uint8_t *body, size_t len) {
+    // DeskPlatform.monitor_count() is bounded to 1..16.
+    uint16_t info = 0;
+    if (a->authed && a->gcm.active && len == 2 && body[0] <= 16 && body[1] < body[0])
+        info = (uint16_t)((body[0] << 8) | body[1]);
+    __atomic_store_n(&a->monitor_info, info, __ATOMIC_RELEASE);
+}
+
+static void mv_switch_monitor(MvApp *a, uint16_t shown, int64_t idx) {
+    // Recheck after AppKit finishes tracking the click. Only MonitorInfo changes the selection.
+    if (!a->running || !a->authed || !a->gcm.active || __atomic_load_n(&a->jpeg_warned, __ATOMIC_RELAXED) ||
+        shown != __atomic_load_n(&a->monitor_info, __ATOMIC_ACQUIRE) ||
+        idx < 0 || idx >= (shown >> 8) || idx == (shown & 255)) return;
+    uint64_t rx = __atomic_load_n(&a->last_rx_us, __ATOMIC_RELAXED);
+    if (mv_now_us() - rx >= 5000000ULL) return;
+    uint8_t target = (uint8_t)idx;
+    mv_send_bdk(a, MV_KIND_SWITCH_MONITOR, 0, &target, 1);
 }
 
 // Direct NSPasteboard UTF-8 clipboard (zero subprocess forks, skips password-manager concealed items, adapted from MIT vein).
@@ -1698,6 +1718,8 @@ static void mv_derive_keys_v4(const uint8_t shared[32], const uint8_t nonce[32],
 }
 
 static void *mv_net_thread(void *arg) {
+    const char *choice = getenv("BDK_MAC_VIEW_QUALITY");
+    const uint8_t quality = choice && strcmp(choice, "smooth") == 0 ? 2 : 1;
     MvApp *a = (MvApp *)arg;
     uint8_t cli_sk[32], cli_pk[32], base9[32] = {9};
     mv_rand_bytes(cli_sk, 32);
@@ -1772,8 +1794,7 @@ static void *mv_net_thread(void *arg) {
                 if (pending_init_send) {
                     pending_init_send = 0;
                     a->authed = 1;
-                    uint8_t q = 1;
-                    mv_send_bdk(a, MV_KIND_SET_QUALITY, 0, &q, 1);
+                    mv_send_bdk(a, MV_KIND_SET_QUALITY, 0, &quality, 1);
                     mv_send_bdk(a, MV_KIND_KEY_REQ, 0, NULL, 0);
                 }
             } else { free(dec_buf); free(buf); continue; }
@@ -1862,8 +1883,7 @@ static void *mv_net_thread(void *arg) {
                 pending_init_send = 1;
             } else {
                 a->authed = 1;
-                uint8_t q = 1; // Sharp full-res H.264
-                mv_send_bdk(a, MV_KIND_SET_QUALITY, 0, &q, 1);
+                mv_send_bdk(a, MV_KIND_SET_QUALITY, 0, &quality, 1);
                 mv_send_bdk(a, MV_KIND_KEY_REQ, 0, NULL, 0);
             }
         } else if (kind == MV_KIND_AUTH_REJECT) {
@@ -1874,6 +1894,8 @@ static void *mv_net_thread(void *arg) {
             a->running = 0;
             free(dec_buf); free(buf);
             break;
+        } else if (kind == MV_KIND_MONITOR_INFO) {
+            mv_monitor_info(a, body, blen);
         } else if (kind == MV_KIND_PONG) {
             // Keepalive reply already refreshed last_rx_us above.
         } else if (kind == MV_KIND_JPEG_FRAME) {
@@ -1993,6 +2015,57 @@ typedef MvRect (*fn_msg_rect)(MvId, MvSel);
 typedef MvId (*fn_msg_win_init)(MvId, MvSel, MvRect, uint64_t, uint64_t, uint8_t);
 typedef MvId (*fn_msg_next_ev)(MvId, MvSel, uint64_t, MvId, MvId, uint8_t);
 typedef MvId (*fn_msg_date)(MvId, MvSel, double);
+
+// A window-owned titlebar accessory keeps display selection outside the remote picture.
+static MvId mv_monitor_picker(MvId win, MvId picker, uint16_t info,
+                              pObjcGetClass cls, pSelRegister sel, void *send) {
+    int count = info >> 8;
+    if (count < 2) {
+        if (picker) ((fn_msg_vbool)send)(picker, sel("setHidden:"), 1);
+        return picker;
+    }
+    if (!picker) {
+        MvId accessory = ((fn_msg0)send)(((fn_msg0)send)(cls("NSTitlebarAccessoryViewController"), sel("alloc")), sel("init"));
+        if (!accessory) return NULL;
+        picker = ((fn_msg0)send)(((fn_msg0)send)(cls("NSSegmentedControl"), sel("alloc")), sel("init"));
+        if (picker) {
+            ((fn_msg_vi64)send)(picker, sel("setControlSize:"), 1 /* Small */);
+            ((fn_msg_vbool)send)(picker, sel("setRefusesFirstResponder:"), 1);
+            MvId label = ((fn_msg_cstr)send)(cls("NSString"), sel("stringWithUTF8String:"), "Remote display");
+            ((fn_msg_v1)send)(picker, sel("setToolTip:"), label);
+            ((fn_msg_v1)send)(picker, sel("setAccessibilityLabel:"), label);
+            ((fn_msg_vi64)send)(accessory, sel("setLayoutAttribute:"), 2 /* Right */);
+            ((fn_msg_v1)send)(accessory, sel("setView:"), picker);
+            ((fn_msg_v1)send)(win, sel("addTitlebarAccessoryViewController:"), accessory);
+            ((fn_msg_v0)send)(picker, sel("release"));
+        }
+        ((fn_msg_v0)send)(accessory, sel("release"));
+        if (!picker) return NULL;
+    }
+    if (((fn_msg_i64)send)(picker, sel("segmentCount")) != count) {
+        ((fn_msg_vi64)send)(picker, sel("setSegmentCount:"), count);
+        for (int i = 0; i < count; ++i) {
+            char text[16];
+            snprintf(text, sizeof(text), count <= 3 ? "Display %d" : "%d", i + 1);
+            MvId label = ((fn_msg_cstr)send)(cls("NSString"), sel("stringWithUTF8String:"), text);
+            ((void (*)(MvId, MvSel, MvId, int64_t))send)(picker, sel("setLabel:forSegment:"), label, i);
+        }
+        ((fn_msg_v0)send)(picker, sel("sizeToFit"));
+    }
+    ((fn_msg_vi64)send)(picker, sel("setSelectedSegment:"), info & 255);
+    ((fn_msg_vbool)send)(picker, sel("setHidden:"), 0);
+    return picker;
+}
+
+static int mv_monitor_hit(MvId picker, MvId ev, pSelRegister sel, void *send) {
+    MvId w = ((fn_msg0)send)(picker, sel("window"));
+    if (!w || ((fn_msg0)send)(ev, sel("window")) != w) return 0;
+    MvId parent = ((fn_msg0)send)(picker, sel("superview"));
+    if (!parent) return 0;
+    MvPoint pt = ((fn_msg_pt)send)(ev, sel("locationInWindow"));
+    pt = ((MvPoint (*)(MvId, MvSel, MvPoint, MvId))send)(parent, sel("convertPoint:fromView:"), pt, NULL);
+    return ((MvId (*)(MvId, MvSel, MvPoint))send)(picker, sel("hitTest:"), pt) != NULL;
+}
 
 typedef void *(*pCGDataProviderCreateWithData)(void *, const void *, size_t, void *);
 typedef void *(*pCGColorSpaceCreateDeviceRGB)(void);
@@ -2126,7 +2199,23 @@ static int mv_run_selftest(void) {
     if (!lo || !ak || !cg || !qc) { fprintf(stderr, "[blooddesk] AppKit/CG/QC load failed\n"); return -7; }
     pObjcGetClass fCls = (pObjcGetClass)dlsym(lo, "objc_getClass");
     if (!fCls || !fCls("NSApplication") || !fCls("NSWindow")) { fprintf(stderr, "[blooddesk] Cocoa classes missing\n"); return -8; }
-    printf("PASS: macOS native viewer self-test (NIST AES-256-GCM + X25519 + TargetParser + VideoToolbox + Security + AppKit/CG/QuartzCore)\n");
+    // Only an authenticated, valid monitor report may keep the picker visible.
+    MvApp viewer = {0};
+    const uint8_t monitors[] = {2, 1};
+    mv_monitor_info(&viewer, monitors, sizeof monitors);
+    if (viewer.monitor_info) return -9;
+    viewer.authed = 1;
+    mv_monitor_info(&viewer, monitors, sizeof monitors);
+    if (viewer.monitor_info) return -9;
+    viewer.gcm.active = 1;
+    const uint8_t invalid[][2] = {{2, 1}, {2, 2}, {0, 0}, {17, 0}};
+    for (size_t i = 0; i < sizeof invalid / sizeof invalid[0]; i++) {
+        mv_monitor_info(&viewer, monitors, sizeof monitors);
+        if (viewer.monitor_info != 0x0201) return -9;
+        mv_monitor_info(&viewer, invalid[i], i == 0 ? 1 : 2);
+        if (viewer.monitor_info) return -9;
+    }
+    printf("PASS: macOS native viewer self-test (NIST AES-256-GCM + X25519 + TargetParser + VideoToolbox + Security + AppKit/CG/QuartzCore + MonitorInfo)\n");
     return 0;
 }
 
@@ -2261,9 +2350,13 @@ int32_t bd_viewer_run(const uint8_t *target, size_t target_len, const uint8_t *p
     int cmd_held = 0, cmd_sent_ctrl = 0, ctrl_held = 0, user_closed = 0;
     int conn_lost_shown = 0, jpeg_label_shown = 0;
     MvId jpeg_label = NULL;
+    MvId monitor_picker = NULL;
+    uint16_t shown_monitors = 0;
     uint8_t held_vks[256] = {0};
     double wheel_acc = 0.0;
     uint64_t last_ping_us = mv_now_us();
+    uint64_t fps_since = last_ping_us;
+    uint32_t presented = 0, shown_fps = UINT32_MAX;
     int held_btns[3] = {0, 0, 0};
     MvId runLoopMode = (kRunLoopDef && *kRunLoopDef) ? (MvId)*kRunLoopDef
         : ((fn_msg_cstr)fSend)(fCls("NSString"), fSel("stringWithUTF8String:"), "kCFRunLoopDefaultMode");
@@ -2280,6 +2373,12 @@ int32_t bd_viewer_run(const uint8_t *target, size_t target_len, const uint8_t *p
             break;
         }
 
+        uint16_t info = conn_lost_shown || jpeg_label_shown ? 0 : __atomic_load_n(&app.monitor_info, __ATOMIC_ACQUIRE);
+        if (info != shown_monitors) {
+            monitor_picker = mv_monitor_picker(win, monitor_picker, info, fCls, fSel, fSend);
+            shown_monitors = info;
+        }
+
         // Drain all pending Cocoa events without blocking VideoToolbox presentation
         MvId untilDate = ((fn_msg_date)fSend)(fCls("NSDate"), fSel("dateWithTimeIntervalSinceNow:"), 0.004);
         for (;;) {
@@ -2289,6 +2388,17 @@ int32_t bd_viewer_run(const uint8_t *target, size_t target_len, const uint8_t *p
             untilDate = NULL; // Subsequent drains are immediate
 
             uint64_t etype = ((fn_msg_u64)fSend)(ev, fSel("type"));
+            if (monitor_picker && (shown_monitors >> 8) > 1 &&
+                (etype == 1 || (etype == 2 && !held_btns[0]) || etype == 3 || etype == 22 || etype == 25) &&
+                mv_monitor_hit(monitor_picker, ev, fSel, fSend)) {
+                ((fn_msg_v1)fSend)(nsApp, fSel("sendEvent:"), ev);
+                if (etype == 1 || etype == 2) {
+                    int64_t idx = ((fn_msg_i64)fSend)(monitor_picker, fSel("selectedSegment"));
+                    ((fn_msg_vi64)fSend)(monitor_picker, fSel("setSelectedSegment:"), shown_monitors & 255);
+                    mv_switch_monitor(&app, shown_monitors, idx);
+                }
+                continue;
+            }
             MvRect bnds;
 #if defined(__x86_64__)
             if (fSendStret) ((void (*)(MvRect *, MvId, MvSel))fSendStret)(&bnds, contentView, fSel("bounds"));
@@ -2437,6 +2547,7 @@ int32_t bd_viewer_run(const uint8_t *target, size_t target_len, const uint8_t *p
                                        prov, NULL, 0u, 0);
                     if (img) {
                         ((fn_msg_v1)fSend)(layer, fSel("setContents:"), img);
+                        presented++;
                         fCGImgRel(img);
                     }
                     fCGProvRel(prov);
@@ -2475,6 +2586,20 @@ int32_t bd_viewer_run(const uint8_t *target, size_t target_len, const uint8_t *p
         }
 
         uint64_t now_us = mv_now_us();
+        // Count frames submitted to the layer, excluding superseded decodes.
+        if (now_us - fps_since >= 1000000ULL) {
+            uint64_t elapsed = now_us - fps_since;
+            uint32_t fps = (uint32_t)((presented * 1000000ULL + elapsed / 2) / elapsed);
+            presented = 0;
+            fps_since = now_us;
+            if (last_seq && !conn_lost_shown && !jpeg_label_shown && fps != shown_fps) {
+                char stats[288];
+                snprintf(stats, sizeof(stats), "%s · %u FPS", title, fps);
+                MvId label = ((fn_msg_cstr)fSend)(fCls("NSString"), fSel("stringWithUTF8String:"), stats);
+                if (label) ((fn_msg_v1)fSend)(win, fSel("setTitle:"), label);
+                shown_fps = fps;
+            }
+        }
         if (app.authed && now_us - last_ping_us >= 2000000ULL) {
             last_ping_us = now_us;
             uint8_t p8[8]; mv_put64(p8, now_us);
@@ -2503,6 +2628,7 @@ int32_t bd_viewer_run(const uint8_t *target, size_t target_len, const uint8_t *p
             fprintf(stderr, "[blooddesk] Connection lost, reconnecting...\n");
         } else if (idle_us < 5000000ULL && conn_lost_shown) {
             conn_lost_shown = 0;
+            shown_fps = UINT32_MAX;
             MvId rt = ((fn_msg_cstr)fSend)(fCls("NSString"), fSel("stringWithUTF8String:"),
                 jpeg_label_shown ? MV_JPEG_MSG : title);
             if (rt) ((fn_msg_v1)fSend)(win, fSel("setTitle:"), rt);
