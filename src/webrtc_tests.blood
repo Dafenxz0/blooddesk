@@ -329,3 +329,95 @@ test "ephemeral X.509 cert derives unique serial from pubkey and ends in 2045" {
         assert found_2045
     }
 }
+
+test "RTP, RTX, FEC, TWCC, FlexFEC, and NACK sequences wrap past 65535 without trapping" {
+    provide {
+        blooddesk.platform.NativeHost,
+        blooddesk.platform.DeskPlatform.Live,
+    } {
+        let s = WebRtcSession.new_inactive()
+        s.active = true
+        s.ready = true
+        s.use_rtx = false
+        s.rtp_seq = 65_535
+        s.rtp_seq_init = true
+        let (r0, _) = next_rtp_seq(mut s)
+        let (r1, roc1) = next_rtp_seq(mut s)
+        assert r0 == 65_535 && r1 == 0 && roc1 == 1
+        assert seq_diff(r1, r0) == 1 && seq_diff(1, 65_534) == 3
+
+        s.rtx_seq = 65_535
+        s.rtx_seq_init = true
+        let (x0, _) = next_rtx_seq(mut s)
+        let (x1, xroc1) = next_rtx_seq(mut s)
+        assert x0 == 65_535 && x1 == 0 && xroc1 == 1
+
+        s.fec_seq = 65_535
+        s.fec_seq_init = true
+        let (f0, _) = next_fec_seq(mut s)
+        let (f1, froc1) = next_fec_seq(mut s)
+        assert f0 == 65_535 && f1 == 0 && froc1 == 1
+
+        let key16: [u8; 16] = [7; 16]
+        s.tx_rtp_key = .Some(std.crypto.AesGcmKey.new(key16)?)
+        s.tx_rtp_salt = [3; 12]
+        s.rx_rtcp_key = .Some(std.crypto.AesGcmKey.new(key16)?)
+        s.rx_rtcp_salt = [3; 12]
+        s.ssrc = 0x11223344
+        s.fec_ssrc = 0x55667788
+        s.twcc_ext_id = 1
+        s.twcc_seq = 65_535
+        s.use_fec = true
+        for _ in 0..NACK_RING_SZ {
+            s.nack_ring.push(NackEntry { seq: 0, twcc_seq: 0, valid: false, marker: false, outer_pt: 0, ts: 0, raw_payload: [], srtp_pkt: [], last_rtx_ns: 0 })
+        }
+        let media: [u8; 4] = [1, 2, 3, 4]
+        let sent_seq = send_srtp_and_cache(mut s, 96, false, 90_000, media, true)
+        assert sent_seq == 1 && s.twcc_seq == 0
+
+        s.fec_blk_start = 65_534
+        s.fec_blk_len = 4
+        s.nack_seen = 0
+        flush_flexfec_block(mut s)
+        s.fec_blk_start = 65_534
+        s.fec_blk_len = 4
+        s.nack_seen = 1
+        flush_flexfec_block(mut s)
+
+        let slot0 = 0
+        s.nack_ring[slot0].seq = 0
+        s.nack_ring[slot0].valid = true
+        s.nack_ring[slot0].srtp_pkt = [0x80, 0x60, 0, 0]
+        let slot1 = 1
+        s.nack_ring[slot1].seq = 1
+        s.nack_ring[slot1].valid = true
+        s.nack_ring[slot1].srtp_pkt = [0x80, 0x60, 0, 1]
+        let slot_last = 65_535 & (NACK_RING_SZ - 1)
+        s.nack_ring[slot_last].seq = 65_535
+        s.nack_ring[slot_last].valid = true
+        s.nack_ring[slot_last].srtp_pkt = [0x80, 0x60, 0xff, 0xff]
+
+        // SRTCP Generic NACK with pid=65535 and blp=0x0003 targets seq 65535, 0, and 1.
+        let rtcp_hdr = std.bytes.Bytes.with_capacity(8)
+        rtcp_hdr.push_byte(0x81); rtcp_hdr.push_byte(205); push_u16_be(mut rtcp_hdr, 3); push_u32_be(mut rtcp_hdr, 0x11223344)
+        let rtcp_body = std.bytes.Bytes.with_capacity(8)
+        push_u32_be(mut rtcp_body, 0x55667788)
+        push_u16_be(mut rtcp_body, 65_535)
+        push_u16_be(mut rtcp_body, 0x0003)
+        let idx_e: u32 = 0x80000001
+        let iv: [u8; 12] = [3; 12]
+        iv[2] = iv[2] ^ 0x11; iv[3] = iv[3] ^ 0x22; iv[4] = iv[4] ^ 0x33; iv[5] = iv[5] ^ 0x44
+        iv[11] = iv[11] ^ 0x01
+        let aad = std.bytes.Bytes.with_capacity(12)
+        aad.push_bytes(rtcp_hdr.view_of()); push_u32_be(mut aad, idx_e)
+        let pkt = std.bytes.Bytes.with_capacity(48)
+        pkt.push_bytes(rtcp_hdr.view_of())
+        let ek = std.crypto.AesGcmKey.new(key16)?
+        ek.seal(iv, aad.view_of(), rtcp_body.view_of(), mut pkt)?
+        push_u32_be(mut pkt, idx_e)
+
+        handle_srtcp_packet(mut s, pkt.view_of())
+        assert s.stat_rtcp_ok == 1
+        assert s.stat_nack_hit == 3
+    }
+}
