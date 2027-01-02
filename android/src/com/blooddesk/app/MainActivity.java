@@ -311,18 +311,19 @@ public final class MainActivity extends Activity implements BdkClient.Listener,
     }
 
     private void startUpdateCheck() {
-        String curVer = "3.1.0";
+        String curVer = "";
         try {
             String vn = getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
             if (vn != null && !vn.isEmpty()) curVer = vn;
         } catch (Exception ignored) {}
+        if (curVer.isEmpty()) return;
         final int gen = ++updateCheckGen;
         availUpdateTag = "";
         availReleaseUrl = "";
         availApkUrl = "";
         if (updateBanner != null) updateBanner.setVisibility(View.GONE);
         AppUpdater.checkLatestAsync(curVer, prefs.updateChannel, (latestTag, releaseUrl, apkUrl) -> uiHandler.post(() -> {
-            if (gen != updateCheckGen) return;
+            if (gen != updateCheckGen || isFinishing() || isDestroyed()) return;
             availUpdateTag = latestTag;
             availReleaseUrl = releaseUrl;
             availApkUrl = apkUrl;
@@ -363,6 +364,7 @@ public final class MainActivity extends Activity implements BdkClient.Listener,
             @Override public void onReady(File apkFile) {
                 uiHandler.post(() -> {
                     updatingApk = false;
+                    if (isFinishing() || isDestroyed()) return;
                     if (updateActionTv != null) updateActionTv.setText(I18n.t("Actualizar", "Update now"));
                     try {
                         Intent intent = new Intent(Intent.ACTION_VIEW);
@@ -377,6 +379,7 @@ public final class MainActivity extends Activity implements BdkClient.Listener,
             @Override public void onError(String reason) {
                 uiHandler.post(() -> {
                     updatingApk = false;
+                    if (isFinishing() || isDestroyed()) return;
                     if (updateActionTv != null) updateActionTv.setText(I18n.t("Actualizar", "Update now"));
                     if (reason != null && !reason.isEmpty()) {
                         Toast.makeText(MainActivity.this, reason, Toast.LENGTH_LONG).show();
@@ -2259,6 +2262,7 @@ public final class MainActivity extends Activity implements BdkClient.Listener,
 
     @Override
     public void onAuthOk() {
+        if (isFinishing() || isDestroyed()) return;
         reconnectAttempt = 0;
         pendingReconnectOnResume = false;
         cancelReconnect();
@@ -2287,6 +2291,7 @@ public final class MainActivity extends Activity implements BdkClient.Listener,
 
     @Override
     public void onAuthReject(final String reason) {
+        if (isFinishing() || isDestroyed()) return;
         pendingReconnectOnResume = false;
         cancelReconnect();
         String base = I18n.t("PIN incorrecto o sesión bloqueada.", "Invalid PIN or session locked.");
@@ -2402,6 +2407,7 @@ public final class MainActivity extends Activity implements BdkClient.Listener,
 
     @Override
     public void onStats(final int fps, final int kbps, final int rttMs, final int lastDirty, final int lastDecodeUs) {
+        if (isFinishing() || isDestroyed() || telemetryText == null) return;
         final String modeTag = surfaceView.isH264Active()
                 ? (qualityPreset == BdkClient.QUALITY_HD ? "HD" : "H264")
                 : (qualityPreset == BdkClient.QUALITY_RAW ? "RAW" : "JPG");
@@ -2414,6 +2420,7 @@ public final class MainActivity extends Activity implements BdkClient.Listener,
 
     @Override
     public void onDisconnected(final String reason) {
+        if (isFinishing() || isDestroyed()) return;
         if (sessionScreen.getVisibility() == View.VISIBLE && activeDevice != null && reconnectAttempt < MAX_RECONNECT) {
             reconnectAttempt++;
             long delayMs = reconnectAttempt * 1200L;

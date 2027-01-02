@@ -159,10 +159,13 @@ public final class AppUpdater {
 
     private static final long MAX_APK_BYTES = 20L * 1024L * 1024L;
 
-    private static boolean isAllowedDownloadUrl(String raw) {
+    static boolean isAllowedDownloadUrl(String raw) {
         try {
             URL u = new URL(raw);
             if (!"https".equalsIgnoreCase(u.getProtocol())) return false;
+            if (u.getUserInfo() != null) return false;
+            int port = u.getPort();
+            if (port != -1 && port != 443) return false;
             String h = u.getHost();
             if (h == null) return false;
             String hl = h.toLowerCase(java.util.Locale.US);

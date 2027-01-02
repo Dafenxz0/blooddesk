@@ -407,7 +407,8 @@ public final class BdkClient {
                 }
             } catch (IOException ignored) {}
             String rb = respBody.toString();
-            if (!rb.contains("\"ok\":true") || !rb.contains("\"bytes\":" + sent)) {
+            String wantBytes = "\"bytes\":" + sent;
+            if (!rb.contains("\"ok\":true") || !(rb.contains(wantBytes + "}") || rb.contains(wantBytes + ","))) {
                 throw new IOException("Incomplete upload: " + rb);
             }
             long ms = Math.max(1L, (System.nanoTime() - t0) / 1_000_000L);

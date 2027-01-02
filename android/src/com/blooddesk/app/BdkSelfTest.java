@@ -1029,6 +1029,11 @@ public final class BdkSelfTest {
         String eofMsg = BdkClient.formatDisconnectError(new java.io.EOFException(), "awaiting auth response");
         assertTrue(eofMsg.contains("awaiting auth response") && eofMsg.contains("EOF"), "stage-aware EOF message");
         assertEq("boom", BdkClient.formatDisconnectError(new java.io.IOException("boom"), "live"), "non-EOF message");
+
+        // 7. Updater URL allowlist rejects userinfo and non-443 ports
+        assertTrue(AppUpdater.isAllowedDownloadUrl("https://github.com/Dafenxz0/blooddesk/releases/latest"), "valid github url");
+        assertTrue(!AppUpdater.isAllowedDownloadUrl("https://evil@github.com/Dafenxz0/blooddesk"), "reject userinfo");
+        assertTrue(!AppUpdater.isAllowedDownloadUrl("https://github.com:8443/Dafenxz0/blooddesk"), "reject non-443 port");
     }
 
     private static void writeUnmaskedWsBinary(OutputStream os, byte[] payload) throws Exception {

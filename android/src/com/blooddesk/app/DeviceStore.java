@@ -62,6 +62,7 @@ public final class DeviceStore {
     }
 
     public void upsert(SavedDevice dev) {
+        if (dev == null || dev.host == null || dev.host.isEmpty()) return;
         List<SavedDevice> all = list();
         boolean replaced = false;
         for (int i = 0; i < all.size(); i++) {

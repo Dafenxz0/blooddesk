@@ -41,7 +41,8 @@ fi
 OS="$(uname -s)"
 ARCH="$(uname -m)"
 if [ "$OS" = "Darwin" ]; then
-  echo "[blooddesk] macOS prebuilt binaries are Coming Soon (experimental source: native/platform_macos.c)." >&2
+  echo "[blooddesk] Download BloodDesk-macos-universal.dmg (Experimental, arm64 + x86_64) from https://github.com/Dafenxz0/blooddesk/releases/latest" >&2
+  echo "[blooddesk] After dragging to /Applications, run: xattr -dr com.apple.quarantine /Applications/BloodDesk.app" >&2
   exit 1
 fi
 if [ "$OS" != "Linux" ]; then
