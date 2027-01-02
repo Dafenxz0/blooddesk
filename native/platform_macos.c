@@ -1449,9 +1449,10 @@ int32_t bd_win_screen_size(uint32_t *out_w, uint32_t *out_h) {
 }
 
 int32_t bd_win_capture_rgba(uint8_t *dst, size_t dst_cap, uint32_t *out_w, uint32_t *out_h) {
+    bd_mac_watch_parent();
     CGDirectDisplayID d = active_mac_display();
     uint32_t w = 0, h = 0;
-    if (bd_win_screen_size(&w, &h) != 0) return -1;
+    if (mac_display_pixel_size(d, &w, &h) != 0) return -1;
     size_t need = (size_t)w * (size_t)h * 4u;
     if (out_w) *out_w = w;
     if (out_h) *out_h = h;
@@ -1460,11 +1461,9 @@ int32_t bd_win_capture_rgba(uint8_t *dst, size_t dst_cap, uint32_t *out_w, uint3
     if (src != -99) return src;
     if (!g_CGDisplayCreateImage || !g_CGBitmapContextCreate || !g_CGColorSpaceCreateDeviceRGB || d == 0) return -1;
 
+    mac_check_screen_perm();
     CGImageRef img = g_CGDisplayCreateImage(d);
-    if (!img) {
-        mac_check_screen_perm();
-        return -3;
-    }
+    if (!img) return -3;
     CGColorSpaceRef cs = g_CGColorSpaceCreateDeviceRGB();
     CGContextRef ctx = g_CGBitmapContextCreate(dst, w, h, 8, (size_t)w * 4u, cs, 1u /* kCGImageAlphaPremultipliedLast = RGBA */);
     if (ctx) {
@@ -2080,9 +2079,11 @@ int32_t bd_h264_encode_rgba(const uint8_t *rgba, uint32_t src_w, uint32_t src_h,
 int32_t bd_h264_capture_and_encode(int32_t force_key, uint32_t bitrate_bps, uint8_t *out_buf, size_t out_cap, uint32_t *out_flags) {
     if (out_flags) *out_flags = 0;
     if (!g_vt_sess || !out_buf || out_cap < 1024u || !g_VTEncode || !g_CFRelease) return -99;
+    // Size the selected display directly. sck_acquire checks access on each stream start.
+    bd_mac_watch_parent();
     CGDirectDisplayID d = active_mac_display();
     uint32_t w = 0, h = 0;
-    if (bd_win_screen_size(&w, &h) != 0) return -99;
+    if (mac_display_pixel_size(d, &w, &h) != 0) return -99;
     uint64_t seq = 0;
     int paused = 0;
     CVPixelBufferRef pb = sck_acquire(d, w, h, &seq, &paused);
