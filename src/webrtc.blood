@@ -1740,13 +1740,21 @@ priv fn srtp_protect_gcm(
     ok
 }
 
+priv fn seq_add(base: u16, delta: u16) -> u16 {
+    ((base.to_u32() + delta.to_u32()) & 0xffff).to_u16()
+}
+
+priv fn seq_diff(sq: u16, base: u16) -> u16 {
+    ((sq.to_u32() + 65_536 - base.to_u32()) & 0xffff).to_u16()
+}
+
 priv fn next_rtp_seq(mut s: WebRtcSession) -> (u16, u32) {
     let cur = s.rtp_seq
     if s.rtp_seq_init && cur == 0 {
         s.rtp_roc += 1
     }
     s.rtp_seq_init = true
-    s.rtp_seq = (cur + 1) & 0xffff
+    s.rtp_seq = seq_add(cur, 1)
     (cur, s.rtp_roc)
 }
 
@@ -1756,7 +1764,7 @@ priv fn next_rtx_seq(mut s: WebRtcSession) -> (u16, u32) {
         s.rtx_roc += 1
     }
     s.rtx_seq_init = true
-    s.rtx_seq = (cur + 1) & 0xffff
+    s.rtx_seq = seq_add(cur, 1)
     (cur, s.rtx_roc)
 }
 
@@ -1771,7 +1779,7 @@ priv fn send_srtp_and_cache(
     let (seq, roc) = next_rtp_seq(mut s)
     let has_twcc = s.twcc_ext_id != 0
     let tw_seq = s.twcc_seq
-    if has_twcc { s.twcc_seq = (tw_seq + 1) & 0xffff }
+    if has_twcc { s.twcc_seq = seq_add(tw_seq, 1) }
     s.scratch_hdr.clear()
     s.scratch_hdr.push_byte(if has_twcc { 0x90 } else { 0x80 })
     s.scratch_hdr.push_byte((if marker { 0x80 } else { 0 }) | (outer_pt & 0x7f))
@@ -1821,7 +1829,7 @@ priv fn next_fec_seq(mut s: WebRtcSession) -> (u16, u32) {
         s.fec_roc += 1
     }
     s.fec_seq_init = true
-    s.fec_seq = (cur + 1) & 0xffff
+    s.fec_seq = seq_add(cur, 1)
     (cur, s.fec_roc)
 }
 
@@ -1843,7 +1851,7 @@ priv fn emit_flexfec_group(mut s: WebRtcSession, seqs: [u16]) needs { blooddesk.
 
     for idx in 0..seqs.len {
         let sq = seqs[idx]
-        let off = ((sq - sn_base) & 0xffff).to_u64()
+        let off = seq_diff(sq, sn_base).to_u64()
         if off >= 15 { continue }
         let slot = sq.to_u64() & (NACK_RING_SZ - 1)
         if !s.nack_ring[slot].valid || s.nack_ring[slot].seq != sq { continue }
@@ -1867,7 +1875,7 @@ priv fn emit_flexfec_group(mut s: WebRtcSession, seqs: [u16]) needs { blooddesk.
     for zi in 0..max_l { s.scratch_xor[zi] = 0 }
     for idx in 0..seqs.len {
         let sq = seqs[idx]
-        let off = ((sq - sn_base) & 0xffff).to_u64()
+        let off = seq_diff(sq, sn_base).to_u64()
         if off >= 15 { continue }
         let slot = sq.to_u64() & (NACK_RING_SZ - 1)
         if !s.nack_ring[slot].valid || s.nack_ring[slot].seq != sq { continue }
@@ -1928,7 +1936,7 @@ priv fn flush_flexfec_block(mut s: WebRtcSession) needs { blooddesk.platform.Des
     if s.nack_seen == 0 {
         // Lightweight 1D parity on clean links (25% overhead, keeps 0% loss bandwidth lean)
         let g: Vec<u16> = []
-        for i in 0..n { g.push((b + i.to_u16()) & 0xffff) }
+        for i in 0..n { g.push(seq_add(b, i.to_u16())) }
         emit_flexfec_group(mut s, g.view_of())
         return
     }
@@ -1940,25 +1948,25 @@ priv fn flush_flexfec_block(mut s: WebRtcSession) needs { blooddesk.platform.Des
         emit_flexfec_group(mut s, g0)
     } else if n == 2 {
         let g0: [u16; 1] = [b]
-        let g1: [u16; 1] = [(b + 1) & 0xffff]
-        let g2: [u16; 2] = [b, (b + 1) & 0xffff]
+        let g1: [u16; 1] = [seq_add(b, 1)]
+        let g2: [u16; 2] = [b, seq_add(b, 1)]
         emit_flexfec_group(mut s, g0)
         emit_flexfec_group(mut s, g1)
         emit_flexfec_group(mut s, g2)
     } else if n == 3 {
         // 3-packet triangle code: every pair protected -> recovers ANY 2 drops out of 3 in 0 ms!
-        let r0: [u16; 2] = [b, (b + 1) & 0xffff]
-        let r1: [u16; 2] = [(b + 1) & 0xffff, (b + 2) & 0xffff]
-        let c0: [u16; 2] = [b, (b + 2) & 0xffff]
+        let r0: [u16; 2] = [b, seq_add(b, 1)]
+        let r1: [u16; 2] = [seq_add(b, 1), seq_add(b, 2)]
+        let c0: [u16; 2] = [b, seq_add(b, 2)]
         emit_flexfec_group(mut s, r0)
         emit_flexfec_group(mut s, r1)
         emit_flexfec_group(mut s, c0)
     } else {
         // 2x2 Matrix (4 media packets -> 2 row parities + 2 col parities): recovers ANY 1, 2, or 3 drops in 0 ms!
         let s0 = b
-        let s1 = (b + 1) & 0xffff
-        let s2 = (b + 2) & 0xffff
-        let s3 = (b + 3) & 0xffff
+        let s1 = seq_add(b, 1)
+        let s2 = seq_add(b, 2)
+        let s3 = seq_add(b, 3)
         let r0: [u16; 2] = [s0, s1]
         let r1: [u16; 2] = [s2, s3]
         let c0: [u16; 2] = [s0, s2]
@@ -2137,7 +2145,7 @@ pub fn WebRtcSession.send_h264_frame(
             ni += 1
         }
     }
-    let fpkts: u32 = ((s.rtp_seq - start_seq) & 0xffff).to_u32()
+    let fpkts: u32 = seq_diff(s.rtp_seq, start_seq).to_u32()
     if fpkts > s.stat_max_fpkts { s.stat_max_fpkts = fpkts }
     // Flush any remaining partial FlexFEC-03 block at frame boundary!
     if s.use_fec && s.fec_blk_len > 0 {
@@ -2328,7 +2336,7 @@ priv fn handle_srtcp_packet(mut s: WebRtcSession, pkt: [u8]) needs { blooddesk.p
                     if nack_checked >= NACK_MAX_PER_SRTCP { break }
                     if ((blp >> bit.to_u16()) & 1) != 0 {
                         nack_checked += 1
-                        retransmit_seq(mut s, (pid + 1 + bit.to_u16()) & 0xffff, now_ns)
+                        retransmit_seq(mut s, seq_add(pid, (1 + bit).to_u16()), now_ns)
                     }
                 }
                 s.nack_seen += 1
