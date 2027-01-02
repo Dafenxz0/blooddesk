@@ -25,7 +25,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
-#define BD_LINUX_CUR_VER "4.0.0"
+#define BD_LINUX_CUR_VER "4.0.1"
 #define BD_LINUX_REPO    "Dafenxz0/blooddesk"
 // The release binary that replaces this one in an update.
 #if defined(__aarch64__)
@@ -192,11 +192,14 @@ static int linux_channel_path(char *out, size_t cap) {
 static int load_linux_channel_nightly(void) {
     char path[560];
     if (linux_channel_path(path, sizeof(path)) != 0) return 0;
-    FILE *f = fopen(path, "rb");
-    if (!f) return 0;
+    int fd = open(path, O_RDONLY | O_NOFOLLOW);
+    if (fd < 0) return 0;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) { close(fd); return 0; }
     char buf[64] = {0};
-    size_t n = fread(buf, 1, sizeof(buf) - 1, f);
-    fclose(f);
+    ssize_t n = read(fd, buf, sizeof(buf) - 1);
+    close(fd);
+    if (n <= 0) return 0;
     buf[n] = '\0';
     return (strstr(buf, "nightly") != NULL) ? 1 : 0;
 }
@@ -204,8 +207,10 @@ static int load_linux_channel_nightly(void) {
 static void save_linux_channel_nightly(int nightly) {
     char path[560];
     if (linux_channel_path(path, sizeof(path)) != 0) return;
-    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0600);
     if (fd < 0) return;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) { close(fd); return; }
     const char *s = nightly ? "nightly\n" : "stable\n";
     ssize_t w = write(fd, s, strlen(s));
     (void)w;
@@ -517,6 +522,7 @@ static int start_host_child(GuiState *st) {
         _exit(127);
     }
     close(fds[1]);
+    fcntl(fds[0], F_SETFD, FD_CLOEXEC);
     int fl = fcntl(fds[0], F_GETFL, 0);
     if (fl >= 0) fcntl(fds[0], F_SETFL, fl | O_NONBLOCK);
     st->host_pid = pid;

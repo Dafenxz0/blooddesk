@@ -9,7 +9,7 @@ namespace blooddesk.webrtc
 // - RFC 6184 H.264 RTP + RFC 2198 RED + RFC 5109 Interleaved ULPFEC + RFC 4585 RTCP NACK/PLI
 
 priv const STUN_MAGIC: u32 = 0x2112a442
-priv const RTP_MAX_PAYLOAD: u64 = 1200
+priv const RTP_MAX_PAYLOAD: u64 = 1150
 priv const NACK_RING_SZ: u64 = 2048
 priv const MAX_SDP_OFFER_BYTES: u64 = 65_536
 priv const DTLS_RETRY_MIN_NS: u64 = 500_000_000
@@ -620,7 +620,8 @@ pub fn build_sdp_answer(
         out.push_str("a=ssrc:${fec_ssrc.to_u64()} msid:blooddesk video0\r\n")
     }
     for i in 0..cand_ips.len() {
-        let prio: u64 = 2_130_706_431 - i * 10
+        let dec = i * 10
+        let prio: u64 = if dec < 2_130_706_431 { 2_130_706_431 - dec } else { 1 }
         out.push_str("a=candidate:${i + 1} 1 udp $prio ${cand_ips[i]} ${udp_port.to_u64()} typ host\r\n")
     }
     out.to_str() ?? ""
@@ -632,13 +633,14 @@ pub fn is_stun_packet(pkt: [u8]) -> bool {
     pkt.len >= 20 && (pkt[0] & 0xc0) == 0 && read_u32_be(pkt, 4) == STUN_MAGIC
 }
 
-priv fn stun_check_attrs(req: [u8], local_ufrag: str) -> bool {
+priv fn stun_check_attrs(req: [u8], local_ufrag: str, ice_pwd: str) -> bool {
     if !is_stun_packet(req) { return false }
     let msg_len = read_u16_be(req, 2).to_u64()
     if (msg_len & 3) != 0 || 20 + msg_len > req.len { return false }
     let end = 20 + msg_len
     let off: u64 = 20
     let saw_username = false
+    let saw_mi = false
     while off + 4 <= end {
         let atype = read_u16_be(req, off)
         let alen = read_u16_be(req, off + 2).to_u64()
@@ -646,6 +648,7 @@ priv fn stun_check_attrs(req: [u8], local_ufrag: str) -> bool {
         let padded = if rem == 0 { alen } else { alen + (4 - rem) }
         if off + 4 + padded > end { return false }
         if atype == 0x0006 {
+            if saw_mi { return false }
             if !local_ufrag.is_empty() {
                 let uvb = std.bytes.of_str(local_ufrag).view_of()
                 if alen <= uvb.len { return false }
@@ -655,16 +658,29 @@ priv fn stun_check_attrs(req: [u8], local_ufrag: str) -> bool {
                 }
             }
             saw_username = true
+        } else if atype == 0x0008 {
+            if saw_mi || alen != 20 { return false }
+            if !ice_pwd.is_empty() {
+                // RFC 5389 §15.4: HMAC-SHA1 over message up to MI attr with header length adjusted to end of MI.
+                let adj_len = (off + 4).to_u16()
+                let mi_in = std.bytes.Bytes.with_capacity(off)
+                mi_in.push_byte(req[0])
+                mi_in.push_byte(req[1])
+                push_u16_be(mut mi_in, adj_len)
+                mi_in.push_bytes(req[4..off])
+                let want_mi = std.crypto.hmac_sha1(std.bytes.of_str(ice_pwd).view_of(), mi_in.view_of())
+                if !blooddesk.crypto.ct_eq_bytes(req[(off + 4)..(off + 24)], want_mi) {
+                    return false
+                }
+            }
+            saw_mi = true
         }
         off = off + 4 + padded
     }
     if off != end { return false }
-    if !local_ufrag.is_empty() { return saw_username }
+    if !local_ufrag.is_empty() && !saw_username { return false }
+    if !ice_pwd.is_empty() && !saw_mi { return false }
     true
-}
-
-pub fn stun_matches_ufrag(req: [u8], local_ufrag: str) -> bool {
-    read_u16_be(req, 0) == 0x0001 && stun_check_attrs(req, local_ufrag)
 }
 
 pub fn build_stun_binding_response(
@@ -675,7 +691,7 @@ pub fn build_stun_binding_response(
     mut out: std.bytes.Bytes,
 ) -> bool {
     if !is_stun_packet(req) || read_u16_be(req, 0) != 0x0001 { return false }
-    if !stun_check_attrs(req, "") { return false }
+    if !stun_check_attrs(req, "", ice_pwd) { return false }
     out.clear()
     // Header: 0x0101 Binding Success Response, initial len = 12 (XMA) + 24 (MI) = 36
     push_u16_be(mut out, 0x0101)
@@ -1111,8 +1127,8 @@ pub fn WebRtcSession.on_udp_packet(
     if !s.active || pkt.len < 4 { return }
     let b0 = pkt[0]
     if b0 <= 3 {
-        // STUN (RFC 5389) — validate attrs/USERNAME, pin first valid peer, and rate-limit replies.
-        if !is_stun_packet(pkt) || !stun_matches_ufrag(pkt, s.ice_ufrag) { return }
+        // STUN (RFC 5389) — verify USERNAME and HMAC-SHA1 MESSAGE-INTEGRITY before pinning peer, and rate-limit replies.
+        if !is_stun_packet(pkt) || read_u16_be(pkt, 0) != 0x0001 || s.ice_pwd.is_empty() || !stun_check_attrs(pkt, s.ice_ufrag, s.ice_pwd) { return }
         if s.peer_port != 0 && (peer_ip != s.peer_ip || peer_port != s.peer_port) { return }
         let now_s = std.perf.now_ns()
         if s.stun_win_start_ns == 0 || now_s >= s.stun_win_start_ns + 1_000_000_000 {
@@ -1800,8 +1816,8 @@ priv fn send_srtp_and_cache(
     if srtp_protect_gcm(mut s.tx_rtp_key, s.tx_rtp_salt, s.ssrc, roc, seq, s.scratch_hdr.view_of(), payload, mut s.scratch_wire) {
         let wv = s.scratch_wire.view_of()
         let _ = blooddesk.platform.DeskPlatform.udp_send(s.peer_ip, s.peer_port, wv)
-        s.pkts_sent += 1
-        s.octets_sent += payload.len.to_u32()
+        s.pkts_sent = ((s.pkts_sent.to_u64() + 1) & 0xffff_ffff).to_u32()
+        s.octets_sent = ((s.octets_sent.to_u64() + payload.len) & 0xffff_ffff).to_u32()
         if cache_for_nack && s.nack_ring.len() == NACK_RING_SZ {
             let slot = (seq.to_u64()) & (NACK_RING_SZ - 1)
             // Reuse existing NACK slot Vec capacity in-place (zero steady-state heap allocs!).
@@ -2367,6 +2383,7 @@ pub fn parse_twcc_feedback(rtcp: [u8]) -> (u32, u32) {
             // Run-length chunk: bit 14..13 = status (0=not received), bit 12..0 = run length
             let st = (chunk >> 13) & 0x03
             let run = (chunk & 0x1fff).to_u32()
+            if run == 0 { break }
             let take = if run < rem { run } else { rem }
             if st == 0 { lost += take }
             rem -= take

@@ -142,6 +142,7 @@ pub struct PeerRecord {
     pub port: u16
     pub pubkey_hex: str
     pub last_seen_ns: u64
+    pub last_reg_ts_ns: u64
     pub relay_ready: bool
 }
 
@@ -167,7 +168,7 @@ pub fn RendezvousDirectory.new() -> RendezvousDirectory {
     }
 }
 
-/// Registers or refreshes a peer heartbeat; returns false when directory is full or fields exceed bounds.
+/// Registers or refreshes a peer heartbeat; rejects stale/replayed `ts_ns`, oversized fields, or full directory.
 pub fn RendezvousDirectory.register(
     mut dir: RendezvousDirectory,
     device_id: u32,
@@ -175,12 +176,22 @@ pub fn RendezvousDirectory.register(
     port: u16,
     pubkey_hex: str,
     now_ns: u64,
+    ts_ns: u64,
 ) -> bool {
     if host.len() > MAX_PEER_FIELD_LEN || pubkey_hex.len() > MAX_PEER_FIELD_LEN {
         return false
     }
-    if dir.peers.get_view(device_id) is .None && dir.peers.len() >= MAX_PEERS {
-        return false
+    match dir.peers.get_view(device_id) {
+        .Some(existing) => {
+            if existing.last_reg_ts_ns > 0 && ts_ns <= existing.last_reg_ts_ns {
+                return false
+            }
+        }
+        .None => {
+            if dir.peers.len() >= MAX_PEERS {
+                return false
+            }
+        }
     }
     let rec = PeerRecord {
         device_id
@@ -188,6 +199,7 @@ pub fn RendezvousDirectory.register(
         port
         pubkey_hex: pubkey_hex.clone()
         last_seen_ns: now_ns
+        last_reg_ts_ns: ts_ns
         relay_ready: true
     }
     dir.peers.insert(device_id, move rec)

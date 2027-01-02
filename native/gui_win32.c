@@ -63,7 +63,7 @@
 #define WM_UPD_DONE          (WM_USER + 4)
 #define WM_UPD_STOP_CHILDREN (WM_USER + 5)
 
-#define BD_CUR_VERSION  "4.0.0"
+#define BD_CUR_VERSION  "4.0.1"
 #define BD_REPO_SLUG    "Dafenxz0/blooddesk"
 
 extern int32_t bd_win_list_windows(uint8_t *dst, size_t cap);
@@ -436,6 +436,7 @@ typedef struct {
     int update_avail;
     int update_busy;
     int update_nightly;
+    LONG update_check_gen;
     char update_tag[32];
     HANDLE upd_stop_evt;
 
@@ -1150,20 +1151,25 @@ static void pbkdf2_hmac_sha256_hex(const char *password, const char *salt_hex, u
 }
 
 static void get_appdata_config_path(wchar_t out[MAX_PATH]) {
+    out[0] = L'\0';
     wchar_t base[MAX_PATH] = {0};
     DWORD n = GetEnvironmentVariableW(L"APPDATA", base, MAX_PATH);
     if (n == 0 || n >= MAX_PATH - 32) {
-        GetEnvironmentVariableW(L"LOCALAPPDATA", base, MAX_PATH);
+        n = GetEnvironmentVariableW(L"LOCALAPPDATA", base, MAX_PATH);
+        if (n == 0 || n >= MAX_PATH - 32) base[0] = L'\0';
     }
     wchar_t dir[MAX_PATH];
-    _snwprintf(dir, MAX_PATH, L"%ls\\BloodDesk", base[0] ? base : L".");
+    int dn = _snwprintf(dir, MAX_PATH, L"%ls\\BloodDesk", base[0] ? base : L".");
+    if (dn <= 0 || dn >= MAX_PATH) return;
     CreateDirectoryW(dir, NULL);
-    _snwprintf(out, MAX_PATH, L"%ls\\config", dir);
+    int pn = _snwprintf(out, MAX_PATH, L"%ls\\config", dir);
+    if (pn <= 0 || pn >= MAX_PATH) out[0] = L'\0';
 }
 
 static int load_update_channel_nightly(void) {
     wchar_t path[MAX_PATH];
     get_appdata_config_path(path);
+    if (!path[0]) return 0;
     FILE *f = _wfopen(path, L"rb");
     if (!f) return 0;
     char buf[256];
@@ -1176,6 +1182,7 @@ static int load_update_channel_nightly(void) {
 static void save_update_channel_nightly(int nightly) {
     wchar_t path[MAX_PATH];
     get_appdata_config_path(path);
+    if (!path[0]) return;
     FILE *f = _wfopen(path, L"wb");
     if (!f) return;
     fprintf(f, "channel=%s\n", nightly ? "nightly" : "stable");
@@ -1736,8 +1743,33 @@ static void cleanup_old_exe(void) {
     }
 }
 
+typedef struct {
+    HWND hwnd;
+    int nightly;
+    LONG gen;
+} UpdateCheckArgs;
+
+static DWORD WINAPI check_update_thread(LPVOID param);
+
+static void start_update_check(void) {
+    UpdateCheckArgs *args = (UpdateCheckArgs *)malloc(sizeof(*args));
+    if (!args) return;
+    args->hwnd = g_app.hwnd;
+    args->nightly = g_app.update_nightly;
+    args->gen = InterlockedIncrement(&g_app.update_check_gen);
+    HANDLE uth = CreateThread(NULL, 0, check_update_thread, args, 0, NULL);
+    if (uth) CloseHandle(uth);
+    else free(args);
+}
+
 static DWORD WINAPI check_update_thread(LPVOID param) {
-    HWND target = (HWND)param;
+    UpdateCheckArgs *args = (UpdateCheckArgs *)param;
+    if (!args) return 0;
+    HWND target = args->hwnd;
+    int nightly = args->nightly;
+    LONG gen = args->gen;
+    free(args);
+
     SECURITY_ATTRIBUTES sa = { sizeof(sa), NULL, TRUE };
     HANDLE r = NULL, w = NULL;
     if (!CreatePipe(&r, &w, &sa, 0)) return 0;
@@ -1745,7 +1777,7 @@ static DWORD WINAPI check_update_thread(LPVOID param) {
 
     wchar_t curl_exe[MAX_PATH], cmd[640];
     if (!get_system_curl_path(curl_exe)) { CloseHandle(r); CloseHandle(w); return 0; }
-    const char *endpoint = g_app.update_nightly ? "releases?per_page=1" : "releases/latest";
+    const char *endpoint = nightly ? "releases?per_page=1" : "releases/latest";
     _snwprintf(cmd, 640,
         L"\"%ls\" --proto =https --proto-redir =https -fsSL --max-time 6 -H \"User-Agent: BloodDesk/%hs\" https://api.github.com/repos/%hs/%hs",
         curl_exe, BD_CUR_VERSION, BD_REPO_SLUG, endpoint);
@@ -1780,6 +1812,7 @@ static DWORD WINAPI check_update_thread(LPVOID param) {
     CloseHandle(r);
     buf[total] = '\0';
 
+    if (gen != InterlockedCompareExchange(&g_app.update_check_gen, 0, 0)) return 0;
     const char *p = strstr(buf, "\"tag_name\"");
     if (p) {
         const char *q1 = strchr(p + 10, '"');
@@ -1799,7 +1832,8 @@ static DWORD WINAPI check_update_thread(LPVOID param) {
                         || c == '.' || c == '-';
                     if (!okc) { safe = 0; break; }
                 }
-                if (safe && semver_is_newer(tag, BD_CUR_VERSION)) {
+                if (safe && semver_is_newer(tag, BD_CUR_VERSION) &&
+                    gen == InterlockedCompareExchange(&g_app.update_check_gen, 0, 0)) {
                     snprintf(g_app.update_tag, sizeof(g_app.update_tag), "%s", tag);
                     g_app.update_avail = 1;
                     if (IsWindow(target)) PostMessageW(target, WM_UPD_READY, 0, 0);
@@ -1816,7 +1850,7 @@ static DWORD WINAPI apply_update_thread(LPVOID param) {
     snprintf(tag, sizeof(tag), "%s", g_app.update_tag);
     wchar_t cur_exe[MAX_PATH], new_exe[MAX_PATH], old_exe[MAX_PATH];
     DWORD n = GetModuleFileNameW(NULL, cur_exe, MAX_PATH);
-    if (n == 0 || n + 6 >= MAX_PATH) {
+    if (n == 0 || n + 12 >= MAX_PATH) {
         if (IsWindow(target)) PostMessageW(target, WM_UPD_DONE, 0, 0);
         return 0;
     }
@@ -1868,14 +1902,12 @@ static DWORD WINAPI apply_update_thread(LPVOID param) {
     }
     DeleteFileW(sums_path);
     if (!sums_ok) {
-        MessageBoxW(target,
-            L"Update aborted: SHA256SUMS was missing or did not list blooddesk-windows-x86_64.exe.",
-            L"BloodDesk Update Verification Failed", MB_OK | MB_ICONERROR);
-        if (IsWindow(target)) PostMessageW(target, WM_UPD_DONE, 0, 0);
+        if (IsWindow(target)) PostMessageW(target, WM_UPD_DONE, 0, 1);
         return 0;
     }
 
     int ok = 0;
+    LPARAM err_code = 0;
     memset(&si, 0, sizeof(si));
     memset(&pi, 0, sizeof(pi));
     si.cb = sizeof(si);
@@ -1898,9 +1930,7 @@ static DWORD WINAPI apply_update_thread(LPVOID param) {
                 ok = 1;
             } else {
                 DeleteFileW(new_exe);
-                MessageBoxW(target,
-                    L"Update aborted: downloaded binary SHA-256 digest did not match SHA256SUMS.",
-                    L"BloodDesk Update Verification Failed", MB_OK | MB_ICONERROR);
+                err_code = 2;
             }
         }
     }
@@ -1914,24 +1944,27 @@ static DWORD WINAPI apply_update_thread(LPVOID param) {
             }
         }
         DeleteFileW(old_exe);
-        if (MoveFileExW(cur_exe, old_exe, MOVEFILE_REPLACE_EXISTING) &&
-            MoveFileExW(new_exe, cur_exe, MOVEFILE_REPLACE_EXISTING)) {
-            STARTUPINFOW rsi;
-            PROCESS_INFORMATION rpi;
-            memset(&rsi, 0, sizeof(rsi));
-            memset(&rpi, 0, sizeof(rpi));
-            rsi.cb = sizeof(rsi);
-            if (CreateProcessW(cur_exe, NULL, NULL, NULL, FALSE, 0, NULL, NULL, &rsi, &rpi)) {
-                CloseHandle(rpi.hProcess);
-                CloseHandle(rpi.hThread);
-                if (IsWindow(target)) PostMessageW(target, WM_UPD_DONE, 1, 0);
-                return 0;
+        if (MoveFileExW(cur_exe, old_exe, MOVEFILE_REPLACE_EXISTING)) {
+            if (MoveFileExW(new_exe, cur_exe, MOVEFILE_REPLACE_EXISTING)) {
+                STARTUPINFOW rsi;
+                PROCESS_INFORMATION rpi;
+                memset(&rsi, 0, sizeof(rsi));
+                memset(&rpi, 0, sizeof(rpi));
+                rsi.cb = sizeof(rsi);
+                if (CreateProcessW(cur_exe, NULL, NULL, NULL, FALSE, 0, NULL, NULL, &rsi, &rpi)) {
+                    CloseHandle(rpi.hProcess);
+                    CloseHandle(rpi.hThread);
+                    if (IsWindow(target)) PostMessageW(target, WM_UPD_DONE, 1, 0);
+                    return 0;
+                }
+            } else {
+                MoveFileExW(old_exe, cur_exe, MOVEFILE_REPLACE_EXISTING);
             }
         }
     }
 
     DeleteFileW(new_exe);
-    if (IsWindow(target)) PostMessageW(target, WM_UPD_DONE, 0, 0);
+    if (IsWindow(target)) PostMessageW(target, WM_UPD_DONE, 0, err_code);
     return 0;
 }
 
@@ -3049,8 +3082,7 @@ static void on_action(ActionId id) {
         g_app.update_avail = 0;
         g_app.update_tag[0] = '\0';
         show_toast(g_app.update_nightly ? "Channel: Nightly" : "Channel: Stable");
-        HANDLE uth = CreateThread(NULL, 0, check_update_thread, (LPVOID)g_app.hwnd, 0, NULL);
-        if (uth) CloseHandle(uth);
+        start_update_check();
     } else if (id == ACT_UPDATE && g_app.update_avail && !g_app.update_busy) {
         g_app.update_busy = 1;
         show_toast(lp->upd_busy);
@@ -3234,6 +3266,15 @@ static LRESULT CALLBACK gui_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (wp == 1) {
                 DestroyWindow(hwnd);
             } else {
+                if (lp == 1) {
+                    MessageBoxW(hwnd,
+                        L"Update aborted: SHA256SUMS was missing or did not list blooddesk-windows-x86_64.exe.",
+                        L"BloodDesk Update Verification Failed", MB_OK | MB_ICONERROR);
+                } else if (lp == 2) {
+                    MessageBoxW(hwnd,
+                        L"Update aborted: downloaded binary SHA-256 digest did not match SHA256SUMS.",
+                        L"BloodDesk Update Verification Failed", MB_OK | MB_ICONERROR);
+                }
                 char rel_url[160];
                 snprintf(rel_url, sizeof(rel_url), "https://github.com/%s/releases/tag/%s", BD_REPO_SLUG, g_app.update_tag);
                 show_toast(L()->t_upd_fail);
@@ -3384,8 +3425,7 @@ int32_t bd_gui_run(int32_t auto_wan) {
     SetProcessWorkingSetSize(GetCurrentProcess(), (SIZE_T)-1, (SIZE_T)-1);
 
     g_app.update_nightly = load_update_channel_nightly();
-    HANDLE uth = CreateThread(NULL, 0, check_update_thread, (LPVOID)g_app.hwnd, 0, NULL);
-    if (uth) CloseHandle(uth);
+    start_update_check();
 
     MSG m;
     while (GetMessageW(&m, NULL, 0, 0) > 0) {

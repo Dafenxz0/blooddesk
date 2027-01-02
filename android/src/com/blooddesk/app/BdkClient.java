@@ -97,7 +97,14 @@ public final class BdkClient {
         } catch (Exception e) {
             throw new java.security.cert.CertificateException("SHA-256 unavailable", e);
         }
-        String key = stripBrackets(host) + ":" + port;
+        String h = stripBrackets(host).toLowerCase(java.util.Locale.US);
+        int pct = h.indexOf('%');
+        if (pct >= 0 && h.indexOf(':') >= 0) h = h.substring(0, pct);
+        if (h.indexOf(':') >= 0 && h.matches("[0-9a-f:.]+")) {
+            try { h = java.net.InetAddress.getByName(h).getHostAddress().toLowerCase(java.util.Locale.US); }
+            catch (Exception ignored) {}
+        }
+        String key = h + ":" + port;
         PinStore store = pinStore;
         String saved = store.get(key);
         if (saved == null || saved.isEmpty()) {
@@ -1122,6 +1129,9 @@ public final class BdkClient {
                     if (plen < 0 || plen > data.length - 16) continue;
                 } else if (e2eeSession != null) {
                     reason = "Protocol downgrade rejected";
+                    break;
+                } else if (kind != KIND_AUTH_CHALLENGE && kind != KIND_AUTH_OK && kind != KIND_AUTH_REJECT) {
+                    reason = "Rejected unencrypted packet before E2EE";
                     break;
                 }
 

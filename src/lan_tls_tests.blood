@@ -98,3 +98,11 @@ test "cert_fingerprint_hex produces 64-char lowercase sha256 hex digest" {
     let empty_fp = cert_fingerprint_hex([])
     assert empty_fp == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
 }
+
+test "tls_rx_want clamps reads so rx_raw never overshoots MAX_TLS_RX_RAW" {
+    assert tls_rx_want(0, 16_384) == 16_384
+    assert tls_rx_want(20_000, 16_384) == MAX_TLS_RX_RAW - 20_000
+    assert tls_rx_want(MAX_TLS_RX_RAW - 100, 4096) == 100
+    assert tls_rx_want(MAX_TLS_RX_RAW, 4096) == 0
+    assert tls_rx_want(MAX_TLS_RX_RAW + 1, 4096) == 0
+}

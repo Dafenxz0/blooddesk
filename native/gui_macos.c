@@ -261,12 +261,15 @@ static int mg_start_host(const char *self_exe, int high_fps, pid_t *out_pid, int
         _exit(127);
     }
     close(pfd[1]);
+    fcntl(pfd[0], F_SETFD, FD_CLOEXEC);
     int fl = fcntl(pfd[0], F_GETFL, 0);
     if (fl >= 0) fcntl(pfd[0], F_SETFL, fl | O_NONBLOCK);
     *out_pid = pid;
     *out_fd = pfd[0];
     return 0;
 }
+
+static pid_t g_mg_viewer_pids[32];
 
 static void mg_launch_viewer(const char *self_exe, const char *target, const char *pin, int smooth) {
     pid_t pid = fork();
@@ -277,6 +280,11 @@ static void mg_launch_viewer(const char *self_exe, const char *target, const cha
         char *const argv[] = { (char *)self_exe, "view", "--", (char *)target, NULL };
         execv(self_exe, argv);
         _exit(127);
+    }
+    if (pid > 0) {
+        for (int i = 0; i < 32; ++i) {
+            if (g_mg_viewer_pids[i] <= 0) { g_mg_viewer_pids[i] = pid; break; }
+        }
     }
 }
 
@@ -479,9 +487,13 @@ int32_t bd_gui_run(int32_t auto_wan) {
                 ((mg_v1)c.fSend)(st_lbl, c.fSel("setTextColor:"), mg_rgb(&c, 0xEF234Au, 1.0));
             }
         }
-        // Reap any closed viewer child processes
+        // Reap only tracked viewer child processes so we never steal g_mg_host_pid's exit status.
         int wst = 0;
-        while (waitpid(-1, &wst, WNOHANG) > 0) {}
+        for (int i = 0; i < 32; ++i) {
+            if (g_mg_viewer_pids[i] > 0 && waitpid(g_mg_viewer_pids[i], &wst, WNOHANG) != 0) {
+                g_mg_viewer_pids[i] = 0;
+            }
+        }
 
         MgId untilDate = ((mg_date)c.fSend)(c.fCls("NSDate"), c.fSel("dateWithTimeIntervalSinceNow:"), 0.03);
         for (;;) {

@@ -1493,15 +1493,41 @@ static int32_t win_dib_to_png(const uint8_t *dib, size_t dib_sz, uint8_t *dst, s
     if (bih->biCompression != BI_RGB && bih->biCompression != BI_BITFIELDS) return 0;
     int32_t w = bih->biWidth;
     int32_t h_raw = bih->biHeight;
+    if (h_raw == 0 || h_raw == (-2147483647 - 1)) return 0;
     int top_down = (h_raw < 0);
     int32_t h = top_down ? -h_raw : h_raw;
     if (w <= 0 || h <= 0 || w > 8192 || h > 8192) return 0;
 
+    int has_alpha = 0;
     size_t hdr_off = (size_t)bih->biSize;
-    if (bih->biCompression == BI_BITFIELDS && bih->biSize == sizeof(BITMAPINFOHEADER)) {
-        hdr_off += 12u;
-    } else if (bih->biClrUsed > 0) {
-        hdr_off += (size_t)bih->biClrUsed * 4u;
+    if (bih->biCompression == BI_BITFIELDS) {
+        uint32_t r_mask = 0, g_mask = 0, b_mask = 0, a_mask = 0;
+        if (bih->biBitCount != 32) return 0;
+        if (bih->biSize == sizeof(BITMAPINFOHEADER)) {
+            if (dib_sz < sizeof(BITMAPINFOHEADER) + 12u) return 0;
+            memcpy(&r_mask, dib + sizeof(BITMAPINFOHEADER), 4u);
+            memcpy(&g_mask, dib + sizeof(BITMAPINFOHEADER) + 4u, 4u);
+            memcpy(&b_mask, dib + sizeof(BITMAPINFOHEADER) + 8u, 4u);
+            hdr_off += 12u;
+        } else if (bih->biSize >= sizeof(BITMAPV4HEADER)) {
+            const BITMAPV4HEADER *v4 = (const BITMAPV4HEADER *)dib;
+            r_mask = v4->bV4RedMask;
+            g_mask = v4->bV4GreenMask;
+            b_mask = v4->bV4BlueMask;
+            a_mask = v4->bV4AlphaMask;
+        } else {
+            return 0;
+        }
+        if (r_mask != 0x00FF0000u || g_mask != 0x0000FF00u || b_mask != 0x000000FFu) return 0;
+        has_alpha = (a_mask != 0u);
+    } else {
+        if (bih->biBitCount == 32 && bih->biSize >= sizeof(BITMAPV4HEADER)) {
+            const BITMAPV4HEADER *v4 = (const BITMAPV4HEADER *)dib;
+            has_alpha = (v4->bV4AlphaMask != 0u);
+        }
+        if (bih->biClrUsed > 0) {
+            hdr_off += (size_t)bih->biClrUsed * 4u;
+        }
     }
     if (hdr_off >= dib_sz) return 0;
     size_t bpp = (size_t)(bih->biBitCount / 8u);
@@ -1529,6 +1555,8 @@ static int32_t win_dib_to_png(const uint8_t *dib, size_t dib_sz, uint8_t *dst, s
         { 0x1b7cfaf4, 0x713f, 0x473c, { 0xbb, 0xcd, 0x61, 0x37, 0x42, 0x5f, 0xae, 0xaf } };
     static const GUID bd_GUID_WICPixelFormat24bppBGR =
         { 0x6fddc324, 0x4e03, 0x4bfe, { 0xb1, 0x85, 0x3d, 0x77, 0x76, 0x8d, 0xc9, 0x0c } };
+    static const GUID bd_GUID_WICPixelFormat32bppBGR =
+        { 0x6fddc324, 0x4e03, 0x4bfe, { 0xb1, 0x85, 0x3d, 0x77, 0x76, 0x8d, 0xc9, 0x0e } };
     static const GUID bd_GUID_WICPixelFormat32bppBGRA =
         { 0x6fddc324, 0x4e03, 0x4bfe, { 0xb1, 0x85, 0x3d, 0x77, 0x76, 0x8d, 0xc9, 0x0f } };
 
@@ -1549,9 +1577,12 @@ static int32_t win_dib_to_png(const uint8_t *dib, size_t dib_sz, uint8_t *dst, s
     if (FAILED(IWICBitmapEncoder_CreateNewFrame(enc, &frame, NULL)) || !frame) goto done;
     if (FAILED(IWICBitmapFrameEncode_Initialize(frame, NULL))) goto done;
     if (FAILED(IWICBitmapFrameEncode_SetSize(frame, (UINT)w, (UINT)h))) goto done;
-    WICPixelFormatGUID pf = (bih->biBitCount == 32) ? bd_GUID_WICPixelFormat32bppBGRA : bd_GUID_WICPixelFormat24bppBGR;
+    WICPixelFormatGUID src_pf = (bih->biBitCount == 32)
+        ? (has_alpha ? bd_GUID_WICPixelFormat32bppBGRA : bd_GUID_WICPixelFormat32bppBGR)
+        : bd_GUID_WICPixelFormat24bppBGR;
+    WICPixelFormatGUID pf = src_pf;
     if (FAILED(IWICBitmapFrameEncode_SetPixelFormat(frame, &pf))) goto done;
-    if (FAILED(IWICImagingFactory_CreateBitmapFromMemory(fac, (UINT)w, (UINT)h, &pf,
+    if (FAILED(IWICImagingFactory_CreateBitmapFromMemory(fac, (UINT)w, (UINT)h, &src_pf,
             (UINT)row_stride, (UINT)px_need, (BYTE *)src_px, &bmp)) || !bmp) goto done;
     if (FAILED(IWICBitmapFrameEncode_WriteSource(frame, (IWICBitmapSource *)bmp, NULL))) goto done;
     if (FAILED(IWICBitmapFrameEncode_Commit(frame))) goto done;
@@ -1739,16 +1770,24 @@ static int win_is_reserved_name(const char *s, size_t len) {
     return 0;
 }
 
+static int win_ensure_real_dir(const wchar_t *path) {
+    CreateDirectoryW(path, NULL);
+    DWORD attr = GetFileAttributesW(path);
+    return attr != INVALID_FILE_ATTRIBUTES &&
+           (attr & FILE_ATTRIBUTE_DIRECTORY) != 0 &&
+           (attr & FILE_ATTRIBUTE_REPARSE_POINT) == 0;
+}
+
 static int win_downloads_dir(wchar_t *dir_out, size_t dir_cap) {
     wchar_t prof[MAX_PATH] = {0}, dl[MAX_PATH];
     DWORD n = GetEnvironmentVariableW(L"USERPROFILE", prof, MAX_PATH);
     if (n == 0 || n >= MAX_PATH) return 0;
     int n1 = _snwprintf(dl, MAX_PATH, L"%ls\\Downloads", prof);
     if (n1 <= 0 || (size_t)n1 >= MAX_PATH) return 0;
-    CreateDirectoryW(dl, NULL);
+    if (!win_ensure_real_dir(dl)) return 0;
     int n2 = _snwprintf(dir_out, dir_cap, L"%ls\\BloodDesk", dl);
     if (n2 <= 0 || (size_t)n2 >= dir_cap) return 0;
-    CreateDirectoryW(dir_out, NULL);
+    if (!win_ensure_real_dir(dir_out)) return 0;
     return 1;
 }
 
@@ -2968,6 +3007,9 @@ static CRITICAL_SECTION g_ask_cs;
 static wchar_t          g_ask_msg[384];
 static HANDLE           g_ask_thread = NULL;
 static DWORD            g_ask_tid = 0;
+static int              g_ask_waiters = 0;
+static int              g_ask_done = 0;
+static int              g_ask_result = 0;
 
 static BOOL CALLBACK ask_cs_init_cb(PINIT_ONCE once, PVOID param, PVOID *ctx) {
     (void)once; (void)param; (void)ctx;
@@ -3021,25 +3063,49 @@ int32_t bd_ask_approval(const uint8_t *label, size_t label_len) {
         }
         _snwprintf(g_ask_msg, 384, L"%ls has verified the PIN/password.\nAllow this remote session?", wlabel);
         g_ask_msg[383] = L'\0';
+        g_ask_done = 0;
+        g_ask_result = 0;
         g_ask_thread = CreateThread(NULL, 0, ask_approval_thread, NULL, 0, &g_ask_tid);
         if (!g_ask_thread) {
             LeaveCriticalSection(&g_ask_cs);
             return 0;
         }
     }
+    if (g_ask_done) {
+        int res = g_ask_result;
+        if (g_ask_waiters == 0 && g_ask_thread) {
+            CloseHandle(g_ask_thread);
+            g_ask_thread = NULL;
+            g_ask_tid = 0;
+            g_ask_done = 0;
+        }
+        LeaveCriticalSection(&g_ask_cs);
+        return res;
+    }
     HANDLE th = g_ask_thread;
+    g_ask_waiters++;
     LeaveCriticalSection(&g_ask_cs);
+    DWORD wr = WaitForSingleObject(th, 1000u);
     DWORD code = 0;
-    if (WaitForSingleObject(th, 1000u) == WAIT_TIMEOUT) return -1;
-    GetExitCodeThread(th, &code);
+    if (wr != WAIT_TIMEOUT) GetExitCodeThread(th, &code);
     EnterCriticalSection(&g_ask_cs);
-    if (g_ask_thread == th) {
-        CloseHandle(g_ask_thread);
-        g_ask_thread = NULL;
-        g_ask_tid = 0;
+    g_ask_waiters--;
+    int res = -1;
+    if (wr != WAIT_TIMEOUT && g_ask_thread == th) {
+        g_ask_done = 1;
+        g_ask_result = (code == 1u) ? 1 : 0;
+    }
+    if (g_ask_done && g_ask_thread == th) {
+        res = g_ask_result;
+        if (g_ask_waiters == 0) {
+            CloseHandle(g_ask_thread);
+            g_ask_thread = NULL;
+            g_ask_tid = 0;
+            g_ask_done = 0;
+        }
     }
     LeaveCriticalSection(&g_ask_cs);
-    return code == 1u ? 1 : 0;
+    return res;
 }
 
 // Closes a dialog whose viewer has already left.
@@ -3048,16 +3114,30 @@ void bd_ask_approval_cancel(void) {
     EnterCriticalSection(&g_ask_cs);
     HANDLE th = g_ask_thread;
     DWORD tid = g_ask_tid;
+    if (!th) {
+        LeaveCriticalSection(&g_ask_cs);
+        return;
+    }
+    g_ask_waiters++;
     LeaveCriticalSection(&g_ask_cs);
-    if (!th) return;
     do {
         EnumThreadWindows(tid, ask_dismiss_cb, 0);
     } while (WaitForSingleObject(th, 100u) == WAIT_TIMEOUT);
+    DWORD code = 0;
+    GetExitCodeThread(th, &code);
     EnterCriticalSection(&g_ask_cs);
+    g_ask_waiters--;
     if (g_ask_thread == th) {
-        CloseHandle(g_ask_thread);
-        g_ask_thread = NULL;
-        g_ask_tid = 0;
+        if (!g_ask_done) {
+            g_ask_done = 1;
+            g_ask_result = (code == 1u) ? 1 : 0;
+        }
+        if (g_ask_waiters == 0) {
+            CloseHandle(g_ask_thread);
+            g_ask_thread = NULL;
+            g_ask_tid = 0;
+            g_ask_done = 0;
+        }
     }
     LeaveCriticalSection(&g_ask_cs);
 }
@@ -3095,10 +3175,7 @@ static uint16_t sh_clamp_cols(uint16_t c) { return c < 20u ? 20u : (c > 500u ? 5
 static uint16_t sh_clamp_rows(uint16_t r) { return r < 5u ? 5u : (r > 200u ? 200u : r); }
 
 void bd_shell_close(void) {
-    if (g_sh_hpc && g_pfn_close_hpc) {
-        g_pfn_close_hpc(g_sh_hpc);
-        g_sh_hpc = NULL;
-    }
+    // Close pipes first so conhost.exe gets broken pipe instead of deadlocking ClosePseudoConsole.
     if (g_sh_in_w)  { CloseHandle(g_sh_in_w);  g_sh_in_w = NULL; }
     if (g_sh_out_r) { CloseHandle(g_sh_out_r); g_sh_out_r = NULL; }
     if (g_sh_job)   { CloseHandle(g_sh_job);   g_sh_job = NULL; }
@@ -3109,6 +3186,10 @@ void bd_shell_close(void) {
         }
         CloseHandle(g_sh_proc);
         g_sh_proc = NULL;
+    }
+    if (g_sh_hpc && g_pfn_close_hpc) {
+        g_pfn_close_hpc(g_sh_hpc);
+        g_sh_hpc = NULL;
     }
 }
 
@@ -3145,9 +3226,10 @@ static int sh_open_conpty(const wchar_t *cmd_exe, uint16_t cols, uint16_t rows) 
     LPPROC_THREAD_ATTRIBUTE_LIST attr_list = attr_sz > 0
         ? (LPPROC_THREAD_ATTRIBUTE_LIST)HeapAlloc(GetProcessHeap(), 0, attr_sz)
         : NULL;
-    if (!attr_list ||
-        !InitializeProcThreadAttributeList(attr_list, 1, 0, &attr_sz) ||
+    int attr_inited = attr_list && InitializeProcThreadAttributeList(attr_list, 1, 0, &attr_sz);
+    if (!attr_inited ||
         !UpdateProcThreadAttribute(attr_list, 0, PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, hpc, sizeof(hpc), NULL, NULL)) {
+        if (attr_inited) DeleteProcThreadAttributeList(attr_list);
         if (attr_list) HeapFree(GetProcessHeap(), 0, attr_list);
         g_pfn_close_hpc(hpc);
         CloseHandle(in_r); CloseHandle(in_w); CloseHandle(out_r); CloseHandle(out_w);
@@ -3265,8 +3347,9 @@ int32_t bd_shell_open(uint16_t cols, uint16_t rows) {
         ? (LPPROC_THREAD_ATTRIBUTE_LIST)HeapAlloc(GetProcessHeap(), 0, attr_sz)
         : NULL;
     HANDLE hlist[2] = { in_r, out_w };
+    int attr_inited = attr_list && InitializeProcThreadAttributeList(attr_list, 1, 0, &attr_sz);
     int have_attrs = 0;
-    if (attr_list && InitializeProcThreadAttributeList(attr_list, 1, 0, &attr_sz) &&
+    if (attr_inited &&
         UpdateProcThreadAttribute(attr_list, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
             hlist, sizeof(hlist), NULL, NULL)) {
         siex.lpAttributeList = attr_list;
@@ -3279,7 +3362,7 @@ int32_t bd_shell_open(uint16_t cols, uint16_t rows) {
     BOOL ok = CreateProcessW(cmd_exe, cmd_line, NULL, NULL, TRUE, cflags, NULL, NULL,
         have_attrs ? &siex.StartupInfo : (siex.StartupInfo.cb = sizeof(STARTUPINFOW), &siex.StartupInfo), &pi);
     if (attr_list) {
-        if (have_attrs) DeleteProcThreadAttributeList(attr_list);
+        if (attr_inited) DeleteProcThreadAttributeList(attr_list);
         HeapFree(GetProcessHeap(), 0, attr_list);
     }
     CloseHandle(in_r);
@@ -3313,7 +3396,8 @@ int32_t bd_shell_read(uint8_t *dst, size_t dst_cap) {
         if (g_sh_proc && WaitForSingleObject(g_sh_proc, 0u) == WAIT_OBJECT_0) return -1;
         return 0;
     }
-    DWORD want = (avail < dst_cap) ? avail : (DWORD)(dst_cap > 8192u ? 8192u : dst_cap);
+    DWORD cap = (DWORD)(dst_cap > 8192u ? 8192u : dst_cap);
+    DWORD want = (avail < cap) ? avail : cap;
     DWORD got = 0;
     if (!ReadFile(g_sh_out_r, dst, want, &got, NULL)) return -1;
     return (int32_t)got;

@@ -1195,7 +1195,7 @@ static int vp_detect_hevc_nal(const uint8_t *nal, size_t nlen) {
                 uint8_t b0 = nal[i + sc];
                 uint8_t b1 = nal[i + sc + 1];
                 uint8_t htype = (uint8_t)((b0 >> 1) & 0x3Fu);
-                if ((b0 & 0x80u) == 0 && b1 == 0x01u && (htype == 32u || htype == 33u || htype == 34u)) return 1;
+                if ((b0 & 0x81u) == 0 && b1 == 0x01u && (htype == 32u || htype == 33u || htype == 34u)) return 1;
                 if ((b0 & 0x80u) == 0 && ((b0 & 0x1Fu) == 7u || (b0 & 0x1Fu) == 8u || (b0 & 0x1Fu) == 5u)) return 0;
                 checked++;
                 i += sc + 2;
@@ -2275,6 +2275,30 @@ static void vw_reset_session_state(void) {
 
 // Background drag-and-drop file upload thread (POST /api/upload?name=... with X-BloodDesk-Token header)
 static int vw_tofu_check_cert(HINTERNET hReq, const char *host, uint16_t port, char *err_out, size_t err_cap);
+
+typedef struct {
+    const char *host;
+    uint16_t port;
+    const wchar_t *tok_hdr;
+    int failed;
+    char err[256];
+} VwUploadTofuCtx;
+
+static void CALLBACK vw_upload_status_cb(HINTERNET hInternet, DWORD_PTR dwContext,
+                                         DWORD dwStatus, LPVOID lpvStatusInfo, DWORD dwStatusInfoLength) {
+    (void)lpvStatusInfo; (void)dwStatusInfoLength;
+    if (dwStatus != WINHTTP_CALLBACK_STATUS_SENDING_REQUEST || !dwContext) return;
+    VwUploadTofuCtx *ctx = (VwUploadTofuCtx *)dwContext;
+    if (!vw_tofu_check_cert(hInternet, ctx->host, ctx->port, ctx->err, sizeof(ctx->err))) {
+        ctx->failed = 1;
+        return; // Refuse to attach X-BloodDesk-Token on TLS pin mismatch.
+    }
+    if (ctx->tok_hdr && ctx->tok_hdr[0]) {
+        WinHttpAddRequestHeaders(hInternet, ctx->tok_hdr, (DWORD)-1L,
+            WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE);
+    }
+}
+
 static DWORD WINAPI vw_upload_thread(LPVOID param) {
     (void)param;
     for (;;) {
@@ -2353,12 +2377,13 @@ static DWORD WINAPI vw_upload_thread(LPVOID param) {
         uint64_t total = (uint64_t)fsz.QuadPart;
 
         char name_enc[780], req_path_a[1024];
-        wchar_t whost[196] = {0}, wpath[1024] = {0}, wtok[160] = {0}, whdr[256] = {0};
+        wchar_t whost[196] = {0}, wpath[1024] = {0}, wtok[160] = {0}, whdr[256] = {0}, wtok_hdr[224] = {0};
         vw_url_encode(name_utf8, name_enc, sizeof(name_enc));
         snprintf(req_path_a, sizeof(req_path_a), "/api/upload?name=%s", name_enc);
         MultiByteToWideChar(CP_UTF8, 0, req_path_a, -1, wpath, 1024);
         MultiByteToWideChar(CP_UTF8, 0, tok, -1, wtok, 160);
         _snwprintf(whdr, 256, L"Content-Type: application/octet-stream\r\nX-BloodDesk-Token: %ls\r\n", wtok);
+        _snwprintf(wtok_hdr, 224, L"X-BloodDesk-Token: %ls\r\n", wtok);
         vw_format_winhttp_host(host, whost);
 
         int is_direct = is_private_or_loopback_host(host);
@@ -2388,23 +2413,35 @@ static DWORD WINAPI vw_upload_thread(LPVOID param) {
             DWORD redir = WINHTTP_DISABLE_REDIRECTS;
             WinHttpSetOption(hReq, WINHTTP_OPTION_DISABLE_FEATURE, &redir, sizeof(redir));
             WinHttpSetTimeouts(hSes, 5000, 6000, 15000, 15000);
+            VwUploadTofuCtx tofu_ctx;
+            memset(&tofu_ctx, 0, sizeof(tofu_ctx));
+            const wchar_t *send_hdr = whdr;
+            DWORD_PTR send_ctx = 0;
             if (is_lan_tls) {
                 DWORD sec_flags = SECURITY_FLAG_IGNORE_UNKNOWN_CA
                     | SECURITY_FLAG_IGNORE_CERT_CN_INVALID
                     | SECURITY_FLAG_IGNORE_CERT_DATE_INVALID;
                 WinHttpSetOption(hReq, WINHTTP_OPTION_SECURITY_FLAGS, &sec_flags, sizeof(sec_flags));
+                // Defer X-BloodDesk-Token until SENDING_REQUEST verifies TOFU cert post-handshake.
+                tofu_ctx.host = host;
+                tofu_ctx.port = port;
+                tofu_ctx.tok_hdr = wtok_hdr;
+                send_hdr = L"Content-Type: application/octet-stream\r\n";
+                send_ctx = (DWORD_PTR)&tofu_ctx;
+                WinHttpSetStatusCallback(hReq, vw_upload_status_cb, WINHTTP_CALLBACK_FLAG_SEND_REQUEST, 0);
             }
-            if (WinHttpSendRequest(hReq, whdr, (DWORD)-1L,
-                    WINHTTP_NO_REQUEST_DATA, 0, (DWORD)total, 0)) {
-                if (is_lan_tls) {
-                    char terr[256] = {0};
-                    if (!vw_tofu_check_cert(hReq, host, port, terr, sizeof(terr))) {
-                        vw_set_status(terr);
-                        if (IsWindow(g_vw.hwnd)) PostMessageW(g_vw.hwnd, WM_BD_STATUS, 0, 0);
-                        ok = 0;
-                        http_sc = 0;
-                        goto upload_done;
-                    }
+            BOOL sent_req = WinHttpSendRequest(hReq, send_hdr, (DWORD)-1L,
+                    WINHTTP_NO_REQUEST_DATA, 0, (DWORD)total, send_ctx);
+            if (is_lan_tls) {
+                WinHttpSetStatusCallback(hReq, NULL, 0, 0);
+            }
+            if (sent_req) {
+                if (is_lan_tls && tofu_ctx.failed) {
+                    vw_set_status(tofu_ctx.err[0] ? tofu_ctx.err : "TLS TOFU verification failed");
+                    if (IsWindow(g_vw.hwnd)) PostMessageW(g_vw.hwnd, WM_BD_STATUS, 0, 0);
+                    ok = 0;
+                    http_sc = 0;
+                    goto upload_done;
                 }
                 uint8_t chunk[65536];
                 uint64_t sent = 0;
@@ -2782,15 +2819,44 @@ static void vw_push_local_clipboard(void) {
 }
 
 static void vw_tofu_path(wchar_t out[MAX_PATH]) {
+    out[0] = L'\0';
     wchar_t base[MAX_PATH] = {0};
     DWORD n = GetEnvironmentVariableW(L"APPDATA", base, MAX_PATH);
     if (n == 0 || n >= MAX_PATH - 32) {
-        GetEnvironmentVariableW(L"USERPROFILE", base, MAX_PATH);
+        n = GetEnvironmentVariableW(L"USERPROFILE", base, MAX_PATH);
+        if (n == 0 || n >= MAX_PATH - 32) base[0] = L'\0';
     }
     wchar_t dir[MAX_PATH];
-    _snwprintf(dir, MAX_PATH, L"%ls\\BloodDesk", base[0] ? base : L".");
+    int dn = _snwprintf(dir, MAX_PATH, L"%ls\\BloodDesk", base[0] ? base : L".");
+    if (dn <= 0 || dn >= MAX_PATH) return;
     CreateDirectoryW(dir, NULL);
-    _snwprintf(out, MAX_PATH, L"%ls\\known_hosts", dir);
+    int pn = _snwprintf(out, MAX_PATH, L"%ls\\known_hosts", dir);
+    if (pn <= 0 || pn >= MAX_PATH) out[0] = L'\0';
+}
+
+static void vw_canon_tofu_host(const char *host, char out[196]) {
+    out[0] = '\0';
+    if (!host || !host[0]) return;
+    const char *s = host;
+    size_t len = strlen(s);
+    if (s[0] == '[' && len >= 2 && s[len - 1] == ']') { s++; len -= 2; }
+    if (len == 0 || len >= 196) return;
+    for (size_t i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)s[i];
+        out[i] = (c >= 'A' && c <= 'Z') ? (char)(c + 32) : (char)c;
+    }
+    out[len] = '\0';
+    if (strchr(out, ':')) {
+        char *pct = strchr(out, '%');
+        if (pct) *pct = '\0';
+        struct in6_addr a6;
+        if (inet_pton(AF_INET6, out, &a6) == 1) {
+            char norm[INET6_ADDRSTRLEN] = {0};
+            if (inet_ntop(AF_INET6, &a6, norm, sizeof(norm))) {
+                snprintf(out, 196, "%s", norm);
+            }
+        }
+    }
 }
 
 static void vw_free_cert_ctx(PCCERT_CONTEXT pCert) {
@@ -2820,12 +2886,17 @@ static int vw_tofu_check_cert(HINTERNET hReq, const char *host, uint16_t port, c
     char fp[65];
     for (int i = 0; i < 32; i++) snprintf(fp + i * 2, 3, "%02x", dig[i]);
 
-    char key[220];
-    snprintf(key, sizeof(key), "%s:%u", host, (unsigned)port);
+    char chost[196], key[220];
+    vw_canon_tofu_host(host, chost);
+    snprintf(key, sizeof(key), "%s:%u", chost[0] ? chost : host, (unsigned)port);
     size_t klen = strlen(key);
 
     wchar_t path[MAX_PATH];
     vw_tofu_path(path);
+    if (!path[0]) {
+        if (err_out && err_cap) snprintf(err_out, err_cap, "TLS error: known_hosts path too long");
+        return 0;
+    }
     FILE *f = _wfopen(path, L"rb");
     if (f) {
         char line[512];
@@ -2933,7 +3004,8 @@ static void derive_v4_keys(const uint8_t shared[32], const uint8_t nonce[32], co
 }
 
 static void vw_set_local_clipboard_png(const uint8_t *png, size_t len) {
-    if (!png || len < 8 || len > 16u * 1024u * 1024u) return;
+    static const uint8_t PNG_MAGIC[8] = { 0x89u, 'P', 'N', 'G', 0x0Du, 0x0Au, 0x1Au, 0x0Au };
+    if (!png || len < 8 || len > 16u * 1024u * 1024u || memcmp(png, PNG_MAGIC, 8) != 0) return;
     static UINT cf_png = 0;
     if (!cf_png) cf_png = RegisterClipboardFormatW(L"PNG");
     if (!cf_png) return;
@@ -3039,6 +3111,11 @@ opened_enc:
         pl = dec_buf + 16;
     } else if (InterlockedCompareExchange(&g_vw.e2ee_on, 0, 0) != 0) {
         vw_set_status("Rejected unencrypted packet after E2EE started");
+        if (IsWindow(g_vw.hwnd)) PostMessageW(g_vw.hwnd, WM_BD_STATUS, 0, 0);
+        vw_close_http_handles();
+        return;
+    } else if (kind != BD_KIND_AUTH_CHALLENGE && kind != BD_KIND_AUTH_OK && kind != BD_KIND_AUTH_REJECT) {
+        vw_set_status("Rejected unencrypted packet before E2EE");
         if (IsWindow(g_vw.hwnd)) PostMessageW(g_vw.hwnd, WM_BD_STATUS, 0, 0);
         vw_close_http_handles();
         return;
@@ -3249,8 +3326,7 @@ static DWORD WINAPI vw_ws_thread(LPVOID param) {
             }
             WinHttpSetOption(hReq, WINHTTP_OPTION_UPGRADE_TO_WEB_SOCKET, NULL, 0);
             last_http = 0;
-            if (WinHttpSendRequest(hReq, WINHTTP_NO_ADDITIONAL_HEADERS, 0, NULL, 0, 0, 0) &&
-                WinHttpReceiveResponse(hReq, NULL)) {
+            if (WinHttpSendRequest(hReq, WINHTTP_NO_ADDITIONAL_HEADERS, 0, NULL, 0, 0, 0)) {
                 if (is_lan_tls) {
                     char terr[256] = {0};
                     if (!vw_tofu_check_cert(hReq, g_vw.tgt.host, g_vw.tgt.port, terr, sizeof(terr))) {
@@ -3261,14 +3337,18 @@ static DWORD WINAPI vw_ws_thread(LPVOID param) {
                         goto attempt_done;
                     }
                 }
-                DWORD sc = 0, sc_sz = sizeof(sc);
-                if (WinHttpQueryHeaders(hReq, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-                                        WINHTTP_HEADER_NAME_BY_INDEX, &sc, &sc_sz, WINHTTP_NO_HEADER_INDEX)) {
-                    last_http = sc;
-                }
-                if (sc == 101) {
-                    hWs = WinHttpWebSocketCompleteUpgrade(hReq, 0);
-                    if (!hWs) last_err = GetLastError();
+                if (WinHttpReceiveResponse(hReq, NULL)) {
+                    DWORD sc = 0, sc_sz = sizeof(sc);
+                    if (WinHttpQueryHeaders(hReq, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                                            WINHTTP_HEADER_NAME_BY_INDEX, &sc, &sc_sz, WINHTTP_NO_HEADER_INDEX)) {
+                        last_http = sc;
+                    }
+                    if (sc == 101) {
+                        hWs = WinHttpWebSocketCompleteUpgrade(hReq, 0);
+                        if (!hWs) last_err = GetLastError();
+                    }
+                } else {
+                    last_err = GetLastError();
                 }
             } else {
                 last_err = GetLastError();

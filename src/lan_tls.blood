@@ -8,6 +8,12 @@ priv const TLS_RECORD_CHUNK: u64 = 16_384
 priv const MAX_TLS_RX_RAW: u64 = 32_768
 priv const MAX_TLS_HANDLED_RECORDS: u32 = 8
 
+priv fn tls_rx_want(cur_len: u64, max_step: u64) -> u64 {
+    if cur_len >= MAX_TLS_RX_RAW { return 0 }
+    let rem = MAX_TLS_RX_RAW - cur_len
+    if rem > max_step { max_step } else { rem }
+}
+
 priv fn der_push_len(mut out: std.bytes.Bytes, n: u64) -> bool {
     if n >= 65_536 { return false }
     if n < 128 {
@@ -502,8 +508,14 @@ pub fn Conn.accept_with_tls(
                     std.sys.Net.close_quiet(move fd)
                     return .None
                 }
+                let want = tls_rx_want(rx_raw.len(), 4096)
+                if want == 0 {
+                    let _ = next_hs.abort()
+                    std.sys.Net.close_quiet(move fd)
+                    return .None
+                }
                 tmp.clear()
-                let more = std.sys.Net.recv_upto(fd, mut tmp, 4096) catch {
+                let more = std.sys.Net.recv_upto(fd, mut tmp, want) catch {
                     std.sys.IoError { .. } => 0
                 }
                 if more == 0 {
@@ -616,8 +628,13 @@ pub fn Conn.recv_upto(
         }
 
         // Read more encrypted bytes from the TCP socket (propagates WouldBlock when non-blocking, zero alloc).
+        let want = tls_rx_want(c.rx_raw.len(), 16_384)
+        if want == 0 {
+            mark_conn_failed(mut c)
+            return 0
+        }
         c.rx_tmp.clear()
-        let got = std.sys.Net.recv_upto(c.fd, mut c.rx_tmp, 16_384)?
+        let got = std.sys.Net.recv_upto(c.fd, mut c.rx_tmp, want)?
         if got == 0 {
             mark_conn_failed(mut c)
             return 0
@@ -828,19 +845,27 @@ priv fn step_tls_stage(
         std.sys.Net.close_quiet(move fd)
         return .Closed
     }
-    scratch.clear()
-    match try std.sys.Net.recv_upto(fd, mut scratch, 4096) {
-        .Ok(0) => {
-            let _ = hs.abort()
-            std.sys.Net.close_quiet(move fd)
-            return .Closed
-        }
-        .Ok(_) => { rx_raw.push_bytes(scratch.view_of()) }
-        .Err(err) => {
-            if !(err.kind is .WouldBlock) {
+    if rx_raw.len() > MAX_TLS_RX_RAW {
+        let _ = hs.abort()
+        std.sys.Net.close_quiet(move fd)
+        return .Closed
+    }
+    let want = tls_rx_want(rx_raw.len(), 4096)
+    if want > 0 {
+        scratch.clear()
+        match try std.sys.Net.recv_upto(fd, mut scratch, want) {
+            .Ok(0) => {
                 let _ = hs.abort()
                 std.sys.Net.close_quiet(move fd)
                 return .Closed
+            }
+            .Ok(_) => { rx_raw.push_bytes(scratch.view_of()) }
+            .Err(err) => {
+                if !(err.kind is .WouldBlock) {
+                    let _ = hs.abort()
+                    std.sys.Net.close_quiet(move fd)
+                    return .Closed
+                }
             }
         }
     }
@@ -870,7 +895,7 @@ priv fn step_tls_stage(
             step_http_stage(move tls_conn, std.bytes.Bytes.with_capacity(4096), deadline_ns, mut scratch)
         }
         .Ok(.NeedMore { hs: next_hs }) => {
-            if !flush_nonblocking_tx(fd, mut tx_raw) {
+            if rx_raw.len() >= MAX_TLS_RX_RAW || !flush_nonblocking_tx(fd, mut tx_raw) {
                 let _ = next_hs.abort()
                 std.sys.Net.close_quiet(move fd)
                 return .Closed

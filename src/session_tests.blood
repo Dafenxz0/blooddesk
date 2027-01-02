@@ -173,15 +173,18 @@ test "security: lockout blocks valid auth after 3 invalid attempts" {
 
 test "rendezvous directory registration lookup relay and ttl eviction" {
     let dir = RendezvousDirectory.new()
-    assert dir.register(482_917_304, "192.168.1.10", 21118, "abcdef01", 1_000)
+    assert dir.register(482_917_304, "192.168.1.10", 21118, "abcdef01", 1_000, 1_000)
     assert dir.active_count() == 1
+    // Reject stale or replayed registration timestamps.
+    assert !dir.register(482_917_304, "192.168.1.10", 21118, "abcdef01", 1_500, 1_000)
+    assert !dir.register(482_917_304, "192.168.1.10", 21118, "abcdef01", 1_500, 999)
 
     // Reject oversized peer fields (> 256 bytes).
     let long_s = std.bytes.Bytes.with_capacity(257)
     for _ in 0..257 { long_s.push_byte('a') }
     let too_long = long_s.to_str()?
-    assert !dir.register(100_000_001, too_long, 21118, "ab", 1_000)
-    assert !dir.register(100_000_001, "10.0.0.1", 21118, too_long, 1_000)
+    assert !dir.register(100_000_001, too_long, 21118, "ab", 1_000, 1_000)
+    assert !dir.register(100_000_001, "10.0.0.1", 21118, too_long, 1_000, 1_000)
 
     let found = dir.lookup(482_917_304, 10_000)
     assert found is .Some(_)

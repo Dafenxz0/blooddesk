@@ -432,10 +432,19 @@ pub fn extract_password_salt(stored_spec: str) -> str {
     out.to_str() ?? ""
 }
 
-/// Extracts the 64-char hex derived key/digest from `pbkdf2-v1:...` or legacy `salt_hex:sha256_hex`.
+priv fn lowercase_ascii_bytes(src: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(src.len())
+    for i in 0..src.len() {
+        let c = src.byte(i)
+        out.push_byte(if c >= 'A' && c <= 'Z' { c + 32 } else { c })
+    }
+    out.to_str() ?? ""
+}
+
+/// Extracts the 64-char lowercase hex derived key/digest from `pbkdf2-v1:...` or legacy `salt_hex:sha256_hex`.
 pub fn extract_password_hash(stored_spec: str) -> str {
     if parse_pbkdf2_spec(stored_spec) is .Some((_, _, dk_hex)) {
-        return dk_hex
+        return lowercase_ascii_bytes(dk_hex)
     }
     let colon = match password_spec_colon(stored_spec) {
         .Some(c) => c
@@ -443,14 +452,17 @@ pub fn extract_password_hash(stored_spec: str) -> str {
     }
     let start = colon + 1
     let out = std.bytes.Bytes.with_capacity(64)
-    for i in start..stored_spec.len() { out.push_byte(stored_spec.byte(i)) }
+    for i in start..stored_spec.len() {
+        let c = stored_spec.byte(i)
+        out.push_byte(if c >= 'A' && c <= 'Z' { c + 32 } else { c })
+    }
     out.to_str() ?? ""
 }
 
 /// Computes the hex password hash matching a server-advertised `AuthChallenge` salt spec.
 /// `"<salt_hex>$<iter>"` uses PBKDF2-HMAC-SHA256; plain `"<salt_hex>"` uses legacy BDK-PASS-V1 SHA-256.
 pub fn hash_password_for_salt_spec(salt_spec: str, password: str) -> str {
-    if salt_spec.is_empty() { return "" }
+    if salt_spec.is_empty() || salt_spec.len() > 255 { return "" }
     match try salt_spec.find("$") {
         .Ok(pos) => {
             if pos == 0 || !is_hex_range(salt_spec, 0, pos) { return "" }
@@ -603,6 +615,6 @@ pub fn AesGcmChannel.open_udp(
         ch.udp_rx_mask = if shift >= 64 { 1 } else { (ch.udp_rx_mask << shift) | 1 }
         ch.udp_rx_max = seq
     } else {
-        ch.udp_rx_mask = ch.udp_rx_mask | (1 << (ch.udp_rx_max - seq))
+        ch.udp_rx_mask = ch.udp_rx_mask | (1u64 << (ch.udp_rx_max - seq))
     }
 }

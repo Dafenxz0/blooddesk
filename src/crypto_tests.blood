@@ -252,3 +252,14 @@ test "e2ee v2 x25519 challenge-response and aes-256-gcm channel with anti-replay
     let dup = try host_ch.open_udp(2, uaad.view_of(), u2.view_of(), mut opened)
     assert dup is .Err(.ReplayDetected { .. })
 }
+
+test "extract_password_hash lowercases uppercase hex and hash_password_for_salt_spec bounds length" {
+    let salt = "0123456789abcdef0123456789abcdef"
+    let upper = "0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF"
+    let lower = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    assert extract_password_hash("pbkdf2-v1:$salt:100000:$upper") == lower
+    assert extract_password_hash("$salt:$upper") == lower
+    let over = std.bytes.Bytes.with_capacity(256)
+    for _ in 0..256 { over.push_byte('a') }
+    assert hash_password_for_salt_spec(over.to_str()?, "pw").is_empty()
+}

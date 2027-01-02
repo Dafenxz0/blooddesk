@@ -52,6 +52,9 @@ test "rendezvous handler register lookup relay and ping end-to-end" {
     let k1 = handle_rendezvous_message(mut dir, hdr_reg, reg_bytes.view_of(), 1000, 0, mut reply)?
     assert k1 is .HelloAck
 
+    // Replayed or stale signed RendezvousRegister (ts_ns <= last_reg_ts_ns) must be rejected with AuthReject.
+    assert handle_rendezvous_message(mut dir, hdr_reg, reg_bytes.view_of(), 1001, 0, mut reply)? is .AuthReject
+
     // Tampered signature must be rejected with AuthReject.
     let bad_bytes = std.bytes.Bytes.with_capacity(reg_bytes.len())
     bad_bytes.push_bytes(reg_bytes.view_of())
@@ -499,6 +502,14 @@ test "RendezvousPunch echo, loss-aware bitrate adaptation, and shell target pars
     assert resolve_shell_target(code, "") is .Some(("192.168.1.42:21118", "482917"))
     assert resolve_shell_target("HTTPS://10.0.0.5:22222/", "123456") is .Some(("10.0.0.5:22222", "123456"))
     assert resolve_shell_target("10.0.0.5", "654321") is .Some(("10.0.0.5:21118", "654321"))
+    assert resolve_shell_target("[::1]", "123456") is .Some(("[::1]:21118", "123456"))
+    assert resolve_shell_target("[::1]:9000", "123456") is .Some(("[::1]:9000", "123456"))
+}
+
+test "adapt_h264_bitrate widens arithmetic to u64 and never overflows large u32 values" {
+    assert adapt_h264_bitrate(0xffff_ff00, 10, 1_000_000, 0xffff_fffe) == 0xffff_fffe
+    assert adapt_h264_bitrate(0xffff_ff00, 60, 1_000_000, 0xffff_fffe) == 3_221_225_280
+    assert adapt_h264_bitrate_with_loss(0xffff_ff00, 0, 80, 1_000_000, 0xffff_fffe) == 3_221_225_280
 }
 
 test "format_auth_mode accurately reports view-only, full control, and restrictions (#160)" {

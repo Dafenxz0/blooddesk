@@ -155,7 +155,7 @@ pub fn build_ws_upgrade_response(client_key: str) -> str {
 /// Builds a compact hardened HTTP/1.1 response with strict security headers.
 pub fn build_http_response(status: str, content_type: str, body: str) -> str {
     let blen = body.len()
-    "HTTP/1.1 $status\r\nContent-Type: $content_type\r\nContent-Length: $blen\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\nContent-Security-Policy: default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'\r\nConnection: close\r\n\r\n$body"
+    "HTTP/1.1 $status\r\nContent-Type: $content_type\r\nContent-Length: $blen\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\nContent-Security-Policy: default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self' ws: wss:; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'\r\nConnection: close\r\n\r\n$body"
 }
 
 priv fn html_escape(s: str) -> str {
@@ -195,8 +195,12 @@ priv fn is_ascii_alpha(c: u8) -> bool {
     (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
 }
 
+priv fn is_html_ws(c: u8) -> bool {
+    c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == 0x0c
+}
+
 priv fn is_tag_delim(c: u8) -> bool {
-    c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '/' || c == '>'
+    is_html_ws(c) || c == '/' || c == '>'
 }
 
 priv fn match_ci_at(s: str, at: u64, lit_lower: str) -> bool {
@@ -248,12 +252,12 @@ pub fn is_safe_qr_svg(svg: str) -> bool {
             return false
         }
         if ascii_lower(c) == 'o' && i + 2 < n && ascii_lower(svg.byte(i + 1)) == 'n' {
-            if i > 0 && (svg.byte(i - 1) == ' ' || svg.byte(i - 1) == '\t' || svg.byte(i - 1) == '\n' || svg.byte(i - 1) == '\r' || svg.byte(i - 1) == '/' || svg.byte(i - 1) == '"' || svg.byte(i - 1) == '\'') {
+            if i > 0 && (is_html_ws(svg.byte(i - 1)) || svg.byte(i - 1) == '/' || svg.byte(i - 1) == '"' || svg.byte(i - 1) == '\'') {
                 let k = i + 2
                 while k < n && (is_ascii_alpha(svg.byte(k)) || svg.byte(k) == '-') {
                     k += 1
                 }
-                while k < n && (svg.byte(k) == ' ' || svg.byte(k) == '\t' || svg.byte(k) == '\n' || svg.byte(k) == '\r') {
+                while k < n && is_html_ws(svg.byte(k)) {
                     k += 1
                 }
                 if k < n && svg.byte(k) == '=' { return false }
@@ -1112,10 +1116,20 @@ pub fn viewer_html(
     e2eeTxQueue.length = 0;
     if (e2eeBadge) e2eeBadge.style.display = 'none';
   }
+  function clearClipImg() {
+    if (lastClipImgUrl) { URL.revokeObjectURL(lastClipImgUrl); lastClipImgUrl = ''; }
+    if (clipImgPrev) clipImgPrev.removeAttribute('src');
+    if (clipImgDl) clipImgDl.removeAttribute('href');
+    if (clipImgWrap) clipImgWrap.style.display = 'none';
+  }
+  window.addEventListener('beforeunload', clearClipImg);
   async function sendChallengeAuth() {
+    if (e2eeActive || e2eePending || connState !== 'auth') return;
     if (!challengeNonce || !challengeHostPk || !ws || ws.readyState !== 1) return;
     const mySeq = ++authSeq, sock = ws;
-    const secStr = pinInput.value.trim();
+    const rawSec = pinInput.value;
+    const trimmedSec = rawSec.trim();
+    const secStr = /^\\d{6}$/.test(trimmedSec) ? trimmedSec : rawSec;
     const te = textEnc;
     const cliSk = crypto.getRandomValues(new Uint8Array(32));
     const cliPk = x25519(cliSk, X25519_BASE);
@@ -1126,15 +1140,28 @@ pub fn viewer_html(
       let pwHex = '';
       if (dol > 0) {
         const saltHex = challengeSalt.slice(0, dol);
-        const iter = Math.max(1, Math.min(5000000, parseInt(challengeSalt.slice(dol + 1), 10) || 100000));
+        const iterStr = challengeSalt.slice(dol + 1);
+        if (!/^\\d+$/.test(iterStr)) {
+          authRejected = true; wasAuthed = false;
+          errEl.textContent = T().connFailed; dot.classList.add('err');
+          try { sock.close(); } catch {}
+          return;
+        }
+        const iter = Number(iterStr);
+        if (!Number.isSafeInteger(iter) || iter < 10000 || iter > 1000000) {
+          authRejected = true; wasAuthed = false;
+          errEl.textContent = T().connFailed; dot.classList.add('err');
+          try { sock.close(); } catch {}
+          return;
+        }
         pwHex = bytesHex(await pbkdf2HmacSha256(te.encode(secStr), te.encode('BDK-PASS-V2:' + saltHex), iter));
       } else {
         pwHex = bytesHex(sha256Bytes(te.encode('BDK-PASS-V1:' + challengeSalt + ':' + secStr)));
       }
-      if (mySeq !== authSeq || ws !== sock || sock.readyState !== 1) return;
+      if (mySeq !== authSeq || ws !== sock || sock.readyState !== 1 || e2eeActive || e2eePending || connState !== 'auth') return;
       passP = authProofBytesV4(challengeNonce, challengeHostPk, cliPk, te.encode(pwHex));
     }
-    if (mySeq !== authSeq || ws !== sock || sock.readyState !== 1) return;
+    if (mySeq !== authSeq || ws !== sock || sock.readyState !== 1 || e2eeActive || e2eePending || connState !== 'auth') return;
     e2eeCliSk = cliSk; e2eeCliPk = cliPk; e2eePinProof = pinP; e2eePwProof = passP;
     const pl = new Uint8Array(96);
     pl.set(cliPk, 0); pl.set(pinP, 32); pl.set(passP, 64);
@@ -1614,6 +1641,10 @@ pub fn viewer_html(
   }
 
   let vdec = null, vdecW = 0, vdecH = 0, vdecTs = 0, vdecNeedKey = true, vdecErrCount = 0;
+  function resetVdec() {
+    if (vdec && vdec.state !== 'closed') { try { vdec.close(); } catch {} }
+    vdec = null; vdecW = 0; vdecH = 0; vdecTs = 0; vdecNeedKey = true; vdecErrCount = 0;
+  }
   function decodeH264Frame(dv, off, len) {
     if (len < 10) return;
     const w = dv.getUint16(off, true), h = dv.getUint16(off + 2, true);
@@ -1710,6 +1741,10 @@ pub fn viewer_html(
   }
   function sendPacketEncrypted(sock, kind, flags, plCopy) {
     if (!sock || sock.readyState !== 1 || !e2eeKeyPair) return;
+    if (e2eeTxSeq > 0xffffffff) {
+      try { sock.close(); } catch {}
+      return;
+    }
     const seq = e2eeTxSeq++;
     const kp = e2eeKeyPair;
     e2eeTxChain = e2eeTxChain.then(async () => {
@@ -1728,7 +1763,21 @@ pub fn viewer_html(
   function sendPacketFlags(kind, flags, pl) {
     if (!ws || ws.readyState !== 1) return;
     if (e2eeActive) { sendPacketEncrypted(ws, kind, flags, new Uint8Array(pl)); return; }
-    if (e2eePending) { if (e2eeTxQueue.length < 64) e2eeTxQueue.push([kind, flags, new Uint8Array(pl)]); return; }
+    if (e2eePending) {
+      const copy = new Uint8Array(pl);
+      if (kind === 20) {
+        for (let i = e2eeTxQueue.length - 1; i >= 0; i--) {
+          if (e2eeTxQueue[i][0] === 20) { e2eeTxQueue[i] = [kind, flags, copy]; return; }
+        }
+        if (e2eeTxQueue.length >= 64) return;
+      } else if (e2eeTxQueue.length >= 64) {
+        const mvIdx = e2eeTxQueue.findIndex((item) => item[0] === 20);
+        if (mvIdx >= 0) e2eeTxQueue.splice(mvIdx, 1);
+        else if (e2eeTxQueue.length >= 128) return;
+      }
+      e2eeTxQueue.push([kind, flags, copy]);
+      return;
+    }
     ws.send(buildRawBdk(kind, flags, 0, pl));
   }
   function sendPacket(kind, pl) { sendPacketFlags(kind, 0, pl); }
@@ -1781,6 +1830,8 @@ pub fn viewer_html(
     if (pc) { try { pc.close(); } catch {} pc = null; }
     rtcActive = false;
     rtcPrevBytes = 0;
+    rtcVideo.onloadeddata = null;
+    rtcVideo.onplaying = null;
     rtcVideo.srcObject = null;
     rtcVideo.style.display = 'none';
     canvas.style.display = '';
@@ -1878,6 +1929,7 @@ pub fn viewer_html(
     connectBtn.disabled = true;
     connectBtn.textContent = T().connecting;
     resetE2ee();
+    resetVdec();
     challengeNonce = null; challengeHostPk = null; challengeSalt = ''; frameQueue.length = 0;
     const proto = location.protocol === 'https:' ? 'wss://' : 'ws://';
     const sock = new WebSocket(proto + location.host + '/ws');
@@ -1949,6 +2001,7 @@ pub fn viewer_html(
           frameBuf = plain.buffer; frameOff = plain.byteOffset + 16;
         }
         if (kind === 3 && plen >= 65) {
+          if (e2eeActive || e2eePending || connState !== 'auth') return;
           challengeNonce = new Uint8Array(frameBuf.slice(frameOff, frameOff + 32));
           challengeHostPk = new Uint8Array(frameBuf.slice(frameOff + 32, frameOff + 64));
           const slen = dv.getUint8(16 + 64);
@@ -2071,6 +2124,8 @@ pub fn viewer_html(
       const prevState = connState;
       const shouldReconnect = wasAuthed && !userDisconnect && !authRejected && prevState !== 'manual_close';
       resetE2ee();
+      resetVdec();
+      clearClipImg();
       connState = 'idle';
       staleNotified = false;
       ws = null;
@@ -2124,6 +2179,7 @@ pub fn viewer_html(
   }
 
   function manualConnect() {
+    if (connectBtn.disabled) return;
     userDisconnect = false;
     reconnectDelay = 1000;
     initRetryLeft = (location.protocol === 'https:') ? 2 : 0;
@@ -2131,7 +2187,7 @@ pub fn viewer_html(
     connect();
   }
   document.getElementById('connectBtn').onclick = manualConnect;
-  pinInput.onkeydown = (e) => { if (e.key === 'Enter') manualConnect(); };
+  pinInput.onkeydown = (e) => { if (e.key === 'Enter' && !connectBtn.disabled) manualConnect(); };
   const rawHash = location.hash.replace(/^#/, '');
   const urlPin = new URLSearchParams(rawHash).get('pin') || (/^[0-9]{4,9}$/.test(rawHash) ? rawHash : '');
   if (urlPin) {
@@ -2341,14 +2397,18 @@ pub fn viewer_html(
     sendKey(vk, false);
   });
   async function imageItemToPng(file) {
-    if (!file) return null;
+    if (!file || file.size > MAX_CLIP_IMAGE_BYTES) return null;
     if (file.type === 'image/png') {
       const u8 = new Uint8Array(await file.arrayBuffer());
-      return (u8.length <= MAX_CLIP_IMAGE_BYTES && isPngBytes(u8)) ? u8 : null;
+      if (u8.length > MAX_CLIP_IMAGE_BYTES || !isPngBytes(u8) || u8.length < 24) return null;
+      const pdv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
+      const pw = pdv.getUint32(16, false), ph = pdv.getUint32(20, false);
+      return (pw > 0 && ph > 0 && pw <= 8192 && ph <= 8192) ? u8 : null;
     }
     if (typeof createImageBitmap !== 'function') return null;
     const bmp = await createImageBitmap(file);
     try {
+      if (bmp.width <= 0 || bmp.height <= 0 || bmp.width > 8192 || bmp.height > 8192) return null;
       const c = document.createElement('canvas');
       c.width = bmp.width; c.height = bmp.height;
       c.getContext('2d').drawImage(bmp, 0, 0);
@@ -2372,14 +2432,18 @@ pub fn viewer_html(
     if (imgItem) {
       e.preventDefault();
       const f = imgItem.getAsFile();
+      const sock = ws;
       imageItemToPng(f).then((png) => {
-        if (png && ws && ws.readyState === 1) {
+        if (ws !== sock || !sock || sock.readyState !== 1 || connState !== 'live' || !allowControl || hostLimits.view_only || hostLimits.no_clipboard || hostLimits.no_keyboard) return;
+        if (png) {
           sendPacket(39, png);
           sendCtrlV();
         } else if (f) {
-          showToast('Image too large (max 4 MB)');
+          showToast(f.size > MAX_CLIP_IMAGE_BYTES ? 'Image too large (max 4 MB)' : 'Image paste failed');
         }
-      }).catch(() => {});
+      }).catch(() => {
+        if (ws === sock && sock && sock.readyState === 1 && connState === 'live') showToast('Image paste failed');
+      });
       return;
     }
     const txt = e.clipboardData ? e.clipboardData.getData('text/plain') : '';

@@ -275,6 +275,21 @@ int32_t bd_audio_read_adpcm(uint8_t *out, size_t out_cap) {
                     pcm24[pcm_n++] = s16;
                 }
             }
+        } else if ((flags & AUDCLNT_BUFFERFLAGS_SILENT) && frames > 0) {
+            // Feed silence into the resampler so no stale FIR tail pops on resume.
+            for (uint32_t si = 0; si < frames; si++) {
+                float low[8];
+                size_t low_n = rs_push(0.0f, low, 8u);
+                for (size_t k = 0; k < low_n && pcm_n < 2048u; k++) {
+                    float v = low[k];
+                    if (!(v >= -1.0f && v <= 1.0f)) v = 0.0f;
+                    if (v > 0.999f) v = 0.999f;
+                    if (v < -0.999f) v = -0.999f;
+                    int16_t s16 = (int16_t)(v * 32767.0f);
+                    if (s16 > 40 || s16 < -40) non_silent = 1;
+                    pcm24[pcm_n++] = s16;
+                }
+            }
         }
         IAudioCaptureClient_ReleaseBuffer(g_cap, frames);
         if (pcm_n >= 960u) break; // ~40 ms max per packet

@@ -240,6 +240,12 @@ static int is_valid_download_name(const char *nm, size_t nlen) {
     return !is_part_name(nm, nlen);
 }
 
+static int posix_ensure_real_dir(const char *path) {
+    mkdir(path, 0755);
+    struct stat st;
+    return lstat(path, &st) == 0 && S_ISDIR(st.st_mode);
+}
+
 static int sanitize_posix_download(const uint8_t *name, size_t name_len, char *full, size_t full_cap) {
     if (!name || name_len == 0 || !full || full_cap < 64u) return 0;
     const char *home = getenv("HOME");
@@ -250,10 +256,10 @@ static int sanitize_posix_download(const uint8_t *name, size_t name_len, char *f
     char dl[384], dir[448];
     int n1 = snprintf(dl, sizeof(dl), "%s/Downloads", home);
     if (n1 <= 0 || (size_t)n1 >= sizeof(dl)) return 0;
-    mkdir(dl, 0755);
+    if (!posix_ensure_real_dir(dl)) return 0;
     int n2 = snprintf(dir, sizeof(dir), "%s/BloodDesk", dl);
     if (n2 <= 0 || (size_t)n2 >= sizeof(dir)) return 0;
-    mkdir(dir, 0755);
+    if (!posix_ensure_real_dir(dir)) return 0;
     int nw = snprintf(full, full_cap, "%s/%s", dir, clean);
     return (nw > 0 && (size_t)nw < full_cap);
 }
@@ -693,7 +699,13 @@ void bd_audio_stop(void) {
 
 static int bd_audio_spawn(char *const argv[]) {
     int pfd[2];
+#if defined(__linux__)
+    if (pipe2(pfd, O_CLOEXEC) != 0) return -1;
+#else
     if (pipe(pfd) != 0) return -1;
+    (void)fcntl(pfd[0], F_SETFD, FD_CLOEXEC);
+    (void)fcntl(pfd[1], F_SETFD, FD_CLOEXEC);
+#endif
     pid_t pid = fork();
     if (pid < 0) { close(pfd[0]); close(pfd[1]); return -1; }
     if (pid == 0) {
@@ -1330,6 +1342,7 @@ int32_t bd_win_capture_rgba(uint8_t *dst, size_t dst_cap, uint32_t *out_w, uint3
     if (!ensure_x11()) return -1;
     int w = 0, h = 0;
     if (!x11_root_size(&w, &h) || w <= 0 || h <= 0) return -2;
+    if ((size_t)w > (size_t)INT32_MAX / 4u || (size_t)h > (size_t)INT32_MAX / ((size_t)w * 4u)) return -2;
     size_t need = (size_t)w * (size_t)h * 4u;
     if (out_w) *out_w = (uint32_t)w;
     if (out_h) *out_h = (uint32_t)h;
@@ -1658,32 +1671,106 @@ uint32_t bd_win_clipboard_seq(void) {
     return g_clip_seq;
 }
 
-static int clip_targets_private_or_err(const char *cmd) {
-    FILE *tp = popen(cmd, "r");
-    if (!tp) return 1; // fail closed
-    char buf[8192];
-    size_t used = 0;
-    while (used + 1u < sizeof(buf)) {
-        size_t r = fread(buf + used, 1, sizeof(buf) - 1u - used, tp);
-        if (r == 0) break;
-        used += r;
+static pthread_once_t g_sigpipe_once = PTHREAD_ONCE_INIT;
+static void posix_sigpipe_init(void) {
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = SIG_IGN;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = SA_RESTART;
+    sigaction(SIGPIPE, &sa, NULL);
+}
+static void posix_ignore_sigpipe(void) {
+    pthread_once(&g_sigpipe_once, posix_sigpipe_init);
+}
+
+// Runs argv with stdout redirected to a pipe; returns bytes read, 0 if empty/oversized, -1 on exec/error/timeout.
+static int32_t posix_clip_exec_read(char *const argv[], uint8_t *dst, size_t dst_cap, size_t max_bytes, int check_oversize) {
+    int pfd[2];
+    if (pipe(pfd) != 0) return -1;
+    pid_t pid = fork();
+    if (pid < 0) { close(pfd[0]); close(pfd[1]); return -1; }
+    if (pid == 0) {
+        dup2(pfd[1], STDOUT_FILENO);
+        int dn = open("/dev/null", O_WRONLY);
+        if (dn >= 0) { dup2(dn, STDERR_FILENO); close(dn); }
+        close(pfd[0]); close(pfd[1]);
+        execvp(argv[0], argv);
+        _exit(127);
     }
-    buf[used] = '\0';
-    int rc = pclose(tp);
-    if (rc != 0) return 1; // fail closed when target listing fails
-    return strcasestr(buf, "passwordManagerHint") != NULL;
+    close(pfd[1]);
+    int fl = fcntl(pfd[0], F_GETFL, 0);
+    if (fl >= 0) (void)fcntl(pfd[0], F_SETFL, fl | O_NONBLOCK);
+    struct timespec now, dl;
+    clock_gettime(CLOCK_MONOTONIC, &dl);
+    dl.tv_sec += 1;
+    size_t got = 0;
+    int overflow = 0, timed_out = 0;
+    uint8_t sink[4096];
+    for (;;) {
+        ssize_t r;
+        if (got < max_bytes && got < dst_cap) {
+            size_t want = dst_cap - got;
+            if (want > max_bytes - got) want = max_bytes - got;
+            r = read(pfd[0], dst + got, want);
+            if (r > 0) { got += (size_t)r; continue; }
+        } else if (check_oversize) {
+            r = read(pfd[0], sink, sizeof(sink));
+            if (r > 0) { overflow = 1; break; }
+        } else {
+            break;
+        }
+        if (r < 0 && errno == EINTR) continue;
+        if (r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            clock_gettime(CLOCK_MONOTONIC, &now);
+            long rem_ms = (long)(dl.tv_sec - now.tv_sec) * 1000L + (dl.tv_nsec - now.tv_nsec) / 1000000L;
+            if (rem_ms <= 0) { timed_out = 1; break; }
+            struct pollfd pf = { pfd[0], POLLIN, 0 };
+            int pr = poll(&pf, 1, (int)rem_ms);
+            if (pr < 0 && errno == EINTR) continue;
+            if (pr <= 0) { timed_out = 1; break; }
+            continue;
+        }
+        break;
+    }
+    close(pfd[0]);
+    int st = 0;
+    if (overflow || timed_out) {
+        kill(pid, SIGTERM);
+        int reaped = 0;
+        for (int i = 0; i < 10; i++) {
+            pid_t wr = waitpid(pid, &st, WNOHANG);
+            if (wr == pid || (wr < 0 && errno != EINTR)) { reaped = 1; break; }
+            usleep(10000u);
+        }
+        if (!reaped) {
+            kill(pid, SIGKILL);
+            while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+        }
+        return overflow ? 0 : -1;
+    }
+    while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+    if (!WIFEXITED(st) || WEXITSTATUS(st) != 0) return -1;
+    return got <= (size_t)INT32_MAX ? (int32_t)got : 0;
+}
+
+static int clip_targets_private_or_err(int is_wl) {
+    uint8_t buf[8192];
+    char *const list_wl[] = { (char *)"wl-paste", (char *)"--list-types", NULL };
+    char *const list_x11[] = { (char *)"xclip", (char *)"-o", (char *)"-selection", (char *)"clipboard", (char *)"-t", (char *)"TARGETS", NULL };
+    int32_t tn = posix_clip_exec_read(is_wl ? list_wl : list_x11, buf, sizeof(buf) - 1u, sizeof(buf) - 1u, 0);
+    if (tn < 0) return 1; // fail closed when target listing fails or times out
+    buf[tn] = '\0';
+    return strcasestr((const char *)buf, "passwordManagerHint") != NULL;
 }
 
 int32_t bd_win_clipboard_get(uint8_t *dst, size_t dst_cap) {
     if (!dst || dst_cap == 0) return -1;
     const char *wl = getenv("WAYLAND_DISPLAY");
+    int is_wl = (wl && wl[0]);
     // Never leak KeePassXC/Bitwarden entries marked with x-kde-passwordManagerHint; fail closed if target check fails.
-    if (wl && wl[0]) {
-        if (clip_targets_private_or_err("wl-paste --list-types 2>/dev/null")) return 0;
-    } else {
-        if (clip_targets_private_or_err("xclip -o -selection clipboard -t TARGETS 2>/dev/null")) return 0;
-    }
-    const char *cmd = (wl && wl[0])
+    if (clip_targets_private_or_err(is_wl)) return 0;
+    const char *cmd = is_wl
         ? "wl-paste --no-newline 2>/dev/null"
         : "xclip -o -selection clipboard 2>/dev/null";
     FILE *p = popen(cmd, "r");
@@ -1695,6 +1782,7 @@ int32_t bd_win_clipboard_get(uint8_t *dst, size_t dst_cap) {
 
 int32_t bd_win_clipboard_set(const uint8_t *src, size_t len) {
     if (!src) return -1;
+    posix_ignore_sigpipe();
     const char *wl = getenv("WAYLAND_DISPLAY");
     const char *cmd = (wl && wl[0])
         ? "wl-copy 2>/dev/null || xclip -i -selection clipboard 2>/dev/null"
@@ -1714,49 +1802,8 @@ static int posix_is_png_magic(const uint8_t *p, size_t n) {
     return p && n >= 8u && memcmp(p, magic, 8u) == 0;
 }
 
-// Runs argv with stdout redirected to a pipe; returns bytes read, 0 if empty/oversized, -1 on exec/error.
-static int32_t posix_clip_exec_read(char *const argv[], uint8_t *dst, size_t dst_cap, size_t max_bytes, int check_oversize) {
-    int pfd[2];
-    if (pipe(pfd) != 0) return -1;
-    pid_t pid = fork();
-    if (pid < 0) { close(pfd[0]); close(pfd[1]); return -1; }
-    if (pid == 0) {
-        dup2(pfd[1], STDOUT_FILENO);
-        int dn = open("/dev/null", O_WRONLY);
-        if (dn >= 0) { dup2(dn, STDERR_FILENO); close(dn); }
-        close(pfd[0]); close(pfd[1]);
-        execvp(argv[0], argv);
-        _exit(127);
-    }
-    close(pfd[1]);
-    size_t got = 0;
-    int overflow = 0;
-    uint8_t sink[4096];
-    for (;;) {
-        if (got < max_bytes && got < dst_cap) {
-            size_t want = dst_cap - got;
-            if (want > max_bytes - got) want = max_bytes - got;
-            ssize_t r = read(pfd[0], dst + got, want);
-            if (r > 0) { got += (size_t)r; continue; }
-            if (r < 0 && errno == EINTR) continue;
-            break;
-        }
-        if (check_oversize) {
-            ssize_t r = read(pfd[0], sink, sizeof(sink));
-            if (r > 0) { overflow = 1; break; }
-            if (r < 0 && errno == EINTR) continue;
-        }
-        break;
-    }
-    close(pfd[0]);
-    if (overflow) kill(pid, SIGTERM);
-    int st = 0;
-    while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
-    if (overflow || !WIFEXITED(st) || WEXITSTATUS(st) != 0) return overflow ? 0 : -1;
-    return got <= (size_t)INT32_MAX ? (int32_t)got : 0;
-}
-
 static int32_t posix_clip_exec_write(char *const argv[], const uint8_t *src, size_t len) {
+    posix_ignore_sigpipe();
     int pfd[2];
     if (pipe(pfd) != 0) return -1;
     pid_t pid = fork();
@@ -1857,8 +1904,15 @@ static int      g_ff_is_hdr10      = 0;
 static uint64_t g_ff_last_start_ms = 0;
 static uint64_t g_ff_frames_sent   = 0;
 static uint64_t g_ff_frames_emitted = 0;
-static int      g_ff_used_vaapi    = 0;
-static int      g_ff_vaapi_failed  = 0;
+static int      g_ff_used_vaapi     = 0;
+static int      g_ff_vaapi_h264_failed = 0;
+static int      g_ff_vaapi_hevc_failed = 0;
+static int      g_ff_vaapi_hdr_failed  = 0;
+
+static int *ff_vaapi_failed_flag(int is_hevc, int is_hdr10) {
+    if (is_hevc) return is_hdr10 ? &g_ff_vaapi_hdr_failed : &g_ff_vaapi_hevc_failed;
+    return &g_ff_vaapi_h264_failed;
+}
 static uint8_t *g_ff_prev_buf      = NULL;
 static size_t   g_ff_prev_cap      = 0;
 static int      g_ff_prev_valid    = 0;
@@ -2140,7 +2194,7 @@ static int start_linux_video_pipe(int is_hevc, int is_hdr10, uint32_t w, uint32_
 
     uint32_t eff_fps = fps ? fps : 60u;
     uint32_t eff_br = (bitrate_bps >= 1000u) ? bitrate_bps : 4000000u;
-    int has_vaapi = (!g_ff_vaapi_failed) && (access("/dev/dri/renderD128", R_OK | W_OK) == 0);
+    int has_vaapi = (!*ff_vaapi_failed_flag(is_hevc, is_hdr10)) && (access("/dev/dri/renderD128", R_OK | W_OK) == 0);
     int in_p[2], out_p[2];
     if (pipe(in_p) != 0) return -2;
     if (pipe(out_p) != 0) { close(in_p[0]); close(in_p[1]); return -2; }
@@ -2379,7 +2433,7 @@ int32_t bd_h264_encode_rgba(
             int rhevc = g_ff_hevc, rhdr = g_ff_is_hdr10;
             ff_close_pipe();
             if (attempt == 0 && was_vaapi && was_emitted == 0u) {
-                g_ff_vaapi_failed = 1;
+                *ff_vaapi_failed_flag(rhevc, rhdr) = 1;
                 if (start_linux_video_pipe(rhevc, rhdr, rw, rh, rfps, rbr) == 0) {
                     emitted = 0u;
                     continue;
@@ -2561,6 +2615,7 @@ int32_t bd_udp_wol(const uint8_t *mac6, uint32_t bcast_ip_be, uint16_t port) {
 
 // ---- Ephemeral NIST P-256 ECDSA keypair + DER signing for BloodRTC DTLS 1.2 (runtime dlopen libcrypto) ----
 typedef void *(*fn_EC_KEY_new_by_curve_name)(int nid);
+typedef void (*fn_EC_KEY_free)(void *key);
 typedef int (*fn_EC_KEY_generate_key)(void *key);
 typedef const void *(*fn_EC_KEY_get0_group)(const void *key);
 typedef const void *(*fn_EC_KEY_get0_public_key)(const void *key);
@@ -2584,6 +2639,7 @@ int32_t bd_p256_init(uint8_t *out_pub65, size_t cap) {
     if (!lib) return -2;
 
     fn_EC_KEY_new_by_curve_name f_new = (fn_EC_KEY_new_by_curve_name)dlsym(lib, "EC_KEY_new_by_curve_name");
+    fn_EC_KEY_free f_free = (fn_EC_KEY_free)dlsym(lib, "EC_KEY_free");
     fn_EC_KEY_generate_key f_gen = (fn_EC_KEY_generate_key)dlsym(lib, "EC_KEY_generate_key");
     fn_EC_KEY_get0_group f_grp = (fn_EC_KEY_get0_group)dlsym(lib, "EC_KEY_get0_group");
     fn_EC_KEY_get0_public_key f_pub = (fn_EC_KEY_get0_public_key)dlsym(lib, "EC_KEY_get0_public_key");
@@ -2592,9 +2648,16 @@ int32_t bd_p256_init(uint8_t *out_pub65, size_t cap) {
     if (!f_new || !f_gen || !f_grp || !f_pub || !f_oct || !g_ecdsa_sign) return -3;
 
     void *ec = f_new(415); // NID_X9_62_prime256v1 (NIST P-256)
-    if (!ec || !f_gen(ec)) return -4;
+    if (!ec) return -4;
+    if (!f_gen(ec)) {
+        if (f_free) f_free(ec);
+        return -4;
+    }
     size_t n = f_oct(f_grp(ec), f_pub(ec), 4 /* POINT_CONVERSION_UNCOMPRESSED */, g_p256_pub, 65u, NULL);
-    if (n != 65u) return -5;
+    if (n != 65u) {
+        if (f_free) f_free(ec);
+        return -5;
+    }
     g_p256_ec = ec;
     g_p256_ready = 1;
     memcpy(out_pub65, g_p256_pub, 65u);

@@ -15,9 +15,9 @@ while [ "$#" -gt 0 ]; do
   case "$1" in
     --full) EDITION="full" ;;
     --cli) EDITION="cli" ;;
-    --version) shift; VERSION="${1:-}" ;;
-    --channel) shift; CHANNEL="${1:-}" ;;
-    --dir) shift; INSTALL_DIR="${1:-$INSTALL_DIR}" ;;
+    --version) [ "$#" -ge 2 ] || { echo "[blooddesk] --version requires a value." >&2; exit 2; }; shift; VERSION="$1" ;;
+    --channel) [ "$#" -ge 2 ] || { echo "[blooddesk] --channel requires a value." >&2; exit 2; }; shift; CHANNEL="$1" ;;
+    --dir) [ "$#" -ge 2 ] || { echo "[blooddesk] --dir requires a value." >&2; exit 2; }; shift; INSTALL_DIR="$1" ;;
     --uninstall) UNINSTALL=1 ;;
     -h|--help)
       echo "BloodDesk installer: curl -fsSL https://raw.githubusercontent.com/Dafenxz0/blooddesk/main/install.sh | sh"
@@ -110,7 +110,11 @@ if [ -n "$VERSION" ]; then
 elif [ "$CHANNEL" = "nightly" ]; then
   JSON_TMP="$(mktemp "${TMPDIR:-/tmp}/blooddesk-rel.XXXXXX")"
   fetch_https "$API_REPO/releases?per_page=1" "$JSON_TMP"
-  TAG="$(sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$JSON_TMP" | head -n 1)"
+  if command -v python3 >/dev/null 2>&1; then
+    TAG="$(python3 -c 'import json,sys; d=json.load(sys.stdin); print((d[0] if isinstance(d,list) and d else d).get("tag_name",""))' < "$JSON_TMP" 2>/dev/null || true)"
+  else
+    TAG="$(tr -d '\r\n' < "$JSON_TMP" | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)"
+  fi
   rm -f "$JSON_TMP"
   if ! printf '%s\n' "$TAG" | grep -Eq '^v?[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.]+)?$'; then
     echo "[blooddesk] Failed to resolve newest nightly release tag." >&2
@@ -141,7 +145,7 @@ if ! fetch_https "$SUMS_URL" "$SUMS_TMP"; then
   echo "[blooddesk] ERROR: failed to download SHA256SUMS — aborting install." >&2
   exit 1
 fi
-EXPECTED="$(awk -v target="$ASSET" '$2 == target || $2 == ("*" target) { print tolower($1); exit }' "$SUMS_TMP")"
+EXPECTED="$(awk -v target="$ASSET" '{ sub(/\r$/, ""); if ($2 == target || $2 == ("*" target)) { print tolower($1); exit } }' "$SUMS_TMP")"
 if ! printf '%s\n' "$EXPECTED" | grep -Eq '^[0-9a-f]{64}$'; then
   echo "[blooddesk] ERROR: no valid SHA-256 entry for '$ASSET' in SHA256SUMS — aborting install." >&2
   exit 1

@@ -52,11 +52,19 @@ test "NIST FIPS 197 AES-128 & AES-256 ECB and RFC 7714 SRTP-GCM KDF vectors" {
 }
 
 test "STUN Binding response includes valid XOR-MAPPED-ADDRESS, MESSAGE-INTEGRITY, and FINGERPRINT" {
-    let req = std.bytes.Bytes.with_capacity(20)
+    // Verify RFC 3174 SHA-1 "abc" test vector used by STUN MESSAGE-INTEGRITY HMAC-SHA1.
+    let sha1_abc = std.crypto.sha1(std.bytes.of_str("abc").view_of())
+    assert blooddesk.crypto.bytes_to_hex(sha1_abc) == "a9993e364706816aba3e25717850c26c9cd0d89d"
+
+    let req = std.bytes.Bytes.with_capacity(44)
     push_u16_be(mut req, 0x0001)
-    push_u16_be(mut req, 0)
+    push_u16_be(mut req, 24)
     push_u32_be(mut req, 0x2112a442)
     for i in 0..12 { req.push_byte((i + 1).to_u8()) }
+    let req_mi = std.crypto.hmac_sha1(std.bytes.of_str("testpassword12345678").view_of(), req.view_of())
+    push_u16_be(mut req, 0x0008)
+    push_u16_be(mut req, 20)
+    req.push_bytes(req_mi)
 
     let resp = std.bytes.Bytes.with_capacity(80)
     let ip_127: u32 = 0x0100007f // 127.0.0.1 in network byte order
@@ -139,6 +147,17 @@ test "RTCP TWCC feedback parser counts received and lost packets" {
     push_u16_be(mut trunc, 0x200a)
     let (tr_tot, tr_lost) = parse_twcc_feedback(trunc.view_of())
     assert tr_tot == 10 && tr_lost == 0
+
+    // run == 0 run-length chunk must terminate parsing immediately instead of looping.
+    let zero_run = std.bytes.Bytes.with_capacity(24)
+    zero_run.push_byte(0x8f); zero_run.push_byte(205); push_u16_be(mut zero_run, 5)
+    push_u32_be(mut zero_run, 1); push_u32_be(mut zero_run, 2)
+    push_u16_be(mut zero_run, 300)
+    push_u16_be(mut zero_run, 8)
+    zero_run.push_byte(0); zero_run.push_byte(0); zero_run.push_byte(1); zero_run.push_byte(3)
+    push_u16_be(mut zero_run, 0x2000)
+    let (zr_tot, zr_lost) = parse_twcc_feedback(zero_run.view_of())
+    assert zr_tot == 0 && zr_lost == 0
 }
 
 test "ephemeral P-256 X.509 DER certificate generates valid SHA-256 fingerprint" {
@@ -188,7 +207,7 @@ test "STUN validates declared length and USERNAME attribute" {
     for i in 0..12 { bad_len.push_byte(i.to_u8()) }
     let resp = std.bytes.Bytes.with_capacity(80)
     assert !build_stun_binding_response(bad_len.view_of(), 0x0100007f, 5000, "pwd", mut resp)
-    assert !stun_matches_ufrag(bad_len.view_of(), "abcd")
+    assert !stun_check_attrs(bad_len.view_of(), "abcd", "")
 
     // Missing USERNAME fails when local_ufrag is known; valid "<local_ufrag>:remote" passes.
     let req = std.bytes.Bytes.with_capacity(40)
@@ -197,14 +216,56 @@ test "STUN validates declared length and USERNAME attribute" {
     push_u32_be(mut req, 0x2112a442)
     for i in 0..12 { req.push_byte((i + 3).to_u8()) }
     let hdr_only = req.view_of()[0..20]
-    assert !stun_matches_ufrag(hdr_only, "abcd")
+    assert !stun_check_attrs(hdr_only, "abcd", "")
     push_u16_be(mut req, 0x0006)
     push_u16_be(mut req, 10)
     req.push_bytes(std.bytes.of_str("abcd:efghi").view_of())
     req.push_byte(0); req.push_byte(0)
-    assert stun_matches_ufrag(req.view_of(), "abcd")
-    assert !stun_matches_ufrag(req.view_of(), "wxyz")
-    assert build_stun_binding_response(req.view_of(), 0x0100007f, 5000, "pwd", mut resp)
+    assert stun_check_attrs(req.view_of(), "abcd", "")
+    assert !stun_check_attrs(req.view_of(), "wxyz", "")
+    // Missing MESSAGE-INTEGRITY must fail integrity validation and response generation.
+    assert !build_stun_binding_response(req.view_of(), 0x0100007f, 5000, "pwd", mut resp)
+    assert !stun_check_attrs(req.view_of(), "abcd", "pwd")
+
+    // Build a valid STUN Binding Request with USERNAME + MESSAGE-INTEGRITY + trailing FINGERPRINT.
+    let req_mi = std.bytes.Bytes.with_capacity(68)
+    push_u16_be(mut req_mi, 0x0001)
+    push_u16_be(mut req_mi, 40) // 16B USERNAME + 24B MI
+    push_u32_be(mut req_mi, 0x2112a442)
+    for i in 0..12 { req_mi.push_byte((i + 3).to_u8()) }
+    push_u16_be(mut req_mi, 0x0006)
+    push_u16_be(mut req_mi, 10)
+    req_mi.push_bytes(std.bytes.of_str("abcd:efghi").view_of())
+    req_mi.push_byte(0); req_mi.push_byte(0)
+    let mi = std.crypto.hmac_sha1(std.bytes.of_str("pwd").view_of(), req_mi.view_of())
+    push_u16_be(mut req_mi, 0x0008)
+    push_u16_be(mut req_mi, 20)
+    req_mi.push_bytes(mi)
+    // Append FINGERPRINT and update header length to 48 (RFC 5389 §15.4-15.5).
+    let rv0 = req_mi.view_of()
+    let full = std.bytes.Bytes.with_capacity(68)
+    full.push_byte(rv0[0]); full.push_byte(rv0[1])
+    push_u16_be(mut full, 48)
+    full.push_bytes(rv0[4..rv0.len])
+    let fp = crc32_ieee(full.view_of()) ^ 0x5354554e
+    push_u16_be(mut full, 0x8028); push_u16_be(mut full, 4); push_u32_be(mut full, fp)
+    assert stun_check_attrs(full.view_of(), "abcd", "pwd")
+    assert !stun_check_attrs(full.view_of(), "abcd", "wrong")
+    assert build_stun_binding_response(full.view_of(), 0x0100007f, 5000, "pwd", mut resp)
+    assert !build_stun_binding_response(full.view_of(), 0x0100007f, 5000, "wrong", mut resp)
+
+    // on_udp_packet must NOT pin peer_ip/peer_port when MESSAGE-INTEGRITY is missing or invalid.
+    provide {
+        blooddesk.platform.NativeHost,
+        blooddesk.platform.DeskPlatform.Live,
+    } {
+        let s = WebRtcSession.new_inactive()
+        s.active = true
+        s.ice_ufrag = "abcd"
+        s.ice_pwd = "pwd"
+        s.on_udp_packet(req.view_of(), 0x0200007f, 12345)
+        assert s.peer_ip == 0 && s.peer_port == 0
+    }
 }
 
 test "DTLS rejects short/invalid records, pins peer, and aborts on low-order X25519 key" {

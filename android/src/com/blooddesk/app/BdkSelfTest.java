@@ -226,6 +226,8 @@ public final class BdkSelfTest {
         boolean tofuMismatch = false;
         try { BdkClient.verifyOrSaveTofuPin("192.168.1.250", 21118, fakeCert2); } catch (Exception expected) { tofuMismatch = true; }
         assertTrue(tofuMismatch, "TOFU mismatch rejected");
+        String fpV6 = BdkClient.verifyOrSaveTofuPin("[2001:0DB8::1%eth0]", 21118, fakeCert1);
+        assertEq(fpV6, BdkClient.verifyOrSaveTofuPin("2001:db8::1", 21118, fakeCert1), "TOFU IPv6 canonical match");
 
         // 7b. DNS-over-HTTPS A-record JSON fallback parser (4G carrier NXDOMAIN cache bypass)
         assertEq("104.16.231.132", BdkClient.parseDohIpv4(
@@ -1085,10 +1087,47 @@ public final class BdkSelfTest {
                     putU32(negPlen, 12, -1);
                     writeUnmaskedWsBinary(os, negPlen);
 
+                    // Perform real E2EE handshake so the valid H.264 frame passes the pre-E2EE plaintext guard.
+                    byte[] hostNonce = new byte[32];
+                    byte[] hostSk = BdkCrypto.generateX25519Private(new java.security.SecureRandom());
+                    byte[] hostPk = BdkCrypto.x25519Public(hostSk);
+                    byte[] chPl = new byte[65];
+                    System.arraycopy(hostNonce, 0, chPl, 0, 32);
+                    System.arraycopy(hostPk, 0, chPl, 32, 32);
+                    writeUnmaskedWsBinary(os, BdkClient.encodeBdkPacket(BdkClient.KIND_AUTH_CHALLENGE, 0, chPl));
+
+                    // Read masked client WS binary frame (KIND_AUTH_PROOF)
+                    int op = is.read();
+                    if ((op & 0x0F) != 0x02) return;
+                    int bl = is.read();
+                    boolean masked = (bl & 0x80) != 0;
+                    int flen = bl & 0x7F;
+                    if (flen == 126) flen = ((is.read() & 0xFF) << 8) | (is.read() & 0xFF);
+                    byte[] mk = new byte[4];
+                    if (masked) { for (int i = 0; i < 4; i++) mk[i] = (byte) is.read(); }
+                    byte[] authPkt = new byte[flen];
+                    int off = 0;
+                    while (off < flen) {
+                        int n = is.read(authPkt, off, flen - off);
+                        if (n <= 0) return;
+                        off += n;
+                    }
+                    if (masked) { for (int i = 0; i < flen; i++) authPkt[i] ^= mk[i & 3]; }
+                    byte[] cliPk = java.util.Arrays.copyOfRange(authPkt, 16, 48);
+                    byte[] shared = BdkCrypto.x25519(hostSk, cliPk);
+                    byte[] pinProof = BdkCrypto.computeAuthProofV4(hostNonce, hostPk, cliPk,
+                            "000000".getBytes(StandardCharsets.UTF_8));
+                    byte[][] keys = BdkCrypto.deriveE2eeV2KeysV4(shared, hostNonce, pinProof, hostPk, cliPk);
+                    BdkCrypto.AesGcmSession hostSess = new BdkCrypto.AesGcmSession(keys[0], keys[1], false);
+                    writeUnmaskedWsBinary(os, BdkClient.encodeBdkPacket(BdkClient.KIND_AUTH_OK, 1, 0, new byte[0]));
+
                     byte[] goodPayload = new byte[14];
                     putU16(goodPayload, 0, 64); putU16(goodPayload, 2, 32); goodPayload[4] = 1; putU32(goodPayload, 6, 4);
                     goodPayload[10] = 0; goodPayload[11] = 0; goodPayload[12] = 0; goodPayload[13] = 1;
-                    writeUnmaskedWsBinary(os, BdkClient.encodeBdkPacket(BdkClient.KIND_H264_FRAME, 1, goodPayload));
+                    byte[] inner = BdkClient.encodeBdkPacket(BdkClient.KIND_H264_FRAME, 1, goodPayload);
+                    long[] encSeq = new long[1];
+                    byte[] sealed = hostSess.seal(inner, encSeq);
+                    writeUnmaskedWsBinary(os, BdkClient.encodeBdkPacket(BdkClient.KIND_ENCRYPTED_FRAME, 1, (int) encSeq[0], sealed));
 
                     gotValid.await(5, TimeUnit.SECONDS);
                     Thread.sleep(50);

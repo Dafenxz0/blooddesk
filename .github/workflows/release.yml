@@ -10,11 +10,42 @@ on:
         description: 'Release tag to build & attach all binaries (e.g. v1.1.0)'
         required: true
         default: 'v1.1.0'
+      prerelease:
+        description: 'Mark release as prerelease / nightly (not latest)'
+        type: boolean
+        required: false
+        default: false
 
 permissions:
   contents: write
 
 jobs:
+  prepare-release:
+    name: Prepare GitHub Release
+    runs-on: ubuntu-latest
+    steps:
+      - name: Create release once if missing
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REL_TAG: ${{ inputs.tag || github.ref_name }}
+          IS_PRE: ${{ inputs.prerelease || false }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$REL_TAG" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.]+)?$ ]]; then
+            echo "ERROR: invalid REL_TAG '$REL_TAG'" >&2; exit 1
+          fi
+          if gh release view "$REL_TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release $REL_TAG already exists."
+            exit 0
+          fi
+          if [ "$IS_PRE" = "true" ] || [[ "$REL_TAG" =~ -(nightly|alpha|beta|rc) ]]; then
+            gh release create "$REL_TAG" -R "$GITHUB_REPOSITORY" --prerelease --latest=false \
+              --title "BloodDesk Nightly (Experimental) — $REL_TAG" --generate-notes
+          else
+            gh release create "$REL_TAG" -R "$GITHUB_REPOSITORY" \
+              --title "BloodDesk $REL_TAG" --generate-notes
+          fi
+
   build-linux:
     name: Build blooddesk-linux-${{ matrix.arch }} (glibc 2.35)
     strategy:
@@ -148,9 +179,9 @@ jobs:
   upload-linux:
     name: Upload blooddesk-linux-${{ matrix.arch }}
     runs-on: ubuntu-latest
-    needs: build-linux
+    needs: [prepare-release, build-linux]
     # Each architecture uploads by itself: one that failed to build does not hold back the other.
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && needs.prepare-release.result == 'success' }}
     strategy:
       fail-fast: false
       max-parallel: 1
@@ -174,18 +205,12 @@ jobs:
             echo "ERROR: invalid REL_TAG '$REL_TAG'" >&2; exit 1
           fi
           chmod +x blooddesk-linux-${ARCH} blooddesk-cli-linux-${ARCH}
-          for i in 1 2 3 4 5; do
-            if gh release view "$REL_TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-              gh release upload "$REL_TAG" -R "$GITHUB_REPOSITORY" blooddesk-linux-${ARCH} blooddesk-cli-linux-${ARCH} blooddesk-linux-${DEB_ARCH}.deb blooddesk-linux-${ARCH}.pkg.tar.zst --clobber
-              exit 0
-            fi
-            sleep 5
-          done
-          gh release create "$REL_TAG" -R "$GITHUB_REPOSITORY" blooddesk-linux-${ARCH} blooddesk-cli-linux-${ARCH} blooddesk-linux-${DEB_ARCH}.deb blooddesk-linux-${ARCH}.pkg.tar.zst --title "BloodDesk $REL_TAG" --generate-notes
+          gh release upload "$REL_TAG" -R "$GITHUB_REPOSITORY" blooddesk-linux-${ARCH} blooddesk-cli-linux-${ARCH} blooddesk-linux-${DEB_ARCH}.deb blooddesk-linux-${ARCH}.pkg.tar.zst --clobber
 
   build-windows:
     name: Build & Upload blooddesk-windows-x86_64.exe
     runs-on: windows-latest
+    needs: prepare-release
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
@@ -222,19 +247,12 @@ jobs:
           if ($env:REL_TAG -notmatch '^v?[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.]+)?$') {
             throw "Invalid REL_TAG '$($env:REL_TAG)'"
           }
-          for ($i = 0; $i -lt 5; $i++) {
-            gh release view $env:REL_TAG 2>$null | Out-Null
-            if ($LASTEXITCODE -eq 0) {
-              gh release upload $env:REL_TAG blooddesk-windows-x86_64.exe blooddesk-cli-windows-x86_64.exe blooddesk-windows-x64.zip --clobber
-              exit 0
-            }
-            Start-Sleep -Seconds 5
-          }
-          gh release create $env:REL_TAG blooddesk-windows-x86_64.exe blooddesk-cli-windows-x86_64.exe blooddesk-windows-x64.zip --title "BloodDesk $($env:REL_TAG)" --generate-notes
+          gh release upload $env:REL_TAG blooddesk-windows-x86_64.exe blooddesk-cli-windows-x86_64.exe blooddesk-windows-x64.zip --clobber
 
   build-android:
     name: Test, Build & Upload blooddesk-android.apk
     runs-on: ubuntu-latest
+    needs: prepare-release
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
@@ -321,14 +339,7 @@ jobs:
           if [[ ! "$REL_TAG" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.]+)?$ ]]; then
             echo "ERROR: invalid REL_TAG '$REL_TAG'" >&2; exit 1
           fi
-          for i in 1 2 3 4 5; do
-            if gh release view "$REL_TAG" >/dev/null 2>&1; then
-              gh release upload "$REL_TAG" blooddesk-android.apk --clobber
-              exit 0
-            fi
-            sleep 5
-          done
-          gh release create "$REL_TAG" blooddesk-android.apk --title "BloodDesk $REL_TAG" --generate-notes
+          gh release upload "$REL_TAG" blooddesk-android.apk --clobber
 
   emit-macos-ir:
     name: Emit macOS Universal LLVM IR (arm64 + x86_64)
@@ -361,7 +372,7 @@ jobs:
   build-macos:
     name: Build & Upload BloodDesk-macos-universal.dmg + Viewer
     runs-on: macos-15-intel
-    needs: emit-macos-ir
+    needs: [prepare-release, emit-macos-ir]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
@@ -460,20 +471,12 @@ jobs:
           if [[ ! "$REL_TAG" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.]+)?$ ]]; then
             echo "ERROR: invalid REL_TAG '$REL_TAG'" >&2; exit 1
           fi
-          for i in 1 2 3 4 5; do
-            if gh release view "$REL_TAG" >/dev/null 2>&1; then
-              gh release upload "$REL_TAG" BloodDesk-macos-universal.dmg blooddesk-view-macos-universal --clobber
-              exit 0
-            fi
-            sleep 5
-          done
-          gh release create "$REL_TAG" BloodDesk-macos-universal.dmg blooddesk-view-macos-universal --title "BloodDesk $REL_TAG" --generate-notes
+          gh release upload "$REL_TAG" BloodDesk-macos-universal.dmg blooddesk-view-macos-universal --clobber
 
   publish-checksums:
     name: Generate & Upload SHA256SUMS
     runs-on: ubuntu-latest
     needs: [upload-linux, build-windows, build-android, build-macos]
-    if: ${{ !cancelled() }}
     steps:
       - name: Generate and upload SHA256SUMS for release assets
         env:

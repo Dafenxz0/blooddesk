@@ -6,6 +6,7 @@
 #define COBJMACROS
 #include <windows.h>
 #include <d3d11.h>
+#include <d3d11_1.h>
 #include <dxgi1_2.h>
 #include <strmif.h>
 #include <mfapi.h>
@@ -28,6 +29,12 @@ static const GUID H264_IID_ID3D11VideoDevice = {
 };
 static const GUID H264_IID_ID3D11VideoContext = {
     0x61f21c45, 0x3c0e, 0x4a74, {0x9c, 0xea, 0x67, 0x10, 0x0d, 0x9a, 0xd5, 0xe4}
+};
+static const GUID H264_IID_ID3D11VideoContext1 = {
+    0xa7f026da, 0xa5f8, 0x4487, {0xa5, 0x64, 0x15, 0xe3, 0x43, 0x57, 0x65, 0x1e}
+};
+static const GUID H264_MFT_ENUM_ADAPTER_LUID = {
+    0x1d39518c, 0xe220, 0x4da8, {0xa0, 0x7f, 0xba, 0x17, 0x25, 0x52, 0xd6, 0xb1}
 };
 
 // Shared dirty-frame generation counter and 1-pass DXGI BGRA / VRAM GPU readers from platform_win32.c.
@@ -382,6 +389,22 @@ static void capi_set_bitrate(ICodecAPI *capi, uint32_t bitrate_bps) {
     ICodecAPI_SetValue(capi, &CODECAPI_AVEncCommonBufferSize, &v);
 }
 
+static int get_gpu_dev_luid(ID3D11Device *dev, UINT64 *out_luid) {
+    if (!dev || !out_luid) return 0;
+    IDXGIDevice *dxgid = NULL;
+    if (FAILED(ID3D11Device_QueryInterface(dev, &IID_IDXGIDevice, (void **)&dxgid)) || !dxgid) return 0;
+    IDXGIAdapter *adp = NULL;
+    HRESULT hr = IDXGIDevice_GetAdapter(dxgid, &adp);
+    IDXGIDevice_Release(dxgid);
+    if (FAILED(hr) || !adp) return 0;
+    DXGI_ADAPTER_DESC desc;
+    hr = IDXGIAdapter_GetDesc(adp, &desc);
+    IDXGIAdapter_Release(adp);
+    if (FAILED(hr)) return 0;
+    memcpy(out_luid, &desc.AdapterLuid, sizeof(*out_luid));
+    return 1;
+}
+
 static int try_activate_mft(IMFActivate *act, int is_hw_cand, int is_hevc, int is_hdr10, uint32_t w, uint32_t h, uint32_t fps, uint32_t bitrate) {
     IMFTransform *mft = NULL;
     HRESULT hr = IMFActivate_ActivateObject(act, &IID_IMFTransform, (void **)&mft);
@@ -397,13 +420,17 @@ static int try_activate_mft(IMFActivate *act, int is_hw_cand, int is_hevc, int i
     }
 
     // Bind DXGI device manager BEFORE SetOutputType/SetInputType so NVENC/QSV/AMF accept 100% zero-copy VRAM NV12/P010!
+    // Skip binding when the MFT advertises a different adapter LUID than g_gpu_dev.
     IMFDXGIDeviceManager *gpu_mgr = NULL;
     UINT gpu_token = 0;
     ID3D11Device *gpu_dev = NULL;
     int gpu_attached = 0;
     if (is_hw_cand) {
         gpu_dev = bd_win_dxgi_get_device();
-        if (gpu_dev && SUCCEEDED(MFCreateDXGIDeviceManager(&gpu_token, &gpu_mgr)) && gpu_mgr) {
+        UINT64 mft_luid = 0, dev_luid = 0;
+        int has_mft_luid = SUCCEEDED(IMFActivate_GetUINT64(act, &H264_MFT_ENUM_ADAPTER_LUID, &mft_luid));
+        int luid_ok = !has_mft_luid || (gpu_dev && get_gpu_dev_luid(gpu_dev, &dev_luid) && mft_luid == dev_luid);
+        if (gpu_dev && luid_ok && SUCCEEDED(MFCreateDXGIDeviceManager(&gpu_token, &gpu_mgr)) && gpu_mgr) {
             if (SUCCEEDED(IMFDXGIDeviceManager_ResetDevice(gpu_mgr, (IUnknown *)gpu_dev, gpu_token)) &&
                 SUCCEEDED(IMFTransform_ProcessMessage(mft, MFT_MESSAGE_SET_D3D_MANAGER, (ULONG_PTR)gpu_mgr))) {
                 gpu_attached = 1;
@@ -632,7 +659,7 @@ static int probe_async_mft(void) {
     return ok;
 }
 
-static int32_t init_video_mft(int is_hevc, int is_hdr10, uint32_t w, uint32_t h, uint32_t fps, uint32_t bitrate_bps) {
+static int32_t init_video_mft_ex(int is_hevc, int is_hdr10, uint32_t w, uint32_t h, uint32_t fps, uint32_t bitrate_bps, int allow_d3d) {
     w &= ~1u;
     h &= ~1u;
     if (w < 64u || h < 64u || w > 8192u || h > 8192u) return -1;
@@ -640,7 +667,7 @@ static int32_t init_video_mft(int is_hevc, int is_hdr10, uint32_t w, uint32_t h,
     if (fps > 120u) fps = 120u;
     if (bitrate_bps < 400000u) bitrate_bps = 400000u;
 
-    if (g_mft && g_is_hevc == is_hevc && g_is_hdr10 == is_hdr10 && g_enc_w == w && g_enc_h == h && g_enc_fps == fps
+    if (allow_d3d && g_mft && g_is_hevc == is_hevc && g_is_hdr10 == is_hdr10 && g_enc_w == w && g_enc_h == h && g_enc_fps == fps
         && !mft_is_stalled(g_active_mft_name)) {
         if (g_capi && g_enc_bitrate != bitrate_bps) {
             capi_set_bitrate(g_capi, bitrate_bps);
@@ -666,13 +693,22 @@ static int32_t init_video_mft(int is_hevc, int is_hdr10, uint32_t w, uint32_t h,
     HRESULT hr = MFTEnumEx(MFT_CATEGORY_VIDEO_ENCODER, flags, NULL, &outInfo, &acts, &count);
     if (FAILED(hr) || !acts || count == 0) return -4;
 
-    // Sort candidate indices by priority: NVIDIA NVENC > Intel QSV > AMD AMF > DX12 > SW MFT.
+    UINT64 dev_luid = 0;
+    int has_dev_luid = allow_d3d && get_gpu_dev_luid(bd_win_dxgi_get_device(), &dev_luid);
+
+    // Sort candidate indices by priority: matching-adapter HW > NVIDIA NVENC > Intel QSV > AMD AMF > DX12 > SW MFT.
     UINT32 order[32];
     int prio[32];
     UINT32 n = count > 32u ? 32u : count;
     for (UINT32 i = 0; i < n; i++) {
         order[i] = i;
         prio[i] = encoder_priority(acts[i]);
+        if (has_dev_luid && prio[i] >= 60) {
+            UINT64 mft_luid = 0;
+            if (SUCCEEDED(IMFActivate_GetUINT64(acts[i], &H264_MFT_ENUM_ADAPTER_LUID, &mft_luid)) && mft_luid == dev_luid) {
+                prio[i] += 200;
+            }
+        }
     }
     for (UINT32 i = 0; i < n; i++) {
         for (UINT32 j = i + 1; j < n; j++) {
@@ -689,10 +725,11 @@ static int32_t init_video_mft(int is_hevc, int is_hdr10, uint32_t w, uint32_t h,
         UINT32 nlen = 0;
         IMFActivate_GetString(acts[order[i]], &MFT_FRIENDLY_NAME_Attribute, cname, 256, &nlen);
         if (mft_is_stalled(cname)) continue;
-        if (try_activate_mft(acts[order[i]], prio[i] >= 60, is_hevc, is_hdr10, w, h, fps, bitrate_bps)) {
+        int is_hw = (prio[i] >= 60);
+        if (try_activate_mft(acts[order[i]], allow_d3d && is_hw, is_hevc, is_hdr10, w, h, fps, bitrate_bps)) {
             wcsncpy(g_active_mft_name, cname, 255);
             g_active_mft_name[255] = 0;
-            if (g_is_async && prio[i] >= 60 && !probe_async_mft()) {
+            if (g_is_async && is_hw && !probe_async_mft()) {
                 mft_record_stalled(cname);
                 fprintf(stderr, "[blooddesk-mf] Skipping stalled async MFT '%ls' (timed out during warm-up probe)\n", cname);
                 release_mft_only();
@@ -705,6 +742,10 @@ static int32_t init_video_mft(int is_hevc, int is_hdr10, uint32_t w, uint32_t h,
     for (UINT32 i = 0; i < count; i++) IMFActivate_Release(acts[i]);
     CoTaskMemFree(acts);
     return ok ? 0 : -5;
+}
+
+static int32_t init_video_mft(int is_hevc, int is_hdr10, uint32_t w, uint32_t h, uint32_t fps, uint32_t bitrate_bps) {
+    return init_video_mft_ex(is_hevc, is_hdr10, w, h, fps, bitrate_bps, 1);
 }
 
 // Initializes (or re-initializes on resolution/codec change) the hardware/software H.264 MFT encoder.
@@ -871,12 +912,6 @@ int32_t bd_h264_encode_rgba(
         if (!motion_settle_due_on_idle(now_ms)) return 0;
         force_key = 1;
     }
-    memcpy(g_nv12_prev, g_nv12_cur, nv12_sz);
-    g_has_prev = 1;
-    g_last_win_gen = g_bd_win_frame_gen;
-    g_last_rgba_ptr = rgba;
-    g_last_src_w = src_w;
-    g_last_src_h = src_h;
 
     if (g_capi) {
         if (bitrate_bps >= 400000u && bitrate_bps != g_enc_bitrate) {
@@ -964,6 +999,13 @@ int32_t bd_h264_encode_rgba(
     IMFMediaBuffer_Release(buf);
     IMFSample_Release(sample);
     if (FAILED(hr)) return -4;
+
+    memcpy(g_nv12_prev, g_nv12_cur, nv12_sz);
+    g_has_prev = 1;
+    g_last_win_gen = g_bd_win_frame_gen;
+    g_last_rgba_ptr = rgba;
+    g_last_src_w = src_w;
+    g_last_src_h = src_h;
 
     if (g_is_async && g_evg) {
         for (int tries = 0; tries < 8; tries++) {
@@ -1854,6 +1896,22 @@ static int32_t on_dxgi_gpu_tex(
     RECT src_r = { 0, 0, (LONG)sw, (LONG)sh };
     RECT dst_r = { 0, 0, (LONG)g_enc_w, (LONG)g_enc_h };
     ID3D11VideoContext_VideoProcessorSetStreamFrameFormat(g_gpu_vctx, g_gpu_vp, 0, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE);
+    if (g_is_hdr10) {
+        ID3D11VideoContext1 *vc1 = NULL;
+        if (SUCCEEDED(ID3D11VideoContext_QueryInterface(g_gpu_vctx, &H264_IID_ID3D11VideoContext1, (void **)&vc1)) && vc1) {
+            D3D11_TEXTURE2D_DESC td;
+            memset(&td, 0, sizeof(td));
+            ID3D11Texture2D_GetDesc(tex, &td);
+            DXGI_COLOR_SPACE_TYPE in_cs = (td.Format == DXGI_FORMAT_R10G10B10A2_UNORM)
+                ? DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020
+                : (td.Format == DXGI_FORMAT_R16G16B16A16_FLOAT)
+                    ? DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709
+                    : DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
+            ID3D11VideoContext1_VideoProcessorSetStreamColorSpace1(vc1, g_gpu_vp, 0, in_cs);
+            ID3D11VideoContext1_VideoProcessorSetOutputColorSpace1(vc1, g_gpu_vp, DXGI_COLOR_SPACE_YCBCR_STUDIO_G2084_LEFT_P2020);
+            ID3D11VideoContext1_Release(vc1);
+        }
+    }
     ID3D11VideoContext_VideoProcessorSetStreamSourceRect(g_gpu_vctx, g_gpu_vp, 0, TRUE, &src_r);
     ID3D11VideoContext_VideoProcessorSetStreamDestRect(g_gpu_vctx, g_gpu_vp, 0, TRUE, &dst_r);
     ID3D11VideoContext_VideoProcessorSetOutputTargetRect(g_gpu_vctx, g_gpu_vp, TRUE, &dst_r);
@@ -1939,9 +1997,13 @@ int32_t bd_h264_capture_and_encode(
                     return enc;
                 }
                 if (g_last_enc_timed_out) return -2; // Don't permanently disable GPU on transient timeout.
-                // Only disable zero-copy GPU path on hard ProcessInput surface rejection (-4).
+                // Only disable zero-copy GPU path on hard ProcessInput surface rejection (-4); re-init MFT without D3D manager.
                 if (enc == -4) {
-                    g_gpu_enc_active = 0;
+                    uint32_t rw = g_enc_w, rh = g_enc_h, rfps = g_enc_fps, rbr = g_enc_bitrate;
+                    int rhevc = g_is_hevc, rhdr = g_is_hdr10;
+                    // release_mft_only() flushes/releases the MFT before calling gpu_enc_shutdown().
+                    release_mft_only();
+                    if (init_video_mft_ex(rhevc, rhdr, rw, rh, rfps, rbr, 0) != 0) return -4;
                 } else {
                     return enc;
                 }

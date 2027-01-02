@@ -17,6 +17,7 @@
 #include <netinet/tcp.h>
 #include <poll.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdint.h>
 #include <stddef.h>
 #include <stdio.h>
@@ -518,17 +519,19 @@ static int lv_detect_hevc_annexb(const uint8_t *buf, size_t len) {
     for (size_t i = 0; i + 4 < len; i++) {
         size_t sc = 0;
         if (buf[i] == 0 && buf[i+1] == 0 && buf[i+2] == 1) sc = 3;
-        else if (buf[i] == 0 && buf[i+1] == 0 && buf[i+2] == 0 && buf[i+3] == 1) sc = 4;
+        else if (i + 5 < len && buf[i] == 0 && buf[i+1] == 0 && buf[i+2] == 0 && buf[i+3] == 1) sc = 4;
         if (!sc) continue;
         size_t pos = i + sc;
-        if (pos >= len) break;
+        if (pos + 1 >= len) break;
         uint8_t b0 = buf[pos];
+        uint8_t b1 = buf[pos + 1];
         uint8_t h265_type = (uint8_t)((b0 >> 1) & 0x3Fu);
-        if (h265_type == 32u || h265_type == 33u || h265_type == 34u || h265_type == 19u || h265_type == 20u) {
-            return 1; // HEVC VPS/SPS/PPS/IDR
+        if ((b0 & 0x81u) == 0 && (b1 >> 3) == 0 && (b1 & 7u) != 0 &&
+            (h265_type == 32u || h265_type == 33u || h265_type == 34u)) {
+            return 1; // HEVC VPS/SPS/PPS
         }
         uint8_t h264_type = (uint8_t)(b0 & 0x1Fu);
-        if (h264_type == 7u || h264_type == 8u || h264_type == 5u) {
+        if ((b0 & 0x80u) == 0 && (h264_type == 7u || h264_type == 8u || h264_type == 5u)) {
             return 0; // H.264 SPS/PPS/IDR
         }
         i = pos;
@@ -603,7 +606,14 @@ static int lv_h264_open(LvH264Dec *d, int sw_only, int is_hevc) {
     }
     d->frame = fFrAlloc();
     d->pkt = fPkAlloc();
-    return (d->frame && d->pkt) ? 0 : -6;
+    if (!d->frame || !d->pkt) {
+        if (d->pkt && d->fPktFree) d->fPktFree(&d->pkt);
+        if (d->frame && d->fFrameFree) d->fFrameFree(&d->frame);
+        if (d->ctx && d->fFreeCtx) d->fFreeCtx(&d->ctx);
+        __atomic_store_n(&d->is_hw, 0, __ATOMIC_RELEASE);
+        return -6;
+    }
+    return 0;
 }
 
 static void lv_h264_close(LvH264Dec *d) {
@@ -1162,6 +1172,31 @@ static int lv_tofu_known_hosts_path(char *out, size_t cap) {
     return (n > 0 && (size_t)n < cap) ? 0 : -1;
 }
 
+static void lv_canon_tofu_host(const char *host, char out[196]) {
+    out[0] = '\0';
+    if (!host || !host[0]) return;
+    const char *s = host;
+    size_t len = strlen(s);
+    if (s[0] == '[' && len >= 2 && s[len - 1] == ']') { s++; len -= 2; }
+    if (len == 0 || len >= 196) return;
+    for (size_t i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)s[i];
+        out[i] = (c >= 'A' && c <= 'Z') ? (char)(c + 32) : (char)c;
+    }
+    out[len] = '\0';
+    if (strchr(out, ':')) {
+        char *pct = strchr(out, '%');
+        if (pct) *pct = '\0';
+        struct in6_addr a6;
+        if (inet_pton(AF_INET6, out, &a6) == 1) {
+            char norm[INET6_ADDRSTRLEN] = {0};
+            if (inet_ntop(AF_INET6, &a6, norm, sizeof(norm))) {
+                snprintf(out, 196, "%s", norm);
+            }
+        }
+    }
+}
+
 static int lv_tofu_check_cert(SSL *ssl, const char *host, uint16_t port) {
     if (!g_ossl.fSslGetPeerCert || !g_ossl.fI2dX509 || !g_ossl.fX509Free) {
         fprintf(stderr, "[blooddesk] TLS TOFU check unavailable (OpenSSL symbols missing)\n");
@@ -1186,13 +1221,18 @@ static int lv_tofu_check_cert(SSL *ssl, const char *host, uint16_t port) {
     char fp[65];
     for (int i = 0; i < 32; i++) snprintf(fp + i * 2, 3, "%02x", dig[i]);
 
-    char key[220];
-    snprintf(key, sizeof(key), "%s:%u", host, (unsigned)port);
+    char chost[196], key[220];
+    lv_canon_tofu_host(host, chost);
+    snprintf(key, sizeof(key), "%s:%u", chost[0] ? chost : host, (unsigned)port);
     size_t klen = strlen(key);
     char path[560];
     if (lv_tofu_known_hosts_path(path, sizeof(path)) != 0) return -1;
-    FILE *f = fopen(path, "rb");
-    if (f) {
+    int rfd = open(path, O_RDONLY | O_NOFOLLOW);
+    if (rfd >= 0) {
+        struct stat st;
+        if (fstat(rfd, &st) != 0 || !S_ISREG(st.st_mode)) { close(rfd); return -1; }
+        FILE *f = fdopen(rfd, "rb");
+        if (!f) { close(rfd); return -1; }
         char line[512];
         while (fgets(line, sizeof(line), f)) {
             if (strncmp(line, key, klen) == 0 && line[klen] == ' ') {
@@ -1211,12 +1251,15 @@ static int lv_tofu_check_cert(SSL *ssl, const char *host, uint16_t port) {
         }
         fclose(f);
     }
-    int fd = open(path, O_WRONLY | O_CREAT | O_APPEND, 0600);
+    int fd = open(path, O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW, 0600);
     if (fd >= 0) {
-        chmod(path, 0600);
-        char rec[320];
-        int rn = snprintf(rec, sizeof(rec), "%s %s\n", key, fp);
-        if (rn > 0) { ssize_t w = write(fd, rec, (size_t)rn); (void)w; }
+        struct stat st;
+        if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode)) {
+            fchmod(fd, 0600);
+            char rec[320];
+            int rn = snprintf(rec, sizeof(rec), "%s %s\n", key, fp);
+            if (rn > 0) { ssize_t w = write(fd, rec, (size_t)rn); (void)w; }
+        }
         close(fd);
     }
     fprintf(stderr, "[blooddesk] TOFU pinned %s -> sha256:%.16s... (%s)\n", key, fp, path);
@@ -1584,7 +1627,11 @@ typedef struct {
     int dec_pkts_sent;
     int audio_fd;
     pid_t audio_pid;
-    int audio_disabled;
+    pid_t audio_zombies[16];
+    int audio_zombie_count;
+    uint64_t audio_retry_after_us;
+    uint8_t audio_odd;
+    int audio_has_odd;
 } LvApp;
 
 static const int LV_IMA_STEP[89] = {
@@ -1596,11 +1643,33 @@ static const int LV_IMA_STEP[89] = {
 };
 static const int LV_IMA_IDX_TBL[16] = { -1,-1,-1,-1,2,4,6,8,-1,-1,-1,-1,2,4,6,8 };
 
+static void lv_reap_audio_zombies(LvApp *a) {
+    int st = 0;
+    for (int i = 0; i < a->audio_zombie_count; ) {
+        pid_t r = waitpid(a->audio_zombies[i], &st, WNOHANG);
+        if (r != 0 && !(r < 0 && errno == EINTR)) {
+            a->audio_zombies[i] = a->audio_zombies[--a->audio_zombie_count];
+            continue;
+        }
+        i++;
+    }
+}
+
 static void lv_audio_close(LvApp *a) {
     if (a->audio_fd >= 0) { close(a->audio_fd); a->audio_fd = -1; }
+    a->audio_has_odd = 0;
+    lv_reap_audio_zombies(a);
     if (a->audio_pid > 0) {
         int st = 0;
-        waitpid(a->audio_pid, &st, WNOHANG);
+        pid_t r = waitpid(a->audio_pid, &st, WNOHANG);
+        if (r == 0) {
+            if (a->audio_zombie_count < 16) {
+                a->audio_zombies[a->audio_zombie_count++] = a->audio_pid;
+            } else {
+                kill(a->audio_pid, SIGTERM);
+                while (waitpid(a->audio_pid, &st, 0) < 0 && errno == EINTR) {}
+            }
+        }
         a->audio_pid = 0;
     }
 }
@@ -1609,6 +1678,7 @@ static int lv_spawn_audio_player(char *const argv[], pid_t *out_pid) {
     int pfd[2], efd[2];
     if (pipe(pfd) != 0) return -1;
     if (pipe(efd) != 0) { close(pfd[0]); close(pfd[1]); return -1; }
+    fcntl(pfd[1], F_SETFD, FD_CLOEXEC);
     fcntl(efd[1], F_SETFD, FD_CLOEXEC);
     pid_t pid = fork();
     if (pid < 0) { close(pfd[0]); close(pfd[1]); close(efd[0]); close(efd[1]); return -1; }
@@ -1641,8 +1711,10 @@ static int lv_spawn_audio_player(char *const argv[], pid_t *out_pid) {
 }
 
 static int lv_audio_ensure_open(LvApp *a) {
+    lv_reap_audio_zombies(a);
     if (a->audio_fd >= 0) return 0;
-    if (a->audio_disabled) return -1;
+    uint64_t now = lv_now_us();
+    if (now < a->audio_retry_after_us) return -1;
     char *const pw_argv[] = { "pw-play", "--rate=24000", "--channels=1", "--format=s16", "-", NULL };
     char *const pa_argv[] = { "pacat", "--rate=24000", "--channels=1", "--format=s16", "--raw", NULL };
     char *const al_argv[] = { "aplay", "-f", "S16_LE", "-r", "24000", "-c", "1", "-t", "raw", "-q", "-", NULL };
@@ -1650,9 +1722,10 @@ static int lv_audio_ensure_open(LvApp *a) {
     int fd = lv_spawn_audio_player(pw_argv, &pid);
     if (fd < 0) fd = lv_spawn_audio_player(pa_argv, &pid);
     if (fd < 0) fd = lv_spawn_audio_player(al_argv, &pid);
-    if (fd < 0) { a->audio_disabled = 1; return -1; }
+    if (fd < 0) { a->audio_retry_after_us = now + 3000000ULL; return -1; }
     a->audio_fd = fd;
     a->audio_pid = pid;
+    a->audio_has_odd = 0;
     return 0;
 }
 
@@ -1690,10 +1763,28 @@ static void lv_audio_handle_frame(LvApp *a, const uint8_t *pl, size_t plen) {
     }
     const uint8_t *bp = (const uint8_t *)out;
     size_t rem = nsamples * sizeof(int16_t);
-    ssize_t wr = write(a->audio_fd, bp, rem);
-    if (wr < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+    uint8_t *tmp = NULL;
+    if (a->audio_has_odd) {
+        tmp = (uint8_t *)malloc(rem + 1u);
+        if (tmp) {
+            tmp[0] = a->audio_odd;
+            memcpy(tmp + 1u, bp, rem);
+            bp = tmp;
+            rem += 1u;
+            a->audio_has_odd = 0;
+        }
+    }
+    ssize_t wr;
+    do { wr = write(a->audio_fd, bp, rem); } while (wr < 0 && errno == EINTR);
+    if (wr > 0) {
+        if ((size_t)wr < rem && (((size_t)wr) & 1u) != 0) {
+            a->audio_odd = bp[wr];
+            a->audio_has_odd = 1;
+        }
+    } else if (wr < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
         lv_audio_close(a);
     }
+    free(tmp);
     if (out != pcm) free(out);
 }
 
@@ -1817,7 +1908,8 @@ static int lv_send_bdk(LvApp *a, uint8_t kind, uint8_t flags, const uint8_t *pl,
 }
 
 static void lv_set_local_clipboard_png(const uint8_t *src, size_t len) {
-    if (!src || len < 8 || len > 16u * 1024u * 1024u) return;
+    static const uint8_t PNG_MAGIC[8] = { 0x89u, 'P', 'N', 'G', 0x0Du, 0x0Au, 0x1Au, 0x0Au };
+    if (!src || len < 8 || len > 16u * 1024u * 1024u || memcmp(src, PNG_MAGIC, 8) != 0) return;
     const char *wl = getenv("WAYLAND_DISPLAY");
     char *const wl_argv[] = { "wl-copy", "--type", "image/png", NULL };
     char *const xc_argv[] = { "xclip", "-i", "-selection", "clipboard", "-t", "image/png", NULL };
@@ -2016,6 +2108,10 @@ static void *lv_rx_thread(void *arg) {
                 fprintf(stderr, "[blooddesk] Rejected unencrypted packet after E2EE started\n");
                 break;
             }
+            if (kind != LV_KIND_AUTH_CHALLENGE && kind != LV_KIND_AUTH_OK && kind != LV_KIND_AUTH_REJECT) {
+                fprintf(stderr, "[blooddesk] Rejected unencrypted packet before E2EE\n");
+                break;
+            }
         }
 
         if (kind == LV_KIND_AUTH_CHALLENGE && plen >= 65) {
@@ -2102,9 +2198,11 @@ static void *lv_rx_thread(void *arg) {
             }
         } else if (kind == LV_KIND_H264_FRAME && plen >= 10) {
             uint8_t ab[4]; lv_put32(ab, seq); lv_send_bdk(a, LV_KIND_FRAME_ACK, 0, ab, 4);
+            int is_key = (pl[4] & 1) != 0;
+            uint8_t codec_byte = pl[5];
             uint32_t nl = lv_u32le(pl + 6);
-            if (nl > 0 && nl <= 2u * 1024u * 1024u && 10u + (size_t)nl <= (size_t)plen) {
-                int det_hevc = lv_detect_hevc_annexb(pl + 10, (size_t)nl);
+            if (nl > 0 && nl <= 2u * 1024u * 1024u && 10u + (size_t)nl <= (size_t)plen && (is_key || !a->dec.ctx)) {
+                int det_hevc = (codec_byte == 1u) ? 1 : (codec_byte == 0u ? lv_detect_hevc_annexb(pl + 10, (size_t)nl) : -1);
                 if (det_hevc >= 0 && det_hevc != a->dec.is_hevc) {
                     lv_h264_close(&a->dec);
                     a->dec_fail_count = 0; a->dec_got_frame = 0; a->dec_pkts_sent = 0;
@@ -2171,6 +2269,7 @@ static void *lv_rx_thread(void *arg) {
 }
 
 int32_t bd_viewer_run(const uint8_t *target, size_t target_len, const uint8_t *pin, size_t pin_len) {
+    signal(SIGPIPE, SIG_IGN);
     char tbuf[320] = {0}, pbuf[128] = {0};
     if (target && target_len > 0) memcpy(tbuf, target, target_len < sizeof(tbuf) - 1 ? target_len : sizeof(tbuf) - 1);
     if (pin && pin_len > 0) memcpy(pbuf, pin, pin_len < sizeof(pbuf) - 1 ? pin_len : sizeof(pbuf) - 1);
@@ -2556,6 +2655,7 @@ int32_t bd_viewer_run(const uint8_t *target, size_t target_len, const uint8_t *p
         }
 
         // Reconnect loop with exponential backoff (1s -> 2s -> 4s -> 8s cap), polling X11 events
+        lv_audio_close(&app);
         int reconnected = 0;
         while (!app.user_quit && !reconnected) {
             snprintf(title, sizeof(title), "BloodDesk — %s · Connection lost, reconnecting...", app.tgt.host);

@@ -156,6 +156,7 @@ public final class MainActivity extends Activity implements BdkClient.Listener,
     private String availReleaseUrl = "";
     private String availApkUrl = "";
     private boolean updatingApk = false;
+    private int updateCheckGen = 0;
 
     // Safe system bar / display cutout insets updated on rotation & immersive transitions
     private int insetTopPx = 0;
@@ -315,7 +316,13 @@ public final class MainActivity extends Activity implements BdkClient.Listener,
             String vn = getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
             if (vn != null && !vn.isEmpty()) curVer = vn;
         } catch (Exception ignored) {}
+        final int gen = ++updateCheckGen;
+        availUpdateTag = "";
+        availReleaseUrl = "";
+        availApkUrl = "";
+        if (updateBanner != null) updateBanner.setVisibility(View.GONE);
         AppUpdater.checkLatestAsync(curVer, prefs.updateChannel, (latestTag, releaseUrl, apkUrl) -> uiHandler.post(() -> {
+            if (gen != updateCheckGen) return;
             availUpdateTag = latestTag;
             availReleaseUrl = releaseUrl;
             availApkUrl = apkUrl;
@@ -371,6 +378,9 @@ public final class MainActivity extends Activity implements BdkClient.Listener,
                 uiHandler.post(() -> {
                     updatingApk = false;
                     if (updateActionTv != null) updateActionTv.setText(I18n.t("Actualizar", "Update now"));
+                    if (reason != null && !reason.isEmpty()) {
+                        Toast.makeText(MainActivity.this, reason, Toast.LENGTH_LONG).show();
+                    }
                     openReleaseFallback();
                 });
             }

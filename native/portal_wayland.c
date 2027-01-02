@@ -1203,6 +1203,7 @@ int32_t bd_portal_start(void) {
 
     if (!ok) {
         atomic_store(&P.stop_req, 1);
+        portal_wake();
         atomic_store(&P.failed, 1);
         pthread_mutex_unlock(&g_start_mu);
         return -1;

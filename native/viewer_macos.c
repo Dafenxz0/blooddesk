@@ -972,11 +972,25 @@ static int mv_is_ip_literal(const char *h) {
 }
 
 static int mv_is_private_or_loopback_ipv4(const char *host) {
-    if (!host) return 0;
-    unsigned a = 0, b = 0, c = 0, d = 0;
-    char tail = 0;
-    if (sscanf(host, "%u.%u.%u.%u%c", &a, &b, &c, &d, &tail) == 4 &&
-        a <= 255 && b <= 255 && c <= 255 && d <= 255) {
+    if (!host || !host[0]) return 0;
+    char clean[196];
+    const char *s = host;
+    size_t len = strlen(s);
+    if (s[0] == '[' && len >= 2 && s[len - 1] == ']') {
+        s++;
+        len -= 2;
+    }
+    if (len == 0 || len >= sizeof(clean)) return 0;
+    memcpy(clean, s, len);
+    clean[len] = '\0';
+    if (strchr(clean, ':')) {
+        char *pct = strchr(clean, '%');
+        if (pct) *pct = '\0';
+    }
+    struct in_addr v4;
+    if (inet_pton(AF_INET, clean, &v4) == 1) {
+        const uint8_t *x = (const uint8_t *)&v4;
+        unsigned a = x[0], b = x[1];
         return (a == 127)
             || (a == 10)
             || (a == 192 && b == 168)
@@ -985,11 +999,20 @@ static int mv_is_private_or_loopback_ipv4(const char *host) {
             || (a == 169 && b == 254);
     }
     struct in6_addr v6;
-    if (inet_pton(AF_INET6, host, &v6) == 1) {
+    if (inet_pton(AF_INET6, clean, &v6) == 1) {
         const uint8_t *bytes = v6.s6_addr;
         if (IN6_IS_ADDR_LOOPBACK(&v6)) return 1;
         if ((bytes[0] & 0xFEu) == 0xFCu) return 1; // fc00::/7
         if (bytes[0] == 0xFEu && (bytes[1] & 0xC0u) == 0x80u) return 1; // fe80::/10
+        if (IN6_IS_ADDR_V4MAPPED(&v6)) {
+            unsigned a = bytes[12], b = bytes[13];
+            return (a == 127)
+                || (a == 10)
+                || (a == 192 && b == 168)
+                || (a == 172 && b >= 16 && b <= 31)
+                || (a == 100 && b >= 64 && b <= 127)
+                || (a == 169 && b == 254);
+        }
     }
     return 0;
 }
@@ -1014,6 +1037,31 @@ static int mv_tofu_known_hosts_path(char *out, size_t cap) {
     return (n > 0 && (size_t)n < cap) ? 0 : -1;
 }
 
+static void mv_canon_tofu_host(const char *host, char out[196]) {
+    out[0] = '\0';
+    if (!host || !host[0]) return;
+    const char *s = host;
+    size_t len = strlen(s);
+    if (s[0] == '[' && len >= 2 && s[len - 1] == ']') { s++; len -= 2; }
+    if (len == 0 || len >= 196) return;
+    for (size_t i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)s[i];
+        out[i] = (c >= 'A' && c <= 'Z') ? (char)(c + 32) : (char)c;
+    }
+    out[len] = '\0';
+    if (strchr(out, ':')) {
+        char *pct = strchr(out, '%');
+        if (pct) *pct = '\0';
+        struct in6_addr a6;
+        if (inet_pton(AF_INET6, out, &a6) == 1) {
+            char norm[INET6_ADDRSTRLEN] = {0};
+            if (inet_ntop(AF_INET6, &a6, norm, sizeof(norm))) {
+                snprintf(out, 196, "%s", norm);
+            }
+        }
+    }
+}
+
 static int mv_tofu_check_der(const uint8_t *der, size_t dlen, const char *host, uint16_t port) {
     if (!der || dlen == 0) return 0;
     uint8_t dig[32];
@@ -1021,13 +1069,18 @@ static int mv_tofu_check_der(const uint8_t *der, size_t dlen, const char *host, 
     char fp[65];
     for (int i = 0; i < 32; i++) snprintf(fp + i * 2, 3, "%02x", dig[i]);
 
-    char key[220];
-    snprintf(key, sizeof(key), "%s:%u", host, (unsigned)port);
+    char chost[196], key[220];
+    mv_canon_tofu_host(host, chost);
+    snprintf(key, sizeof(key), "%s:%u", chost[0] ? chost : host, (unsigned)port);
     size_t klen = strlen(key);
     char path[560];
     if (mv_tofu_known_hosts_path(path, sizeof(path)) != 0) return 0;
-    FILE *f = fopen(path, "rb");
-    if (f) {
+    int rfd = open(path, O_RDONLY | O_NOFOLLOW);
+    if (rfd >= 0) {
+        struct stat st;
+        if (fstat(rfd, &st) != 0 || !S_ISREG(st.st_mode)) { close(rfd); return 0; }
+        FILE *f = fdopen(rfd, "rb");
+        if (!f) { close(rfd); return 0; }
         char line[512];
         while (fgets(line, sizeof(line), f)) {
             if (strncmp(line, key, klen) == 0 && line[klen] == ' ') {
@@ -1046,12 +1099,15 @@ static int mv_tofu_check_der(const uint8_t *der, size_t dlen, const char *host, 
         }
         fclose(f);
     }
-    int fd = open(path, O_WRONLY | O_CREAT | O_APPEND, 0600);
+    int fd = open(path, O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW, 0600);
     if (fd >= 0) {
-        chmod(path, 0600);
-        char rec[320];
-        int rn = snprintf(rec, sizeof(rec), "%s %s\n", key, fp);
-        if (rn > 0) { ssize_t w = write(fd, rec, (size_t)rn); (void)w; }
+        struct stat st;
+        if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode)) {
+            fchmod(fd, 0600);
+            char rec[320];
+            int rn = snprintf(rec, sizeof(rec), "%s %s\n", key, fp);
+            if (rn > 0) { ssize_t w = write(fd, rec, (size_t)rn); (void)w; }
+        }
         close(fd);
     }
     fprintf(stderr, "[blooddesk] TOFU pinned %s -> sha256:%.16s... (%s)\n", key, fp, path);
@@ -1591,7 +1647,8 @@ static void mv_pbcopy(const uint8_t *data, size_t len) {
 }
 
 static void mv_pbcopy_png(const uint8_t *data, size_t len) {
-    if (!data || len < 8 || len > 16u * 1024u * 1024u) return;
+    static const uint8_t PNG_MAGIC[8] = { 0x89u, 'P', 'N', 'G', 0x0Du, 0x0Au, 0x1Au, 0x0Au };
+    if (!data || len < 8 || len > 16u * 1024u * 1024u || memcmp(data, PNG_MAGIC, 8) != 0) return;
     void *lo = dlopen("/usr/lib/libobjc.A.dylib", RTLD_LAZY);
     void *pb = NULL, *nsCls = NULL, *fSend = NULL;
     void *(*fSel)(const char *) = NULL;
@@ -1781,12 +1838,17 @@ static void *mv_net_thread(void *arg) {
             dec_buf = (uint8_t *)malloc(clen);
             if (!dec_buf) { free(buf); continue; }
             int dl = mv_gcm_open(&a->gcm, seq, pkt + 16, clen, dec_buf);
-            if (dl < 0 && have_pw_keys && !tried_pw_fallback) {
+            if (dl < 0 && pending_init_send && have_pw_keys && !tried_pw_fallback) {
                 tried_pw_fallback = 1;
-                pthread_mutex_lock(&a->send_mu);
-                mv_gcm_init(&a->gcm, pending_c2h_pw, pending_h2c_pw);
-                pthread_mutex_unlock(&a->send_mu);
-                dl = mv_gcm_open(&a->gcm, seq, pkt + 16, clen, dec_buf);
+                MvGcm tmp_gcm;
+                memset(&tmp_gcm, 0, sizeof(tmp_gcm));
+                mv_gcm_init(&tmp_gcm, pending_c2h_pw, pending_h2c_pw);
+                dl = mv_gcm_open(&tmp_gcm, seq, pkt + 16, clen, dec_buf);
+                if (dl >= 16 && memcmp(dec_buf, "BDK1", 4) == 0) {
+                    pthread_mutex_lock(&a->send_mu);
+                    a->gcm = tmp_gcm;
+                    pthread_mutex_unlock(&a->send_mu);
+                }
             }
             if (dl >= 16 && memcmp(dec_buf, "BDK1", 4) == 0) {
                 pkt = dec_buf; pkt_len = (size_t)dl;
@@ -1798,6 +1860,10 @@ static void *mv_net_thread(void *arg) {
                     mv_send_bdk(a, MV_KIND_KEY_REQ, 0, NULL, 0);
                 }
             } else { free(dec_buf); free(buf); continue; }
+        } else if (pkt[4] != MV_KIND_AUTH_CHALLENGE && pkt[4] != MV_KIND_AUTH_OK && pkt[4] != MV_KIND_AUTH_REJECT) {
+            snprintf(a->status_msg, sizeof(a->status_msg), "Rejected unencrypted packet before E2EE");
+            free(buf);
+            break;
         }
 
         uint8_t kind = pkt[4];
