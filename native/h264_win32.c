@@ -516,8 +516,21 @@ static int try_activate_mft(IMFActivate *act, int is_hw_cand, int is_hevc, int i
         IMFMediaType_SetUINT32(inType, &MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT2020);
         IMFMediaType_SetUINT32(inType, &MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_2084);
         IMFMediaType_SetUINT32(inType, &MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT2020_10);
+        hr = IMFTransform_SetInputType(mft, 0, inType, 0);
+    } else {
+        IMFMediaType_SetUINT32(inType, &MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235);
+        IMFMediaType_SetUINT32(inType, &MF_MT_YUV_MATRIX, (h >= 720u) ? MFVideoTransferMatrix_BT709 : MFVideoTransferMatrix_BT601);
+        IMFMediaType_SetUINT32(inType, &MF_MT_VIDEO_PRIMARIES, (h >= 720u) ? MFVideoPrimaries_BT709 : MFVideoPrimaries_SMPTE170M);
+        IMFMediaType_SetUINT32(inType, &MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709);
+        hr = IMFTransform_SetInputType(mft, 0, inType, 0);
+        if (FAILED(hr)) {
+            IMFMediaType_DeleteItem(inType, &MF_MT_VIDEO_NOMINAL_RANGE);
+            IMFMediaType_DeleteItem(inType, &MF_MT_YUV_MATRIX);
+            IMFMediaType_DeleteItem(inType, &MF_MT_VIDEO_PRIMARIES);
+            IMFMediaType_DeleteItem(inType, &MF_MT_TRANSFER_FUNCTION);
+            hr = IMFTransform_SetInputType(mft, 0, inType, 0);
+        }
     }
-    hr = IMFTransform_SetInputType(mft, 0, inType, 0);
     IMFMediaType_Release(inType);
     if (FAILED(hr)) {
         if (gpu_mgr) IMFDXGIDeviceManager_Release(gpu_mgr);
@@ -1914,6 +1927,26 @@ static int32_t on_dxgi_gpu_tex(
             ID3D11VideoContext1_VideoProcessorSetStreamColorSpace1(vc1, g_gpu_vp, 0, in_cs);
             ID3D11VideoContext1_VideoProcessorSetOutputColorSpace1(vc1, g_gpu_vp, DXGI_COLOR_SPACE_YCBCR_STUDIO_G2084_LEFT_P2020);
             ID3D11VideoContext1_Release(vc1);
+        }
+    } else {
+        DXGI_COLOR_SPACE_TYPE out_cs = (g_enc_h >= 720u)
+            ? DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709
+            : DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P601;
+        ID3D11VideoContext1 *vc1 = NULL;
+        if (SUCCEEDED(ID3D11VideoContext_QueryInterface(g_gpu_vctx, &H264_IID_ID3D11VideoContext1, (void **)&vc1)) && vc1) {
+            ID3D11VideoContext1_VideoProcessorSetStreamColorSpace1(vc1, g_gpu_vp, 0, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
+            ID3D11VideoContext1_VideoProcessorSetOutputColorSpace1(vc1, g_gpu_vp, out_cs);
+            ID3D11VideoContext1_Release(vc1);
+        } else {
+            D3D11_VIDEO_PROCESSOR_COLOR_SPACE in_cs;
+            memset(&in_cs, 0, sizeof(in_cs));
+            in_cs.RGB_Range = 0u; // full-range RGB 0..255 desktop
+            ID3D11VideoContext_VideoProcessorSetStreamColorSpace(g_gpu_vctx, g_gpu_vp, 0, &in_cs);
+            D3D11_VIDEO_PROCESSOR_COLOR_SPACE ocs;
+            memset(&ocs, 0, sizeof(ocs));
+            ocs.Nominal_Range = 1u; // 16..235 studio swing
+            ocs.YCbCr_Matrix = (g_enc_h >= 720u) ? 1u : 0u; // 1 = BT.709, 0 = BT.601
+            ID3D11VideoContext_VideoProcessorSetOutputColorSpace(g_gpu_vctx, g_gpu_vp, &ocs);
         }
     }
     ID3D11VideoContext_VideoProcessorSetStreamSourceRect(g_gpu_vctx, g_gpu_vp, 0, TRUE, &src_r);

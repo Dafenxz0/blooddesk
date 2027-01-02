@@ -897,6 +897,9 @@ typedef struct {
     int hevc_unavail;
     uint32_t out_stride;
     uint32_t out_h;
+    int in_full_range; // 1 = 0..255 full range, 0 = 16..235 studio swing
+    int in_bt709;      // 1 = BT.709, 0 = BT.601
+    int cs_dirty;
     int mf_started;
     int64_t pts;
 
@@ -1052,9 +1055,26 @@ static void vp_resize_swapchain(VideoPipeline *v, uint32_t w, uint32_t h) {
     }
 }
 
+static void vp_apply_colorspace(VideoPipeline *v) {
+    if (!v->vctx || !v->vp) return;
+    // D3D11_VIDEO_PROCESSOR_COLOR_SPACE: Nominal_Range 1=16..235 (studio), 2=0..255 (full); YCbCr_Matrix 0=BT.601, 1=BT.709.
+    // Note: opposite numbering from MFNominalRange (1=0..255, 2=16..235).
+    D3D11_VIDEO_PROCESSOR_COLOR_SPACE in_cs;
+    memset(&in_cs, 0, sizeof(in_cs));
+    in_cs.Nominal_Range = v->in_full_range ? 2u : 1u;
+    in_cs.YCbCr_Matrix = v->in_bt709 ? 1u : 0u;
+    ID3D11VideoContext_VideoProcessorSetStreamColorSpace(v->vctx, v->vp, 0, &in_cs);
+    D3D11_VIDEO_PROCESSOR_COLOR_SPACE out_cs;
+    memset(&out_cs, 0, sizeof(out_cs));
+    out_cs.RGB_Range = 0u; // full-range RGB 0..255 output to swapchain
+    ID3D11VideoContext_VideoProcessorSetOutputColorSpace(v->vctx, v->vp, &out_cs);
+    v->cs_dirty = 0;
+}
+
 static int vp_ensure_nv12_pipeline(VideoPipeline *v, uint32_t fw, uint32_t fh) {
     if (!v->gpu_ready) return -1;
     if (v->vp && v->vp_w == fw && v->vp_h == fh && v->nv12_tex && v->in_view) {
+        if (v->cs_dirty) vp_apply_colorspace(v);
         if (!v->out_view) return vp_create_outview(v);
         return 0;
     }
@@ -1097,12 +1117,7 @@ static int vp_ensure_nv12_pipeline(VideoPipeline *v, uint32_t fw, uint32_t fh) {
     }
     if (vp_create_outview(v) != 0) { vp_release_views(v); return -5; }
 
-    // Configure studio-swing BT.709 (HD) or BT.601 (SD) input -> full-range RGB output + obsidian background
-    D3D11_VIDEO_PROCESSOR_COLOR_SPACE in_cs;
-    memset(&in_cs, 0, sizeof(in_cs));
-    in_cs.Nominal_Range = 1; // 16-235 studio swing
-    in_cs.YCbCr_Matrix = (fh >= 720u) ? 1 : 0; // 1 = BT.709, 0 = BT.601
-    ID3D11VideoContext_VideoProcessorSetStreamColorSpace(v->vctx, v->vp, 0, &in_cs);
+    vp_apply_colorspace(v);
     D3D11_VIDEO_COLOR bg;
     memset(&bg, 0, sizeof(bg));
     bg.RGBA.R = 0.043f; bg.RGBA.G = 0.047f; bg.RGBA.B = 0.055f; bg.RGBA.A = 1.0f;
@@ -1127,28 +1142,61 @@ static RECT compute_fit_rect(int win_w, int win_h, int src_w, int src_h) {
     return r;
 }
 
-// Fast BT.601 studio-swing NV12 -> BGRA fallback (used only when D3D11 VideoProcessor unavailable or capturing screenshot)
-static void nv12_to_bgra(const uint8_t *nv12, uint32_t stride, uint32_t aligned_h, uint32_t w, uint32_t h, uint8_t *bgra) {
+// NV12 -> BGRA fallback honoring decoded nominal range (studio 16..235 vs full 0..255) and matrix (BT.601 vs BT.709).
+static void nv12_to_bgra(const uint8_t *nv12, uint32_t stride, uint32_t aligned_h, uint32_t w, uint32_t h, uint8_t *bgra, int full_range, int bt709) {
     const uint8_t *y_plane = nv12;
     const uint8_t *uv_plane = nv12 + (size_t)stride * (size_t)aligned_h;
+    int cy, crv, cgu, cgv, cbu, y_off;
+    if (full_range) {
+        y_off = 0; cy = 256;
+        if (bt709) { crv = 403; cgu = 48;  cgv = 120; cbu = 475; }
+        else       { crv = 359; cgu = 88;  cgv = 183; cbu = 454; }
+    } else {
+        y_off = 16; cy = 298;
+        if (bt709) { crv = 459; cgu = 55;  cgv = 136; cbu = 541; }
+        else       { crv = 409; cgu = 100; cgv = 208; cbu = 516; }
+    }
     for (uint32_t y = 0; y < h; y++) {
         const uint8_t *yr = y_plane + (size_t)y * stride;
         const uint8_t *uvr = uv_plane + (size_t)(y >> 1) * stride;
         uint8_t *dst = bgra + (size_t)y * w * 4u;
         for (uint32_t x = 0; x < w; x++) {
-            int Y = (int)yr[x] - 16;
+            int Y = (int)yr[x] - y_off;
             int U = (int)uvr[(x & ~1u)] - 128;
             int V = (int)uvr[(x & ~1u) + 1] - 128;
             if (Y < 0) Y = 0;
-            int C = 298 * Y + 128;
-            int r = (C + 409 * V) >> 8;
-            int g = (C - 100 * U - 208 * V) >> 8;
-            int b = (C + 516 * U) >> 8;
+            int C = cy * Y + 128;
+            int r = (C + crv * V) >> 8;
+            int g = (C - cgu * U - cgv * V) >> 8;
+            int b = (C + cbu * U) >> 8;
             dst[x * 4 + 0] = (uint8_t)(b < 0 ? 0 : (b > 255 ? 255 : b));
             dst[x * 4 + 1] = (uint8_t)(g < 0 ? 0 : (g > 255 ? 255 : g));
             dst[x * 4 + 2] = (uint8_t)(r < 0 ? 0 : (r > 255 ? 255 : r));
             dst[x * 4 + 3] = 255;
         }
+    }
+}
+
+static void mf_read_output_colorspace(VideoPipeline *v, IMFMediaType *ot) {
+    UINT32 nom = 0, mtx = 0;
+    int full_r = 0;
+    int bt709 = (v->dec_h >= 720u) ? 1 : 0;
+    IMFMediaType *cur = NULL;
+    if (SUCCEEDED(IMFTransform_GetOutputCurrentType(v->dec, 0, &cur)) && cur) {
+        IMFMediaType_GetUINT32(cur, &MF_MT_VIDEO_NOMINAL_RANGE, &nom);
+        IMFMediaType_GetUINT32(cur, &MF_MT_YUV_MATRIX, &mtx);
+        IMFMediaType_Release(cur);
+    }
+    if (nom == 0 && ot) IMFMediaType_GetUINT32(ot, &MF_MT_VIDEO_NOMINAL_RANGE, &nom);
+    if (mtx == 0 && ot) IMFMediaType_GetUINT32(ot, &MF_MT_YUV_MATRIX, &mtx);
+    if (nom == MFNominalRange_0_255) full_r = 1;
+    else if (nom == MFNominalRange_16_235) full_r = 0;
+    if (mtx == MFVideoTransferMatrix_BT709) bt709 = 1;
+    else if (mtx == MFVideoTransferMatrix_BT601) bt709 = 0;
+    if (full_r != v->in_full_range || bt709 != v->in_bt709 || !v->vp) {
+        v->in_full_range = full_r;
+        v->in_bt709 = bt709;
+        v->cs_dirty = 1;
     }
 }
 
@@ -1174,6 +1222,7 @@ static int mf_configure_nv12_out(VideoPipeline *v) {
                 }
                 if (v->out_stride < v->dec_w) v->out_stride = v->dec_w;
                 if (v->out_h < v->dec_h) v->out_h = v->dec_h;
+                mf_read_output_colorspace(v, ot);
                 IMFMediaType_Release(ot);
                 return 0;
             }
@@ -1299,6 +1348,9 @@ retry_codec:
     v->dec_w = w; v->dec_h = h;
     v->dec_is_hevc = try_hevc;
     v->out_stride = w; v->out_h = h;
+    v->in_full_range = 0;
+    v->in_bt709 = (h >= 720u) ? 1 : 0;
+    v->cs_dirty = 1;
     if (mf_configure_nv12_out(v) != 0) {
         vp_destroy_dec(v);
         if (try_hevc) { v->hevc_unavail = 1; try_hevc = 0; goto retry_codec; }
@@ -2030,7 +2082,7 @@ static int vp_drain_outputs(VideoPipeline *v, uint32_t w, uint32_t h, int *prese
                                     if (nb) { v->bgra = nb; v->bgra_cap = need_bgra; }
                                 }
                                 if (v->bgra) {
-                                    nv12_to_bgra(nv12, stride, ah, w, h, v->bgra);
+                                    nv12_to_bgra(nv12, stride, ah, w, h, v->bgra, v->in_full_range, v->in_bt709);
                                     v->bgra_w = w; v->bgra_h = h; v->has_bgra = 1;
                                     if (g_vw.smoke_shot[0] && !g_vw.shot_saved && g_vw.frames_total >= 10) {
                                         vw_save_bmp(g_vw.smoke_shot, v->bgra, w, h);
