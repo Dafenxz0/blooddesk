@@ -697,18 +697,36 @@ static void open_browser_url(const char *url) {
 static int copy_text_linux(const char *txt) {
     if (!txt || !txt[0]) return -1;
     size_t len = strlen(txt);
-    static const char *const cmds[3] = {
-        "wl-copy >/dev/null 2>&1",
-        "xclip -i -selection clipboard >/dev/null 2>&1",
-        "xsel -bi >/dev/null 2>&1",
-    };
+    char *const c_wl[]   = { (char *)"wl-copy", NULL };
+    char *const c_xclip[] = { (char *)"xclip", (char *)"-i", (char *)"-selection", (char *)"clipboard", NULL };
+    char *const c_xsel[]  = { (char *)"xsel", (char *)"-bi", NULL };
+    char *const *cmds[3] = { c_wl, c_xclip, c_xsel };
     for (int i = 0; i < 3; i++) {
-        FILE *p = popen(cmds[i], "w");
-        if (!p) continue;
-        size_t w = fwrite(txt, 1, len, p);
-        int fc = fflush(p);
-        int rc = pclose(p);
-        if (w == len && fc == 0 && rc != -1 && WIFEXITED(rc) && WEXITSTATUS(rc) == 0) return 0;
+        int pfd[2];
+        if (pipe2(pfd, O_CLOEXEC) != 0) continue;
+        pid_t pid = fork();
+        if (pid < 0) { close(pfd[0]); close(pfd[1]); continue; }
+        if (pid == 0) {
+            dup2(pfd[0], STDIN_FILENO);
+            int dn = open("/dev/null", O_WRONLY);
+            if (dn >= 0) { dup2(dn, STDOUT_FILENO); dup2(dn, STDERR_FILENO); close(dn); }
+            close(pfd[0]); close(pfd[1]);
+            execvp(cmds[i][0], cmds[i]);
+            _exit(127);
+        }
+        close(pfd[0]);
+        size_t sent = 0;
+        while (sent < len) {
+            ssize_t w = write(pfd[1], txt + sent, len - sent);
+            if (w > 0) { sent += (size_t)w; continue; }
+            if (w < 0 && errno == EINTR) continue;
+            break;
+        }
+        close(pfd[1]);
+        int st = 0;
+        pid_t wr;
+        while ((wr = waitpid(pid, &st, 0)) < 0 && errno == EINTR) {}
+        if (sent == len && wr == pid && WIFEXITED(st) && WEXITSTATUS(st) == 0) return 0;
     }
     return -1;
 }

@@ -111,7 +111,9 @@ public final class BdkClient {
             store.put(key, fp);
             return fp;
         }
-        if (!saved.equalsIgnoreCase(fp)) {
+        byte[] savedB = saved.toLowerCase(Locale.US).getBytes(StandardCharsets.US_ASCII);
+        byte[] fpB = fp.toLowerCase(Locale.US).getBytes(StandardCharsets.US_ASCII);
+        if (!MessageDigest.isEqual(savedB, fpB)) {
             String oldP = saved.length() > 16 ? saved.substring(0, 16) : saved;
             String newP = fp.length() > 16 ? fp.substring(0, 16) : fp;
             throw new java.security.cert.CertificateException(

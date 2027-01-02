@@ -1805,19 +1805,23 @@ int32_t bd_win_clipboard_get(uint8_t *dst, size_t dst_cap) {
     return posix_clip_exec_read(is_wl ? get_wl : get_x11, dst, dst_cap, dst_cap, 0);
 }
 
+static int32_t posix_clip_exec_write(char *const argv[], const uint8_t *src, size_t len);
+
 int32_t bd_win_clipboard_set(const uint8_t *src, size_t len) {
     if (!src) return -1;
-    posix_ignore_sigpipe();
     const char *wl = getenv("WAYLAND_DISPLAY");
-    const char *cmd = (wl && wl[0])
-        ? "wl-copy 2>/dev/null || xclip -i -selection clipboard 2>/dev/null"
-        : "xclip -i -selection clipboard 2>/dev/null || wl-copy 2>/dev/null";
-    FILE *p = popen(cmd, "w");
-    if (!p) return -1;
-    size_t n = fwrite(src, 1, len, p);
-    int rc = pclose(p);
-    if (n == len && rc == 0 && g_xfixes_avail) g_clip_self_ignore++;
-    return (n == len && rc == 0) ? 0 : -2;
+    char *const set_wl[] = { (char *)"wl-copy", NULL };
+    char *const set_x11[] = { (char *)"xclip", (char *)"-i", (char *)"-selection", (char *)"clipboard", NULL };
+    int32_t rc = (wl && wl[0])
+        ? posix_clip_exec_write(set_wl, src, len)
+        : posix_clip_exec_write(set_x11, src, len);
+    if (rc != 0) {
+        rc = (wl && wl[0])
+            ? posix_clip_exec_write(set_x11, src, len)
+            : posix_clip_exec_write(set_wl, src, len);
+    }
+    if (rc == 0 && g_xfixes_avail) g_clip_self_ignore++;
+    return rc;
 }
 
 #define BD_CLIP_PNG_MAX (4u * 1024u * 1024u)
@@ -2722,29 +2726,52 @@ int32_t bd_display_list(uint8_t *dst, size_t cap) {
     return n > 0 ? n : 0;
 }
 
+static int posix_exec_quiet(char *const argv[]) {
+    pid_t pid = fork();
+    if (pid < 0) return -1;
+    if (pid == 0) {
+        int dn = open("/dev/null", O_WRONLY);
+        if (dn >= 0) { dup2(dn, STDOUT_FILENO); dup2(dn, STDERR_FILENO); close(dn); }
+        execvp(argv[0], argv);
+        _exit(127);
+    }
+    int st = 0;
+    pid_t wr;
+    while ((wr = waitpid(pid, &st, 0)) < 0 && errno == EINTR) {}
+    return (wr == pid && WIFEXITED(st) && WEXITSTATUS(st) == 0) ? 0 : -2;
+}
+
 int32_t bd_display_set_mode(int32_t mon_idx, uint32_t width, uint32_t height, uint32_t hz) {
     (void)mon_idx;
-    if (width < 640u || height < 480u) return -1;
-    char cmd[256];
+    if (width < 640u || height < 480u || width > 7680u || height > 4320u) return -1;
+    uint32_t rate = hz ? (hz > 240u ? 240u : hz) : 60u;
     if (getenv("HYPRLAND_INSTANCE_SIGNATURE")) {
-        snprintf(cmd, sizeof(cmd), "hyprctl keyword monitor ',%ux%u@%u,auto,1' >/dev/null 2>&1", width, height, hz ? hz : 60u);
-        return system(cmd) == 0 ? 0 : -2;
+        char spec[64];
+        snprintf(spec, sizeof(spec), ",%ux%u@%u,auto,1", width, height, rate);
+        char *const argv[] = { (char *)"hyprctl", (char *)"keyword", (char *)"monitor", spec, NULL };
+        return posix_exec_quiet(argv);
     }
-    snprintf(cmd, sizeof(cmd), "xrandr --size %ux%u >/dev/null 2>&1", width, height);
-    return system(cmd) == 0 ? 0 : -2;
+    char sz[32];
+    snprintf(sz, sizeof(sz), "%ux%u", width, height);
+    char *const argv[] = { (char *)"xrandr", (char *)"--size", sz, NULL };
+    return posix_exec_quiet(argv);
 }
 
 int32_t bd_display_vdd_manage(int32_t action, uint32_t width, uint32_t height, uint32_t hz) {
     (void)width; (void)height; (void)hz;
     if (getenv("HYPRLAND_INSTANCE_SIGNATURE")) {
         if (action == 0) return 1;
-        if (action == 1) return system("hyprctl output create headless >/dev/null 2>&1") == 0 ? 1 : -2;
-        if (action == 2) return system("hyprctl output remove HEADLESS-1 >/dev/null 2>&1") == 0 ? 1 : -2;
+        char *const add_a[] = { (char *)"hyprctl", (char *)"output", (char *)"create", (char *)"headless", NULL };
+        char *const del_a[] = { (char *)"hyprctl", (char *)"output", (char *)"remove", (char *)"HEADLESS-1", NULL };
+        if (action == 1) return posix_exec_quiet(add_a) == 0 ? 1 : -2;
+        if (action == 2) return posix_exec_quiet(del_a) == 0 ? 1 : -2;
     }
     if (getenv("SWAYSOCK")) {
         if (action == 0) return 1;
-        if (action == 1) return system("swaymsg create_output >/dev/null 2>&1") == 0 ? 1 : -2;
-        if (action == 2) return system("swaymsg output HEADLESS-1 unplug >/dev/null 2>&1") == 0 ? 1 : -2;
+        char *const add_a[] = { (char *)"swaymsg", (char *)"create_output", NULL };
+        char *const del_a[] = { (char *)"swaymsg", (char *)"output", (char *)"HEADLESS-1", (char *)"unplug", NULL };
+        if (action == 1) return posix_exec_quiet(add_a) == 0 ? 1 : -2;
+        if (action == 2) return posix_exec_quiet(del_a) == 0 ? 1 : -2;
     }
     return 0;
 }
