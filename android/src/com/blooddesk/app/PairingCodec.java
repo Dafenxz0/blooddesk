@@ -308,6 +308,10 @@ public final class PairingCodec {
         if (port <= 0 || port > 65535) return null;
         host = host.toLowerCase(Locale.US);
         if (host.isEmpty() || host.indexOf(' ') >= 0) return null;
+        for (int i = 0; i < host.length(); i++) {
+            char c = host.charAt(i);
+            if (c == '@' || c == '\\' || c == '/' || c <= 0x20 || c == 0x7f) return null;
+        }
         if (expandQuickSlug && host.indexOf('.') < 0 && host.indexOf(':') < 0) {
             host = host + QUICK_TUNNEL_SUFFIX;
         }

@@ -252,6 +252,10 @@ public final class BdkSelfTest {
         assertTrue(PairingCodec.parseAny("180002APSR00YGJ0A050") == null, "20-char PIN above 999999 rejected");
         PairingCodec.Parsed valid20 = PairingCodec.parseAny("180002APSR003RJ0ASTG");
         assertTrue(valid20 != null && valid20.port == 22222 && "123456".equals(valid20.pin) && "10.0.0.9".equals(valid20.host), "valid 20-char code");
+        assertTrue(PairingCodec.parseAny("https://user@desk.example.com#123456") == null, "userinfo is not a host");
+        assertTrue(PairingCodec.parseAny("BDK@desk.example.com/path#123456") == null, "slash in host is rejected");
+        PairingCodec.Parsed pathOk = PairingCodec.parseAny("https://desk.example.com/some/path#123456");
+        assertTrue(pathOk != null && "desk.example.com".equals(pathOk.host) && "123456".equals(pathOk.pin), "URL path is still ignored");
         byte[] zeroPortRaw = new byte[12];
         zeroPortRaw[0] = 10; zeroPortRaw[1] = 0; zeroPortRaw[2] = 0; zeroPortRaw[3] = 1;
         zeroPortRaw[4] = 0; zeroPortRaw[5] = 0;
