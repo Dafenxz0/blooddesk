@@ -3634,6 +3634,7 @@ priv fn serve_ws_session(
     let shell_open = false
     defer { if shell_open { blooddesk.platform.DeskPlatform.shell_close() } }
     let fb: Vec<u8> = []
+    let fb_size = blooddesk.platform.ScreenSize { width: 0, height: 0 }
     let fb_half: Vec<u8> = []
     let enc_opt: Option<blooddesk.codec.TileEncoder> = .None
     let enc_half_opt: Option<blooddesk.codec.TileEncoder> = .None
@@ -5089,11 +5090,11 @@ priv fn serve_ws_session(
                 let hflags = f1
                 if n_bytes == -99 {
                     let cap_fb = try blooddesk.platform.DeskPlatform.capture_rgba(mut fb)
-                    if cap_fb is .Ok(csz) && (csz.width > 0 || want_key) {
+                    if cap_fb is .Ok(csz) && rgba_fallback_ready(mut fb_size, csz, fb.len(), want_key) {
                         let (n2, f2) = blooddesk.platform.DeskPlatform.h264_encode_rgba(
                             fb.view_of(),
-                            full_w,
-                            full_h,
+                            fb_size.width,
+                            fb_size.height,
                             want_key,
                             h264_bitrate,
                             mut jpeg_scratch,
@@ -5173,6 +5174,7 @@ priv fn serve_ws_session(
             } else {
                 let cap_res = try blooddesk.platform.DeskPlatform.capture_rgba(mut fb)
                 if cap_res is .Ok(csz) && csz.width > 0 {
+                    fb_size = csz
                     tile_payload.clear()
                     if quality == 0 {
                         // Lazy TileEncoder allocation: 0 bytes used unless Lossless RAW mode is selected.
@@ -5586,6 +5588,18 @@ priv fn encode_qr_bits(q: blooddesk.qr.QrCode) -> str {
         }
     }
     out.to_str() ?? ""
+}
+
+// Unchanged captures report 0x0. A forced key must use the last RGBA row width,
+// which can differ from the session width even when a rotation preserves the byte count.
+priv fn rgba_fallback_ready(
+    mut saved: blooddesk.platform.ScreenSize,
+    captured: blooddesk.platform.ScreenSize,
+    bytes: u64,
+    want_key: bool,
+) -> bool {
+    if captured.width > 0 { saved = captured } else if !want_key { return false }
+    saved.width > 0 && saved.height > 0 && saved.width.to_u64() * saved.height.to_u64() == bytes / 4
 }
 
 /// Video stream size for a captured desktop: at most 3840x2160, both sides scaled by the same

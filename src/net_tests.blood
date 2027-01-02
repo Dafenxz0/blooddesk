@@ -1,5 +1,17 @@
 namespace blooddesk.net
 
+test "RGBA fallback keeps the rotated row width for an idle keyframe" {
+    let idle = blooddesk.platform.ScreenSize { width: 0, height: 0 }
+    let rotated = blooddesk.platform.ScreenSize { width: 192, height: 320 }
+    let saved = blooddesk.platform.ScreenSize { width: 320, height: 192 }
+    let bytes: u64 = 320 * 192 * 4
+    assert rgba_fallback_ready(mut saved, rotated, bytes, false)
+    assert !rgba_fallback_ready(mut saved, idle, bytes, false)
+    assert rgba_fallback_ready(mut saved, idle, bytes, true)
+    assert saved == rotated
+    assert !rgba_fallback_ready(mut saved, idle, bytes - 4, true)
+}
+
 test "rendezvous handler register lookup relay and ping end-to-end" {
     let dir = blooddesk.session.RendezvousDirectory.new()
     let seed: [u8; 32] = [9; 32]
