@@ -75,6 +75,7 @@ enum {
 
 typedef struct {
     const char *code;
+    const char *name;
     const char *st_session;
     const char *st_online;
     const char *st_ts;
@@ -133,7 +134,7 @@ typedef struct {
 
 static const LangPack LANGS[LANG_COUNT] = {
     // 0: Español
-    { "ES", "En sesión", "En línea · 4G", "Tailscale P2P", "Iniciando...", "Listo · Wi-Fi",
+    { "ES", "Español", "En sesión", "En línea · 4G", "Tailscale P2P", "Iniciando...", "Listo · Wi-Fi",
       "Generando QR...", "Escanea desde BloodDesk Android", "Copiar código de acceso", "Nuevo",
       "Conectar a otro PC", "Pega el código de acceso o IP", "Conectar",
       "Acceso fijo sin asistencia", "Activa", "Desactivada",
@@ -151,7 +152,7 @@ static const LangPack LANGS[LANG_COUNT] = {
       "Configura un servidor Relay para conectar por ID", "No se pudo abrir el túnel Relay",
       "Acceso directo", "Acceso directo creado (%s)", "No se pudo crear el acceso directo" },
     // 1: English
-    { "EN", "In session", "Online · 4G", "Tailscale P2P", "Starting...", "Ready · Wi-Fi",
+    { "EN", "English", "In session", "Online · 4G", "Tailscale P2P", "Starting...", "Ready · Wi-Fi",
       "Generating QR...", "Scan with BloodDesk Android", "Copy access code", "New",
       "Connect to another PC", "Paste access code or IP", "Connect",
       "Unattended persistent access", "Active", "Off",
@@ -169,7 +170,7 @@ static const LangPack LANGS[LANG_COUNT] = {
       "Set a Relay server to connect by Device ID", "Could not start Relay tunnel",
       "Shortcut", "Shortcut created (%s)", "Could not create shortcut" },
     // 2: Français
-    { "FR", "En session", "En ligne · 4G", "Tailscale P2P", "Connexion...", "Prêt",
+    { "FR", "Français", "En session", "En ligne · 4G", "Tailscale P2P", "Connexion...", "Prêt",
       "Chargement QR...", "Scannez avec BloodDesk Android", "Copier le code d'accès", "Nouveau",
       "Connecter un autre PC", "Collez le code d'accès ou IP...", "Connecter",
       "Accès permanent sans présence", "Actif", "Inactif",
@@ -187,7 +188,7 @@ static const LangPack LANGS[LANG_COUNT] = {
       "Configurez un serveur Relais pour l'ID", "Impossible de démarrer le tunnel Relais",
       "Raccourci", "Raccourci créé (%s)", "Impossible de créer le raccourci" },
     // 3: Deutsch
-    { "DE", "Verbunden", "Online · 4G", "Tailscale P2P", "Verbinde...", "Bereit",
+    { "DE", "Deutsch", "Verbunden", "Online · 4G", "Tailscale P2P", "Verbinde...", "Bereit",
       "QR wird geladen...", "Mit BloodDesk Android scannen", "Zugangscode kopieren", "Neu",
       "Mit anderem PC verbinden", "Zugangscode oder IP einfügen...", "Verbinden",
       "Unbeaufsichtigter Zugriff", "Aktiv", "Aus",
@@ -205,7 +206,7 @@ static const LangPack LANGS[LANG_COUNT] = {
       "Relay-Server für Geräte-ID festlegen", "Relay-Tunnel konnte nicht starten",
       "Verknüpfung", "Verknüpfung erstellt (%s)", "Verknüpfung fehlgeschlagen" },
     // 4: Português
-    { "PT", "Em sessão", "Online · 4G", "Tailscale P2P", "Conectando...", "Pronto",
+    { "PT", "Português", "Em sessão", "Online · 4G", "Tailscale P2P", "Conectando...", "Pronto",
       "Carregando QR...", "Escaneie no BloodDesk Android", "Copiar código de acesso", "Novo",
       "Conectar a outro PC", "Cole o código de acesso ou IP...", "Conectar",
       "Acesso fixo sem assistência", "Ativo", "Desligado",
@@ -223,7 +224,7 @@ static const LangPack LANGS[LANG_COUNT] = {
       "Configure um servidor Relay para conectar por ID", "Não foi possível iniciar o túnel Relay",
       "Atalho", "Atalho criado (%s)", "Não foi possível criar atalho" },
     // 5: Italiano
-    { "IT", "In sessione", "Online · 4G", "Tailscale P2P", "Connessione...", "Pronto",
+    { "IT", "Italiano", "In sessione", "Online · 4G", "Tailscale P2P", "Connessione...", "Pronto",
       "Caricamento QR...", "Scansiona con BloodDesk Android", "Copia codice di accesso", "Nuovo",
       "Connetti a un altro PC", "Incolla codice di accesso o IP...", "Connetti",
       "Accesso fisso non presidiato", "Attivo", "Spento",
@@ -241,7 +242,7 @@ static const LangPack LANGS[LANG_COUNT] = {
       "Imposta un server Relay per connetterti per ID", "Impossibile avviare il tunnel Relay",
       "Scorciatoia", "Scorciatoia creata (%s)", "Impossibile creare scorciatoia" },
     // 6: 日本語
-    { "JA", "接続中", "オンライン · 4G", "Tailscale P2P", "接続中...", "待機中",
+    { "JA", "日本語", "接続中", "オンライン · 4G", "Tailscale P2P", "接続中...", "待機中",
       "QR読込中...", "BloodDesk Androidでスキャン", "アクセスコードをコピー", "更新",
       "他のPCに接続", "アクセスコードまたはIPを入力...", "接続",
       "常時リモートアクセス", "有効", "無効",
@@ -259,7 +260,7 @@ static const LangPack LANGS[LANG_COUNT] = {
       "ID接続にはRelayサーバーを設定してください", "Relayトンネルを開始できませんでした",
       "ショートカット", "作成済み (%s)", "作成できませんでした" },
     // 7: 中文
-    { "ZH", "会话中", "在线 · 4G", "Tailscale 直连", "连接中...", "就绪",
+    { "ZH", "中文", "会话中", "在线 · 4G", "Tailscale 直连", "连接中...", "就绪",
       "正在生成二维码...", "使用 BloodDesk Android 扫码", "复制访问码", "刷新",
       "连接到其他电脑", "粘贴访问码或 IP 地址...", "连接",
       "无人值守固定访问", "已开启", "未开启",
@@ -338,7 +339,11 @@ typedef enum {
     ACT_TOGGLE_CHANNEL,
     ACT_RECENT_BASE = 100,
     ACT_RECENT_DEL_BASE = 200,
-    ACT_RECENT_EDIT_BASE = 300
+    ACT_RECENT_EDIT_BASE = 300,
+    ACT_LANG_PICK_BASE = 400,
+    ACT_LANG_DISMISS = 408,
+    ACT_LANG_SCROLLBAR = 409,
+    ACT_LANG_PANEL = 410
 } ActionId;
 
 typedef struct {
@@ -380,6 +385,18 @@ typedef struct {
     int fast_poll;
 
     int lang;
+    int lang_menu_open;
+    int lang_scroll_y;
+    int lang_wheel_acc;
+    int lang_drag_active;
+    int lang_drag_start_y;
+    int lang_drag_start_scroll;
+    int lang_max_scroll;
+    RECT lang_btn_rc;
+    RECT lang_panel_rc;
+    RECT lang_view_rc;
+    RECT lang_track_rc;
+    RECT lang_thumb_rc;
     int target_fps;
     int autostart_on;
     int has_unattended;
@@ -487,12 +504,14 @@ static void fill_rect(int x, int y, int rw, int rh, uint32_t col) {
     }
 }
 
+static int g_clip_x0, g_clip_y0, g_clip_x1, g_clip_y1;
+
 static void fill_round_rect(int x, int y, int rw, int rh, float rad, uint32_t fill, uint32_t border) {
     if (rw <= 0 || rh <= 0) return;
-    int x0 = x - 1 < 0 ? 0 : x - 1;
-    int y0 = y - 1 < 0 ? 0 : y - 1;
-    int x1 = x + rw + 1 > g_app.w ? g_app.w : x + rw + 1;
-    int y1 = y + rh + 1 > g_app.h ? g_app.h : y + rh + 1;
+    int x0 = x - 1 < g_clip_x0 ? g_clip_x0 : x - 1;
+    int y0 = y - 1 < g_clip_y0 ? g_clip_y0 : y - 1;
+    int x1 = x + rw + 1 > g_clip_x1 ? g_clip_x1 : x + rw + 1;
+    int y1 = y + rh + 1 > g_clip_y1 ? g_clip_y1 : y + rh + 1;
     float cx = (float)x + (float)rw * 0.5f;
     float cy = (float)y + (float)rh * 0.5f;
     float hx = (float)rw * 0.5f - rad;
@@ -531,10 +550,10 @@ static void fill_circle(float cx, float cy, float rad, uint32_t col) {
     int y0 = (int)floorf(cy - rad - 1.0f);
     int x1 = (int)ceilf(cx + rad + 1.0f);
     int y1 = (int)ceilf(cy + rad + 1.0f);
-    if (x0 < 0) x0 = 0;
-    if (y0 < 0) y0 = 0;
-    if (x1 > g_app.w) x1 = g_app.w;
-    if (y1 > g_app.h) y1 = g_app.h;
+    if (x0 < g_clip_x0) x0 = g_clip_x0;
+    if (y0 < g_clip_y0) y0 = g_clip_y0;
+    if (x1 > g_clip_x1) x1 = g_clip_x1;
+    if (y1 > g_clip_y1) y1 = g_clip_y1;
     for (int py = y0; py < y1; py++) {
         float dy = ((float)py + 0.5f) - cy;
         uint32_t *row = g_app.px + (size_t)py * (size_t)g_app.w;
@@ -2550,6 +2569,107 @@ static void layout_edit_controls(void) {
     layout_rename_control();
 }
 
+static void close_lang_menu(void) {
+    g_app.lang_menu_open = 0;
+    g_app.lang_drag_active = 0;
+    g_app.lang_scroll_y = 0;
+    g_app.lang_wheel_acc = 0;
+    if (g_app.hover_id >= ACT_LANG_PICK_BASE && g_app.hover_id <= ACT_LANG_PANEL) g_app.hover_id = ACT_NONE;
+    if (g_app.press_id >= ACT_LANG_PICK_BASE && g_app.press_id <= ACT_LANG_PANEL) g_app.press_id = ACT_NONE;
+    if (GetCapture() == g_app.hwnd) ReleaseCapture();
+}
+
+static void lang_menu_set_scroll(int sy) {
+    if (sy < 0) sy = 0;
+    if (sy > g_app.lang_max_scroll) sy = g_app.lang_max_scroll;
+    g_app.lang_scroll_y = sy;
+}
+
+static void draw_lang_menu(int W, int H) {
+    if (!g_app.lang_menu_open) return;
+    add_hit(0, 0, W, H, ACT_LANG_DISMISS);
+
+    int pad = dp(4), gap = dp(2), row_h = dp(28), panel_w = dp(120);
+    int rows_h = LANG_COUNT * row_h + (LANG_COUNT - 1) * gap;
+    int content_h = rows_h + pad * 2;
+    int margin = dp(8);
+    int x = g_app.lang_btn_rc.right - panel_w;
+    int y = g_app.lang_btn_rc.bottom + dp(4);
+    if (x + panel_w > W - margin) x = W - margin - panel_w;
+    if (x < margin) x = margin;
+    int max_h = H - margin - y;
+    if (max_h < 0) max_h = 0;
+    int panel_h = content_h < max_h ? content_h : max_h;
+    int view_h = panel_h - pad * 2;
+    if (view_h < 0) view_h = 0;
+    int max_scroll = rows_h - view_h;
+    if (max_scroll < 0) max_scroll = 0;
+    if (g_app.lang_scroll_y > max_scroll) g_app.lang_scroll_y = max_scroll;
+    if (g_app.lang_scroll_y < 0) g_app.lang_scroll_y = 0;
+
+    int view_x = x + pad, view_y = y + pad, view_w = panel_w - pad * 2;
+    g_app.lang_panel_rc.left = x; g_app.lang_panel_rc.top = y;
+    g_app.lang_panel_rc.right = x + panel_w; g_app.lang_panel_rc.bottom = y + panel_h;
+    g_app.lang_view_rc.left = view_x; g_app.lang_view_rc.top = view_y;
+    g_app.lang_view_rc.right = view_x + view_w; g_app.lang_view_rc.bottom = view_y + view_h;
+    g_app.lang_max_scroll = max_scroll;
+
+    fill_round_rect(x, y, panel_w, panel_h, (float)dp(9), C_SURFACE, C_BORDER_HI);
+    if (panel_h > 0) add_hit(x, y, panel_w, panel_h, ACT_LANG_PANEL);
+
+    int has_scroll = (max_scroll > 0);
+    int track_w = dp(6);
+    int rows_w = panel_w - pad * 2 - (has_scroll ? track_w + dp(4) : 0);
+    if (rows_w < dp(32)) rows_w = dp(32);
+
+    int old_x0 = g_clip_x0, old_y0 = g_clip_y0, old_x1 = g_clip_x1, old_y1 = g_clip_y1;
+    g_clip_x0 = view_x; g_clip_y0 = view_y; g_clip_x1 = view_x + view_w; g_clip_y1 = view_y + view_h;
+    int saved_dc = SaveDC(g_app.mem_dc);
+    if (saved_dc) IntersectClipRect(g_app.mem_dc, view_x, view_y, view_x + view_w, view_y + view_h);
+    for (int i = 0; i < LANG_COUNT; i++) {
+        int ry = view_y + i * (row_h + gap) - g_app.lang_scroll_y;
+        if (ry + row_h <= view_y || ry >= view_y + view_h) continue;
+        ActionId rid = (ActionId)(ACT_LANG_PICK_BASE + i);
+        int hov = (g_app.hover_id == rid);
+        int prs = (g_app.press_id == rid);
+        uint32_t bg = prs ? C_SURFACE_PR : (hov ? C_SURFACE_HI : C_SURFACE);
+        fill_round_rect(view_x, ry, rows_w, row_h, (float)dp(6), bg, bg);
+        int sel = (i == g_app.lang % LANG_COUNT);
+        if (sel) fill_circle((float)(view_x + dp(10)), (float)(ry + row_h / 2), (float)dp(2), C_CRIMSON_HI);
+        draw_text_utf8(LANGS[i].name, view_x + (sel ? dp(18) : dp(10)), ry,
+            rows_w - (sel ? dp(22) : dp(14)), row_h, g_app.f_small,
+            (sel || hov) ? C_TEXT : C_SEC, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        int hit_top = ry < view_y ? view_y : ry;
+        int hit_bot = ry + row_h > view_y + view_h ? view_y + view_h : ry + row_h;
+        if (hit_bot > hit_top) add_hit(view_x, hit_top, rows_w, hit_bot - hit_top, rid);
+    }
+    if (saved_dc) RestoreDC(g_app.mem_dc, saved_dc);
+    g_clip_x0 = old_x0; g_clip_y0 = old_y0; g_clip_x1 = old_x1; g_clip_y1 = old_y1;
+
+    if (has_scroll) {
+        int tx = x + panel_w - dp(4) - track_w;
+        int ty = view_y;
+        int th = view_h;
+        int thumb_h = (th * th) / rows_h;
+        if (thumb_h < dp(24)) thumb_h = dp(24);
+        if (thumb_h > th) thumb_h = th;
+        int thumb_y = ty;
+        if (th > thumb_h) thumb_y = ty + ((th - thumb_h) * g_app.lang_scroll_y) / max_scroll;
+        g_app.lang_track_rc.left = tx; g_app.lang_track_rc.top = ty;
+        g_app.lang_track_rc.right = tx + track_w; g_app.lang_track_rc.bottom = ty + th;
+        g_app.lang_thumb_rc.left = tx; g_app.lang_thumb_rc.top = thumb_y;
+        g_app.lang_thumb_rc.right = tx + track_w; g_app.lang_thumb_rc.bottom = thumb_y + thumb_h;
+        fill_round_rect(tx, ty, track_w, th, (float)track_w * 0.5f, C_BG, C_BG);
+        int s_hov = (g_app.hover_id == ACT_LANG_SCROLLBAR || g_app.lang_drag_active);
+        uint32_t thumb_col = s_hov ? C_SEC : C_BORDER_HI;
+        fill_round_rect(tx, thumb_y, track_w, thumb_h, (float)track_w * 0.5f, thumb_col, thumb_col);
+        add_hit(tx, ty, track_w, th, ACT_LANG_SCROLLBAR);
+    } else {
+        memset(&g_app.lang_track_rc, 0, sizeof(RECT));
+        memset(&g_app.lang_thumb_rc, 0, sizeof(RECT));
+    }
+}
+
 static void paint_app(HDC hdc) {
     RECT cr;
     GetClientRect(g_app.hwnd, &cr);
@@ -2557,6 +2677,7 @@ static void paint_app(HDC hdc) {
     if (W < 64 || H < 64) return;
     ensure_backbuffer(W, H);
     g_app.hit_count = 0;
+    g_clip_x0 = 0; g_clip_y0 = 0; g_clip_x1 = W; g_clip_y1 = H;
     const LangPack *lp = L();
 
     int sb_w = dp(312);
@@ -2722,9 +2843,19 @@ static void paint_app(HDC hdc) {
     }
     draw_text_utf8(lp->connect_title, mx, dp(22), mw - hdr_right, dp(28), g_app.f_h1, C_TEXT, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
     draw_button(mx + mw - dp(62) - ch_w, dp(22), ch_w, dp(28), g_app.update_nightly ? "Nightly" : "Stable", ACT_TOGGLE_CHANNEL, 0, g_app.f_small);
+    int lang_bx = mx + mw - dp(56), lang_by = dp(22), lang_bw = dp(56), lang_bh = dp(28);
+    g_app.lang_btn_rc.left = lang_bx; g_app.lang_btn_rc.top = lang_by;
+    g_app.lang_btn_rc.right = lang_bx + lang_bw; g_app.lang_btn_rc.bottom = lang_by + lang_bh;
     char lang_lbl[16];
-    snprintf(lang_lbl, sizeof(lang_lbl), "%s \xE2\x96\xBE", lp->code);
-    draw_button(mx + mw - dp(56), dp(22), dp(56), dp(28), lang_lbl, ACT_CYCLE_LANG, 0, g_app.f_small);
+    snprintf(lang_lbl, sizeof(lang_lbl), "%s %s", lp->code, g_app.lang_menu_open ? "\xE2\x96\xB4" : "\xE2\x96\xBE");
+    if (g_app.lang_menu_open) {
+        fill_round_rect(lang_bx, lang_by, lang_bw, lang_bh, (float)dp(9), C_SURFACE_HI, C_BORDER_HI);
+        draw_text_utf8(lang_lbl, lang_bx + dp(6), lang_by, lang_bw - dp(12), lang_bh, g_app.f_small,
+            C_TEXT, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        add_hit(lang_bx, lang_by, lang_bw, lang_bh, ACT_CYCLE_LANG);
+    } else {
+        draw_button(lang_bx, lang_by, lang_bw, lang_bh, lang_lbl, ACT_CYCLE_LANG, 0, g_app.f_small);
+    }
 
     // Primary connect input (with live focus hairline!) + single crimson CTA
     int btn_w = dp(104);
@@ -2902,6 +3033,7 @@ static void paint_app(HDC hdc) {
         draw_text_utf8(g_app.toast_msg, mx + mw - tw + dp(22), ty, tw - dp(30), th, g_app.f_small, C_TEXT, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
     }
 
+    draw_lang_menu(W, H);
     BitBlt(hdc, 0, 0, W, H, g_app.mem_dc, 0, 0, SRCCOPY);
 }
 
@@ -3006,11 +3138,25 @@ static void on_action(ActionId id) {
     } else if (id == ACT_PICK_SOURCE) {
         pick_capture_source_menu();
     } else if (id == ACT_CYCLE_LANG) {
-        g_app.lang = (g_app.lang + 1) % LANG_COUNT;
-        save_config();
-        InvalidateRect(g_app.edit_remote, NULL, TRUE);
-        InvalidateRect(g_app.edit_pass, NULL, TRUE);
-        if (g_app.edit_relay) InvalidateRect(g_app.edit_relay, NULL, TRUE);
+        if (g_app.lang_menu_open) {
+            close_lang_menu();
+        } else {
+            g_app.lang_menu_open = 1;
+            g_app.lang_scroll_y = 0;
+            g_app.lang_wheel_acc = 0;
+        }
+    } else if (id == ACT_LANG_DISMISS) {
+        if (g_app.lang_menu_open) close_lang_menu();
+    } else if (id >= ACT_LANG_PICK_BASE && id < ACT_LANG_PICK_BASE + LANG_COUNT) {
+        int pick = (int)(id - ACT_LANG_PICK_BASE);
+        close_lang_menu();
+        if (pick != g_app.lang % LANG_COUNT) {
+            g_app.lang = pick;
+            save_config();
+            InvalidateRect(g_app.edit_remote, NULL, TRUE);
+            InvalidateRect(g_app.edit_pass, NULL, TRUE);
+            if (g_app.edit_relay) InvalidateRect(g_app.edit_relay, NULL, TRUE);
+        }
     } else if (id == ACT_CONNECT) {
         wchar_t wbuf[256] = {0};
         char buf[512] = {0};
@@ -3131,6 +3277,7 @@ static LRESULT CALLBACK gui_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 return 0;
             }
             layout_edit_controls();
+            if (g_app.lang_menu_open) close_lang_menu();
             InvalidateRect(hwnd, NULL, FALSE);
             return 0;
         case WM_GETMINMAXINFO: {
@@ -3164,7 +3311,30 @@ static LRESULT CALLBACK gui_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
             return 0;
         }
+        case WM_ACTIVATE:
+            if (LOWORD(wp) == WA_INACTIVE && g_app.lang_menu_open) {
+                close_lang_menu();
+                InvalidateRect(hwnd, NULL, FALSE);
+            }
+            break;
         case WM_MOUSEWHEEL: {
+            if (g_app.lang_menu_open) {
+                POINT pt = { (short)LOWORD(lp), (short)HIWORD(lp) };
+                ScreenToClient(hwnd, &pt);
+                if (PtInRect(&g_app.lang_panel_rc, pt) && g_app.lang_max_scroll > 0) {
+                    int delta = GET_WHEEL_DELTA_WPARAM(wp);
+                    g_app.lang_wheel_acc += delta * dp(42);
+                    int move = g_app.lang_wheel_acc / WHEEL_DELTA;
+                    g_app.lang_wheel_acc -= move * WHEEL_DELTA;
+                    if (move != 0) {
+                        int before = g_app.lang_scroll_y;
+                        lang_menu_set_scroll(g_app.lang_scroll_y - move);
+                        if (g_app.lang_scroll_y == before) g_app.lang_wheel_acc = 0;
+                        InvalidateRect(hwnd, NULL, FALSE);
+                    }
+                }
+                return 0;
+            }
             if (g_app.recent_count > g_app.recent_visible && g_app.recent_visible > 0) {
                 POINT pt = { (short)LOWORD(lp), (short)HIWORD(lp) };
                 ScreenToClient(hwnd, &pt);
@@ -3182,7 +3352,22 @@ static LRESULT CALLBACK gui_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
             return 0;
         }
+        case WM_MOUSEHWHEEL:
+            if (g_app.lang_menu_open) return 0;
+            break;
         case WM_MOUSEMOVE: {
+            if (g_app.lang_drag_active) {
+                int y = (short)HIWORD(lp);
+                int track_h = g_app.lang_track_rc.bottom - g_app.lang_track_rc.top;
+                int thumb_h = g_app.lang_thumb_rc.bottom - g_app.lang_thumb_rc.top;
+                int travel = track_h - thumb_h;
+                if (travel > 0 && g_app.lang_max_scroll > 0) {
+                    int dy = y - g_app.lang_drag_start_y;
+                    lang_menu_set_scroll(g_app.lang_drag_start_scroll + (dy * g_app.lang_max_scroll) / travel);
+                    InvalidateRect(hwnd, NULL, FALSE);
+                }
+                return 0;
+            }
             if (!g_app.tracking_mouse) {
                 TRACKMOUSEEVENT tme = { sizeof(tme), TME_LEAVE, hwnd, 0 };
                 if (TrackMouseEvent(&tme)) g_app.tracking_mouse = 1;
@@ -3202,18 +3387,46 @@ static LRESULT CALLBACK gui_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
             return 0;
         case WM_SETCURSOR:
-            if (LOWORD(lp) == HTCLIENT && g_app.hover_id != ACT_NONE) {
+            if (LOWORD(lp) == HTCLIENT && g_app.hover_id != ACT_NONE &&
+                g_app.hover_id != ACT_LANG_DISMISS && g_app.hover_id != ACT_LANG_PANEL) {
                 SetCursor(LoadCursorA(NULL, IDC_HAND));
                 return TRUE;
             }
             break;
         case WM_LBUTTONDOWN: {
-            ActionId h = hit_test((short)LOWORD(lp), (short)HIWORD(lp));
+            int mxp = (short)LOWORD(lp), myp = (short)HIWORD(lp);
+            ActionId h = hit_test(mxp, myp);
+            if (g_app.lang_menu_open && h == ACT_LANG_SCROLLBAR) {
+                POINT pt = { mxp, myp };
+                if (PtInRect(&g_app.lang_thumb_rc, pt)) {
+                    g_app.lang_drag_active = 1;
+                    g_app.lang_drag_start_y = myp;
+                    g_app.lang_drag_start_scroll = g_app.lang_scroll_y;
+                    g_app.press_id = ACT_LANG_SCROLLBAR;
+                    g_app.hover_id = ACT_LANG_SCROLLBAR;
+                    SetCapture(hwnd);
+                } else if (PtInRect(&g_app.lang_track_rc, pt)) {
+                    g_app.press_id = ACT_NONE;
+                    int page = (g_app.lang_view_rc.bottom - g_app.lang_view_rc.top) - dp(28);
+                    if (page < dp(28)) page = dp(28);
+                    if (myp < g_app.lang_thumb_rc.top) lang_menu_set_scroll(g_app.lang_scroll_y - page);
+                    else lang_menu_set_scroll(g_app.lang_scroll_y + page);
+                }
+                InvalidateRect(hwnd, NULL, FALSE);
+                return 0;
+            }
             g_app.press_id = h;
             if (h != ACT_NONE) InvalidateRect(hwnd, NULL, FALSE);
             return 0;
         }
         case WM_LBUTTONUP: {
+            if (g_app.lang_drag_active) {
+                g_app.lang_drag_active = 0;
+                g_app.press_id = ACT_NONE;
+                if (GetCapture() == hwnd) ReleaseCapture();
+                InvalidateRect(hwnd, NULL, FALSE);
+                return 0;
+            }
             ActionId h = hit_test((short)LOWORD(lp), (short)HIWORD(lp));
             ActionId p = g_app.press_id;
             g_app.press_id = ACT_NONE;
@@ -3221,6 +3434,13 @@ static LRESULT CALLBACK gui_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             else InvalidateRect(hwnd, NULL, FALSE);
             return 0;
         }
+        case WM_CAPTURECHANGED:
+            if (g_app.lang_drag_active) {
+                g_app.lang_drag_active = 0;
+                g_app.press_id = ACT_NONE;
+                InvalidateRect(hwnd, NULL, FALSE);
+            }
+            return 0;
         case WM_TIMER:
             if (wp == ID_TIMER_POLL) poll_pipes();
             return 0;
@@ -3442,6 +3662,11 @@ int32_t bd_gui_run(int32_t auto_wan) {
                 SetFocus(fc == g_app.edit_remote ? g_app.edit_pass : (fc == g_app.edit_pass ? g_app.edit_relay : g_app.edit_remote));
                 continue;
             } else if (m.wParam == VK_ESCAPE) {
+                if (g_app.lang_menu_open) {
+                    close_lang_menu();
+                    InvalidateRect(g_app.hwnd, NULL, FALSE);
+                    continue;
+                }
                 if (GetFocus() == g_app.edit_rename) { finish_rename_recent(0); SetFocus(g_app.hwnd); continue; }
                 SetFocus(g_app.hwnd);
                 continue;
