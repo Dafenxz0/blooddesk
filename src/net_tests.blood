@@ -533,3 +533,14 @@ test "verify_auth_proof strictly requires v4 flags=2 bound proof and rejects leg
     let (bok, bupg, _, _) = verify_auth_proof(2, pl.view_of(), nonce, c_pk, "482917", "")
     assert !bok && !bupg
 }
+
+test "extract_request_token and is_loopback_host reject non-ascii prefix boundaries safely" {
+    assert extract_request_token("GET /api/status HTTP/1.1\r\nAuthorization: Beareré tok123\r\n\r\n", "GET /api/status HTTP/1.1") == ""
+    assert extract_request_token("GET /api/status HTTP/1.1\r\nAuthorization: Bearer tok123\r\n\r\n", "GET /api/status HTTP/1.1") == "tok123"
+    assert !is_loopback_host("localhosté:8080")
+    assert !is_loopback_host("127.0.0.1é:8080")
+    assert !is_loopback_host("[::1]é:8080")
+    assert is_loopback_host("LocalHost:8080")
+    assert is_loopback_host("127.0.0.1:8080")
+    assert is_loopback_host("[::1]:8080")
+}
