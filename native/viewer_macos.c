@@ -1705,7 +1705,27 @@ static void mv_pbcopy_png(const uint8_t *data, size_t len) {
     pthread_mutex_unlock(&g_mv_pb_mu);
 }
 
-static void mv_sync_pbpaste_to_host(MvApp *a) {
+#define MV_CLIP_IMAGE_MAX (4u * 1024u * 1024u) // MAX_CLIPBOARD_IMAGE_BYTES on the host
+
+// PNG data of the image on the pasteboard (TIFF, which some Mac apps copy, is converted). Autoreleased, or NULL.
+static void *mv_pb_png(void *pb, void *nsCls, void *(*fSel)(const char *), void *fSend) {
+    void *(*str)(void *, void *, const char *) = (void *(*)(void *, void *, const char *))fSend;
+    void *(*msg1)(void *, void *, void *) = (void *(*)(void *, void *, void *))fSend;
+    void *png = msg1(pb, fSel("dataForType:"), str(nsCls, fSel("stringWithUTF8String:"), "public.png"));
+    if (png) return png;
+    void *tiff = msg1(pb, fSel("dataForType:"), str(nsCls, fSel("stringWithUTF8String:"), "public.tiff"));
+    void *lo = dlopen("/usr/lib/libobjc.A.dylib", RTLD_LAZY);
+    void *(*fCls)(const char *) = lo ? (void *(*)(const char *))dlsym(lo, "objc_getClass") : NULL;
+    if (!tiff || !fCls) return NULL;
+    void *rep = msg1(fCls("NSBitmapImageRep"), fSel("imageRepWithData:"), tiff);
+    void *props = ((void *(*)(void *, void *))fSend)(fCls("NSDictionary"), fSel("dictionary"));
+    return rep ? ((void *(*)(void *, void *, unsigned long, void *))fSend)(rep, fSel("representationUsingType:properties:"), 4UL /* PNG */, props) : NULL;
+}
+
+// Returns 0 when the copied image is too large to send: pasting would insert older content on the host.
+static int mv_sync_pbpaste_to_host(MvApp *a) {
+    int can_paste = 1;
+    uint8_t kind = MV_KIND_CLIPBOARD;
     uint8_t *copy = NULL;
     size_t copy_len = 0;
     pthread_mutex_lock(&g_mv_pb_mu);
@@ -1715,7 +1735,7 @@ static void mv_sync_pbpaste_to_host(MvApp *a) {
     void (*fPop)(void *) = NULL;
     if (!mv_pb_load(&pb, &nsCls, &fSel, &fSend, &fPP, &fPop)) {
         pthread_mutex_unlock(&g_mv_pb_mu);
-        return;
+        return 1;
     }
     void *pool = fPP ? fPP() : NULL;
     void *types = ((void *(*)(void *, void *))fSend)(pb, fSel("types"));
@@ -1732,7 +1752,7 @@ static void mv_sync_pbpaste_to_host(MvApp *a) {
         void *ptype = ((void *(*)(void *, void *, const char *))fSend)(nsCls, fSel("stringWithUTF8String:"), "public.utf8-plain-text");
         void *ns = ptype ? ((void *(*)(void *, void *, void *))fSend)(pb, fSel("stringForType:"), ptype) : NULL;
         const char *u = ns ? ((const char *(*)(void *, void *))fSend)(ns, fSel("UTF8String")) : NULL;
-        if (u) {
+        if (u && u[0]) {
             size_t n = strlen(u);
             if (n > 0) {
                 n = mv_clip_text_len((const uint8_t *)u, n);
@@ -1742,14 +1762,26 @@ static void mv_sync_pbpaste_to_host(MvApp *a) {
                     copy_len = n;
                 }
             }
+        } else {
+            void *png = mv_pb_png(pb, nsCls, fSel, fSend);
+            unsigned long n = png ? ((unsigned long (*)(void *, void *))fSend)(png, fSel("length")) : 0;
+            if (n > MV_CLIP_IMAGE_MAX) {
+                fprintf(stderr, "[blooddesk] Copied image is too large to paste (max 4 MB)\n");
+                can_paste = 0;
+            } else if (n >= 8 && (copy = (uint8_t *)malloc(n)) != NULL) {
+                memcpy(copy, ((const void *(*)(void *, void *))fSend)(png, fSel("bytes")), n);
+                copy_len = n;
+                kind = MV_KIND_CLIPBOARD_IMAGE;
+            }
         }
     }
     if (pool && fPop) fPop(pool);
     pthread_mutex_unlock(&g_mv_pb_mu);
     if (copy && copy_len > 0) {
-        mv_send_bdk(a, MV_KIND_CLIPBOARD, 0, copy, copy_len);
+        mv_send_bdk(a, kind, 0, copy, copy_len);
     }
     free(copy);
+    return can_paste;
 }
 
 static void mv_pbkdf2_hmac_sha256(const uint8_t *pw, size_t pw_len, const char *salt_hex, uint32_t iter, uint8_t out[32]) {
@@ -2589,21 +2621,21 @@ int32_t bd_viewer_run(const uint8_t *target, size_t target_len, const uint8_t *p
                         forward_to_app = 0;
                     } else if (is_down && has_cmd) {
                         // Defer Cmd as Ctrl only when paired with another key (never sends lone Win tap / Start menu!).
-                        if (kc == 9 /* V */) mv_sync_pbpaste_to_host(&app);
+                        int can_paste = kc != 9 /* V */ || mv_sync_pbpaste_to_host(&app);
                         if (!cmd_sent_ctrl && !ctrl_held) {
                             mv_send_key(&app, 0x11, 1);
                             cmd_sent_ctrl = 1;
                         }
                         uint16_t vk = mv_mac_keycode_to_vk(kc);
-                        if (vk && vk != 0x5B) {
+                        if (vk && vk != 0x5B && can_paste) {
                             held_vks[vk & 0xFFu] = 1;
                             mv_send_key(&app, vk, 1);
                         }
                         forward_to_app = 0;
                     } else {
-                        if (is_down && kc == 9 && has_ctrl) mv_sync_pbpaste_to_host(&app);
+                        int can_paste = !(is_down && kc == 9 && has_ctrl) || mv_sync_pbpaste_to_host(&app);
                         uint16_t vk = mv_mac_keycode_to_vk(kc);
-                        if (vk && vk != 0x5B) {
+                        if (vk && vk != 0x5B && can_paste) {
                             held_vks[vk & 0xFFu] = (uint8_t)(is_down ? 1 : 0);
                             mv_send_key(&app, vk, is_down);
                             forward_to_app = 0;
