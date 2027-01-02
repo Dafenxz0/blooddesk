@@ -2791,7 +2791,7 @@ priv fn extract_request_token(req_text: str, req_line: str) -> str {
     }
     if blooddesk.web.find_http_header(req_text, "authorization") is .Some(v) {
         let t = v.trim()
-        if t.len() > 7 && ascii_eq_ignore_case(t[0..7], "bearer ") {
+        if t.len() > 7 && ascii_starts_with_ignore_case(t, "bearer ") {
             let b = t[7..t.len()].trim()
             if !b.is_empty() { return b }
         }
@@ -3217,13 +3217,13 @@ priv fn is_loopback_host(host: str) -> bool {
     if ascii_eq_ignore_case(host, "localhost") || host == "127.0.0.1" || host == "[::1]" {
         return true
     }
-    if host.len() > 10 && ascii_eq_ignore_case(host[0..10], "localhost:") {
+    if host.len() > 10 && ascii_starts_with_ignore_case(host, "localhost:") {
         return valid_optional_port(host[10..])
     }
-    if host.len() > 10 && host[0..10] == "127.0.0.1:" {
+    if host.len() > 10 && host.starts_with("127.0.0.1:") {
         return valid_optional_port(host[10..])
     }
-    if host.len() > 6 && host[0..6] == "[::1]:" {
+    if host.len() > 6 && host.starts_with("[::1]:") {
         return valid_optional_port(host[6..])
     }
     false
