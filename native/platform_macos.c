@@ -153,6 +153,8 @@ static pCFDataCreate g_CFDataCreate;
 static pCFDictionaryCreateMutable g_CFDictionaryCreateMutable;
 static pCFDictionarySetValue g_CFDictionarySetValue;
 static pCFNumberCreate g_CFNumberCreate;
+static CFArrayRef (*g_CFArrayCreate)(CFAllocatorRef, const void **, CFIndex, const void *);
+static const void *g_kCFTypeArrayCallBacks;
 static pCFStringCreateWithCString g_CFStringCreateWithCString;
 static pCGDisplayCopyAllDisplayModes g_CGDisplayCopyAllDisplayModes;
 static pCFArrayGetCount g_CFArrayGetCount;
@@ -194,6 +196,7 @@ static pCMVideoFormatDescriptionGetH264ParameterSetAtIndex g_CMH264PS;
 static pCMVideoFormatDescriptionGetHEVCParameterSetAtIndex g_CMHEVCPS;
 static CFStringRef g_kVTPropAvgBitRate;
 static CFStringRef g_kVTForceKeyFrame;
+static CFStringRef g_kVTDataRateLimits, g_kVTExpectedFrameRate;
 
 static int load_apple_frameworks(void) {
     if (g_mac_loaded) return 1;
@@ -213,6 +216,8 @@ static int load_apple_frameworks(void) {
         g_CFDictionaryCreateMutable = (pCFDictionaryCreateMutable)dlsym(cf, "CFDictionaryCreateMutable");
         g_CFDictionarySetValue = (pCFDictionarySetValue)dlsym(cf, "CFDictionarySetValue");
         g_CFNumberCreate = (pCFNumberCreate)dlsym(cf, "CFNumberCreate");
+        g_CFArrayCreate = dlsym(cf, "CFArrayCreate");
+        g_kCFTypeArrayCallBacks = dlsym(cf, "kCFTypeArrayCallBacks");
         g_CFStringCreateWithCString = (pCFStringCreateWithCString)dlsym(cf, "CFStringCreateWithCString");
         g_CFArrayGetCount = (pCFArrayGetCount)dlsym(cf, "CFArrayGetCount");
         g_CFArrayGetValueAtIndex = (pCFArrayGetValueAtIndex)dlsym(cf, "CFArrayGetValueAtIndex");
@@ -288,6 +293,10 @@ static int load_apple_frameworks(void) {
         if (pBR) g_kVTPropAvgBitRate = *pBR;
         const CFStringRef *pFK = dlsym(vt, "kVTEncodeFrameOptionKey_ForceKeyFrame");
         if (pFK) g_kVTForceKeyFrame = *pFK;
+        const CFStringRef *limits = dlsym(vt, "kVTCompressionPropertyKey_DataRateLimits");
+        const CFStringRef *fps = dlsym(vt, "kVTCompressionPropertyKey_ExpectedFrameRate");
+        if (limits) g_kVTDataRateLimits = *limits;
+        if (fps) g_kVTExpectedFrameRate = *fps;
     }
     return 1;
 }
@@ -1822,10 +1831,13 @@ int32_t bd_win_clipboard_set(const uint8_t *src, size_t len) {
 static pthread_mutex_t g_vt_mu = PTHREAD_MUTEX_INITIALIZER;
 static VTCompressionSessionRef g_vt_sess = NULL;
 static uint32_t g_vt_w = 0, g_vt_h = 0, g_vt_fps = 60, g_vt_bitrate_bps = 0;
-static int g_vt_is_hevc = 0;
+static int g_vt_is_hevc = 0, g_vt_hdr = 0, g_vt_recovery_tried = 0;
+static int g_vt_retry_key = 0;
+enum { VT_VIDEO_CAP = 1024 * 1024, VT_OVERSIZED = -4 };
 static uint64_t g_vt_frame = 0;
 static uint8_t *g_vt_out = NULL;
-static size_t g_vt_out_len = 0, g_vt_out_cap = 0;
+static int32_t g_vt_out_len = 0;
+static size_t g_vt_out_cap = 0;
 static uint32_t g_vt_out_flags = 0;
 static uint8_t *g_vt_prev_rgba = NULL;
 static size_t g_vt_prev_cap = 0;
@@ -1839,7 +1851,10 @@ static void vt_emit_cb(void *refcon, void *src_ref, int32_t status, uint32_t inf
         pthread_mutex_unlock(&g_vt_mu);
         return;
     }
+    // Publish a length and key bit together only after parsing the entire sample.
+    g_vt_out_len = -3;
     size_t pos = 0;
+    uint32_t flags = 0;
     static const uint8_t sc4[4] = { 0, 0, 0, 1 };
 
     CMFormatDescriptionRef fmt = g_CMGetFmt ? g_CMGetFmt(sbuf) : NULL;
@@ -1849,7 +1864,8 @@ static void vt_emit_cb(void *refcon, void *src_ref, int32_t status, uint32_t inf
             int32_t r = g_vt_is_hevc
                 ? (g_CMHEVCPS ? g_CMHEVCPS(fmt, idx, &ps, &pslen, NULL, NULL) : -1)
                 : (g_CMH264PS ? g_CMH264PS(fmt, idx, &ps, &pslen, NULL, NULL) : -1);
-            if (r == 0 && ps && pslen > 0 && pslen <= g_vt_out_cap && pos + 4 <= g_vt_out_cap - pslen) {
+            if (r == 0 && ps && pslen > 0) {
+                if (pslen > g_vt_out_cap || pos + 4 > g_vt_out_cap - pslen) goto oversized;
                 memcpy(g_vt_out + pos, sc4, 4); pos += 4;
                 memcpy(g_vt_out + pos, ps, pslen); pos += pslen;
             }
@@ -1857,37 +1873,50 @@ static void vt_emit_cb(void *refcon, void *src_ref, int32_t status, uint32_t inf
     }
 
     CMBlockBufferRef bb = g_CMGetDataBuf(sbuf);
-    if (!bb) { pthread_mutex_unlock(&g_vt_mu); return; }
-    char *dp = NULL; size_t tot = 0;
-    if (g_CMBlockPtr(bb, 0, NULL, &tot, &dp) != 0 || !dp) { pthread_mutex_unlock(&g_vt_mu); return; }
+    if (!bb) goto done;
+    char *dp = NULL; size_t tot = 0, contiguous = 0;
+    if (g_CMBlockPtr(bb, 0, &contiguous, &tot, &dp) != 0 || !dp || !tot || contiguous < tot) goto done;
+    // Each four-byte NAL length becomes a four-byte start code. Never send a prefix.
+    if (tot > g_vt_out_cap - pos) goto oversized;
     size_t off = 0;
     while (off + 4 <= tot) {
         uint32_t nlen = ((uint32_t)(uint8_t)dp[off] << 24) | ((uint32_t)(uint8_t)dp[off+1] << 16)
                       | ((uint32_t)(uint8_t)dp[off+2] << 8) | (uint32_t)(uint8_t)dp[off+3];
         off += 4;
-        if (nlen == 0 || nlen > tot - off || nlen > g_vt_out_cap || pos + 4 > g_vt_out_cap - nlen) break;
+        if (nlen == 0 || nlen > tot - off) goto done;
         memcpy(g_vt_out + pos, sc4, 4); pos += 4;
         memcpy(g_vt_out + pos, dp + off, nlen);
         uint8_t b0 = (uint8_t)dp[off];
         if (g_vt_is_hevc) {
             uint8_t nt = (b0 >> 1) & 0x3Fu;
-            if (nt == 19 || nt == 20 || nt == 21) g_vt_out_flags = 1u;
+            if (nt == 19 || nt == 20 || nt == 21) flags = 1u;
         } else {
-            if ((b0 & 0x1Fu) == 5) g_vt_out_flags = 1u;
+            if ((b0 & 0x1Fu) == 5) flags = 1u;
         }
         pos += nlen;
         off += nlen;
     }
-    g_vt_out_len = pos;
+    if (off == tot && pos <= INT32_MAX) {
+        g_vt_out_len = (int32_t)pos;
+        g_vt_out_flags = flags;
+    }
+    goto done;
+oversized:
+    g_vt_out_len = VT_OVERSIZED;
+done:
     pthread_mutex_unlock(&g_vt_mu);
 }
 
-void bd_h264_close(void) {
+static void vt_close_session(void) {
     if (g_vt_sess) {
         if (g_VTInvalidate) g_VTInvalidate(g_vt_sess);
         if (g_CFRelease) g_CFRelease(g_vt_sess);
         g_vt_sess = NULL;
     }
+}
+
+void bd_h264_close(void) {
+    vt_close_session();
     pthread_mutex_lock(&g_vt_mu);
     g_vt_out = NULL;
     g_vt_out_len = 0;
@@ -1898,16 +1927,37 @@ void bd_h264_close(void) {
     g_vt_prev_rgba = NULL;
     g_vt_prev_cap = 0;
     g_vt_has_prev = 0;
+    g_vt_retry_key = 0;
     g_vt_w = 0; g_vt_h = 0; g_vt_bitrate_bps = 0; g_vt_is_hevc = 0; g_vt_frame = 0;
     g_sck_enc_seq = 0;
 }
 
-static int32_t init_vt_encoder(int is_hevc, int is_hdr10, uint32_t w, uint32_t h, uint32_t fps, uint32_t bitrate_bps) {
+// VideoToolbox needs the rate limit before session preparation. Only constrain
+// a session after a burst exceeds the host's 1 MiB video buffer.
+static int vt_limit_bursts(VTCompressionSessionRef sess, int32_t fps) {
+    if (!g_kVTDataRateLimits || !g_kVTExpectedFrameRate || !g_CFArrayCreate ||
+        !g_kCFTypeArrayCallBacks || !g_CFNumberCreate) return 0;
+    // Keep the same per-frame burst budget below 60 fps.
+    int32_t bytes = fps < 60 ? VT_VIDEO_CAP * fps / 60 : VT_VIDEO_CAP;
+    int32_t seconds = 1;
+    CFNumberRef rate = g_CFNumberCreate(NULL, 3, &fps);
+    const void *pair[] = {g_CFNumberCreate(NULL, 3, &bytes), g_CFNumberCreate(NULL, 3, &seconds)};
+    CFArrayRef limits = pair[0] && pair[1] ? g_CFArrayCreate(NULL, pair, 2, g_kCFTypeArrayCallBacks) : NULL;
+    int ok = rate && limits && g_VTSetProp(sess, g_kVTExpectedFrameRate, rate) == 0 &&
+             g_VTSetProp(sess, g_kVTDataRateLimits, limits) == 0;
+    if (rate) g_CFRelease(rate);
+    if (limits) g_CFRelease(limits);
+    if (pair[0]) g_CFRelease(pair[0]);
+    if (pair[1]) g_CFRelease(pair[1]);
+    return ok;
+}
+
+static int32_t init_vt_encoder(int is_hevc, int is_hdr10, uint32_t w, uint32_t h, uint32_t fps, uint32_t bitrate_bps, int limited) {
     load_apple_frameworks();
     if (!g_VTCreate || !g_VTSetProp || !g_VTEncode || !g_CFStringCreateWithCString || !g_CFRelease) return -1;
     w &= ~1u; h &= ~1u;
     if (w < 64u || h < 64u) return -1;
-    bd_h264_close();
+    if (!limited) bd_h264_close();
 
     uint32_t fourcc = is_hevc ? 0x68766331u /* 'hvc1' */ : 0x61766331u /* 'avc1' */;
     VTCompressionSessionRef sess = NULL;
@@ -1935,7 +1985,18 @@ static int32_t init_vt_encoder(int is_hevc, int is_hdr10, uint32_t w, uint32_t h
         if (m10) { g_VTSetProp(sess, kProf, m10); g_CFRelease(m10); }
     }
     if (kProf) g_CFRelease(kProf);
-    if (g_VTPrepare) g_VTPrepare(sess);
+    if (limited) {
+        if (!vt_limit_bursts(sess, (int32_t)fps) || (g_VTPrepare && g_VTPrepare(sess) != 0)) {
+            if (g_VTInvalidate) g_VTInvalidate(sess);
+            g_CFRelease(sess);
+            return -2;
+        }
+        vt_close_session(); // Swap only after preparation succeeds. Keep the idle cache.
+    } else if (g_VTPrepare) {
+        g_VTPrepare(sess);
+    }
+    g_vt_recovery_tried = limited;
+    g_vt_hdr = is_hdr10;
 
     g_vt_sess = sess;
     g_vt_w = w; g_vt_h = h; g_vt_fps = fps ? fps : 60u; g_vt_bitrate_bps = (uint32_t)init_br; g_vt_is_hevc = is_hevc; g_vt_frame = 0;
@@ -1944,9 +2005,9 @@ static int32_t init_vt_encoder(int is_hevc, int is_hdr10, uint32_t w, uint32_t h
     return 0;
 }
 
-int32_t bd_h264_init(uint32_t w, uint32_t h, uint32_t fps, uint32_t bitrate_bps) { return init_vt_encoder(0, 0, w, h, fps, bitrate_bps); }
-int32_t bd_hevc_init(uint32_t w, uint32_t h, uint32_t fps, uint32_t bitrate_bps) { return init_vt_encoder(1, 0, w, h, fps, bitrate_bps); }
-int32_t bd_hevc_init_hdr(uint32_t w, uint32_t h, uint32_t fps, uint32_t bitrate_bps) { return init_vt_encoder(1, 1, w, h, fps, bitrate_bps); }
+int32_t bd_h264_init(uint32_t w, uint32_t h, uint32_t fps, uint32_t bitrate_bps) { return init_vt_encoder(0, 0, w, h, fps, bitrate_bps, 0); }
+int32_t bd_hevc_init(uint32_t w, uint32_t h, uint32_t fps, uint32_t bitrate_bps) { return init_vt_encoder(1, 0, w, h, fps, bitrate_bps, 0); }
+int32_t bd_hevc_init_hdr(uint32_t w, uint32_t h, uint32_t fps, uint32_t bitrate_bps) { return init_vt_encoder(1, 1, w, h, fps, bitrate_bps, 0); }
 
 // Live adaptive bitrate update when target differs by >= 10% (no session restart).
 static void vt_update_bitrate(uint32_t bitrate_bps) {
@@ -1975,7 +2036,7 @@ static void vt_update_bitrate(uint32_t bitrate_bps) {
 
 // Encodes one CVPixelBuffer synchronously. A buffer whose size differs from the session
 // (Smooth half-res, >4K screens) is scaled by VideoToolbox's own pixel transfer on the GPU.
-static int32_t vt_encode_pixbuf(CVPixelBufferRef pb, int32_t force_key, uint8_t *out_buf, size_t out_cap, uint32_t *out_flags) {
+static int32_t vt_encode_once(CVPixelBufferRef pb, int32_t force_key, uint8_t *out_buf, size_t out_cap, uint32_t *out_flags) {
     CFMutableDictionaryRef fprops = NULL;
     if (force_key && g_kVTForceKeyFrame && g_kCFBooleanTrue &&
         g_CFDictionaryCreateMutable && g_CFDictionarySetValue &&
@@ -2002,17 +2063,42 @@ static int32_t vt_encode_pixbuf(CVPixelBufferRef pb, int32_t force_key, uint8_t 
     if (fprops) g_CFRelease(fprops);
 
     pthread_mutex_lock(&g_vt_mu);
-    size_t emitted = g_vt_out_len;
+    int32_t emitted = g_vt_out_len;
     uint32_t eflags = g_vt_out_flags;
     g_vt_out = NULL;
     g_vt_out_len = 0;
     g_vt_out_cap = 0;
     pthread_mutex_unlock(&g_vt_mu);
 
-    if (crc != 0) return -3;
-    if (out_flags) *out_flags = eflags;
-    if (rc != 0 || emitted > (size_t)INT32_MAX) return -3;
-    return (int32_t)emitted;
+    if (rc != 0 || crc != 0) return -3;
+    *out_flags = eflags;
+    return emitted;
+}
+
+static int32_t vt_encode_pixbuf(CVPixelBufferRef pb, int32_t force_key, uint8_t *out_buf, size_t out_cap, uint32_t *out_flags) {
+    uint32_t flags = 0;
+    int32_t n = vt_encode_once(pb, force_key || g_vt_retry_key, out_buf, out_cap, &flags);
+    if (n == VT_OVERSIZED && !g_vt_retry_key && out_cap >= VT_VIDEO_CAP) {
+        if (!g_vt_recovery_tried) {
+            // Some encoders reject DataRateLimits. Keep the original session
+            // in that case and let its rate controller handle the retry.
+            g_vt_recovery_tried = 1;
+            init_vt_encoder(g_vt_is_hevc, g_vt_hdr, g_vt_w, g_vt_h, g_vt_fps, g_vt_bitrate_bps, 1);
+        }
+        g_vt_retry_key = 1;
+        n = vt_encode_once(pb, 1, out_buf, out_cap, &flags);
+    }
+    if (n == VT_OVERSIZED) {
+        g_vt_retry_key = 1;
+        return out_cap < VT_VIDEO_CAP ? n : 0;
+    }
+    // The next frame must be independently decodable after a dropped sample.
+    if (g_vt_retry_key && n > 0) {
+        if (!(flags & 1)) return 0;
+        g_vt_retry_key = 0;
+    }
+    if (out_flags) *out_flags = flags;
+    return n;
 }
 
 int32_t bd_h264_encode_rgba(const uint8_t *rgba, uint32_t src_w, uint32_t src_h, int32_t force_key, uint32_t bitrate_bps, uint8_t *out_buf, size_t out_cap, uint32_t *out_flags) {
@@ -2023,7 +2109,7 @@ int32_t bd_h264_encode_rgba(const uint8_t *rgba, uint32_t src_w, uint32_t src_h,
     vt_update_bitrate(bitrate_bps);
     // Skip encoding when frame is byte-identical to previous frame (0 KB/s idle desktop bandwidth).
     size_t rgba_sz = (size_t)src_w * (size_t)src_h * 4u;
-    if (!force_key && g_vt_has_prev && g_vt_prev_rgba && g_vt_prev_cap >= rgba_sz && memcmp(g_vt_prev_rgba, rgba, rgba_sz) == 0) {
+    if (!force_key && !g_vt_retry_key && g_vt_has_prev && g_vt_prev_rgba && g_vt_prev_cap >= rgba_sz && memcmp(g_vt_prev_rgba, rgba, rgba_sz) == 0) {
         return 0;
     }
     if (rgba_sz > g_vt_prev_cap) {
@@ -2090,7 +2176,7 @@ int32_t bd_h264_capture_and_encode(int32_t force_key, uint32_t bitrate_bps, uint
     CVPixelBufferRef pb = sck_acquire(d, w, h, &seq, &paused);
     if (paused) return 0;
     if (!pb) return -99;
-    if (!force_key && seq == g_sck_enc_seq) {
+    if (!force_key && !g_vt_retry_key && seq == g_sck_enc_seq) {
         g_CFRelease(pb);
         return 0;
     }
@@ -2098,6 +2184,7 @@ int32_t bd_h264_capture_and_encode(int32_t force_key, uint32_t bitrate_bps, uint
     int32_t enc = vt_encode_pixbuf(pb, force_key, out_buf, out_cap, out_flags);
     g_CFRelease(pb);
     if (enc < 0) return -99;
+    if (!enc) return 0;
     g_sck_enc_seq = seq;
     if (out_flags) *out_flags |= 0x80u; // bit 7 = zero-copy GPU capture pipeline active
     return enc;

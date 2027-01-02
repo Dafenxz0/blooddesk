@@ -48,6 +48,17 @@ int main(void) {
             && check_frame("idle after request", 0, IDLE);
     memset(pixels + 32 * width * 4, 0, width * 4);
     ok = ok && check_frame("changed pixels after request", 0, NON_IDR);
+
+    // A short buffer can fit parameter sets but not the full picture. The
+    // following call must resync even if the desktop has not changed.
+    uint32_t flags = 0;
+    int32_t n = bd_h264_encode_rgba(pixels, width, height, 1, bitrate, output, 64, &flags);
+    if (n >= 0 || flags) {
+        fprintf(stderr, "FAIL: short buffer returned bytes=%d flags=%#x\n", n, flags);
+        ok = 0;
+    }
+    ok = ok && check_frame("retry after overflow", 0, IDR)
+            && check_frame("idle after retry", 0, IDLE);
     bd_h264_close();
     if (!ok) return 1;
     puts("PASS: requested H.264 IDR on an idle desktop");
