@@ -4273,7 +4273,14 @@ priv fn serve_ws_session(
                                     .ClipboardReq => {
                                         if sess.can_inject_input() && allow_clipboard {
                                             let host_clip = blooddesk.platform.DeskPlatform.clipboard_get()
-                                            if !send_clipboard_checked(mut client, mut e2ee_ch, e2ee_aad.view_of(), host_clip, ctrl_seq, mut bdk_frame, mut enc_tmp, mut ws_out) {
+                                            let png: Vec<u8> = if host_clip.is_empty() { host_clipboard_png() } else { [] }
+                                            let sent = if png.len() > 0 {
+                                                last_clip_png_hash = std.crypto.sha256(png.view_of())
+                                                send_ws_session_pkt(mut client, mut e2ee_ch, e2ee_aad.view_of(), .ClipboardImage, 0, ctrl_seq, png.view_of(), mut bdk_frame, mut enc_tmp, mut ws_out)
+                                            } else {
+                                                send_clipboard_checked(mut client, mut e2ee_ch, e2ee_aad.view_of(), host_clip, ctrl_seq, mut bdk_frame, mut enc_tmp, mut ws_out)
+                                            }
+                                            if !sent {
                                                 alive = false
                                                 break
                                             }
@@ -5129,19 +5136,15 @@ priv fn serve_ws_session(
                     }
                     ctrl_seq += 1
                 } else {
-                    let png_buf: Vec<u8> = []
-                    let pn = blooddesk.platform.DeskPlatform.clipboard_get_png(mut png_buf)
-                    if pn >= 8 && pn.to_u64() <= blooddesk.proto.MAX_CLIPBOARD_IMAGE_BYTES {
-                        let pv = png_buf.view_of()[0..pn.to_u64()]
-                        if blooddesk.proto.is_valid_png_magic(pv) {
-                            let phash = std.crypto.sha256(pv)
-                            if !blooddesk.crypto.ct_eq_bytes(phash, last_clip_png_hash) {
-                                last_clip_png_hash = phash
-                                if !send_ws_session_pkt(mut client, mut e2ee_ch, e2ee_aad.view_of(), .ClipboardImage, 0, ctrl_seq, pv, mut bdk_frame, mut enc_tmp, mut ws_out) {
-                                    alive = false
-                                }
-                                ctrl_seq += 1
+                    let png = host_clipboard_png()
+                    if png.len() > 0 {
+                        let phash = std.crypto.sha256(png.view_of())
+                        if !blooddesk.crypto.ct_eq_bytes(phash, last_clip_png_hash) {
+                            last_clip_png_hash = phash
+                            if !send_ws_session_pkt(mut client, mut e2ee_ch, e2ee_aad.view_of(), .ClipboardImage, 0, ctrl_seq, png.view_of(), mut bdk_frame, mut enc_tmp, mut ws_out) {
+                                alive = false
                             }
+                            ctrl_seq += 1
                         }
                     }
                 }
@@ -5690,6 +5693,19 @@ priv fn send_udp_fec_video(
         let _ = blooddesk.platform.DeskPlatform.udp_send(peer_ip, peer_port, udp_pkt.view_of())
     }
     true
+}
+
+/// The part of `buf` that holds a PNG the viewers accept, or empty. `n` is what the platform call returned.
+pub fn clipboard_png_part(buf: Vec<u8>, n: i32) -> Vec<u8> {
+    if n < 8 || n.to_u64() > blooddesk.proto.MAX_CLIPBOARD_IMAGE_BYTES || n.to_u64() > buf.len() { return [] }
+    if !blooddesk.proto.is_valid_png_magic(buf.view_of()[0..n.to_u64()]) { return [] }
+    buf.slice(0, n.to_u64())
+}
+
+priv fn host_clipboard_png() -> Vec<u8> needs { blooddesk.platform.DeskPlatform } {
+    let buf: Vec<u8> = []
+    let n = blooddesk.platform.DeskPlatform.clipboard_get_png(mut buf)
+    clipboard_png_part(buf, n)
 }
 
 priv fn send_clipboard_checked(

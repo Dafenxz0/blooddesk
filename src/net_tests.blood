@@ -664,3 +664,13 @@ test "ActiveBridge half-close still drains opposite direction before closing" {
         assert std.text.from_utf8_slice(fr.payload.view_of())? == "FINAL-REPLY"
     }
 }
+
+test "clipboard_png_part keeps only a whole PNG within the limit" {
+    let buf: Vec<u8> = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 7, 0, 0]
+    assert clipboard_png_part(buf, 9).len() == 9
+    assert clipboard_png_part(buf, 12).len() == 0
+    assert clipboard_png_part(buf, 0).len() == 0
+    assert clipboard_png_part(buf, -1).len() == 0
+    let text: Vec<u8> = [65, 66, 67, 68, 69, 70, 71, 72, 73]
+    assert clipboard_png_part(text, 9).len() == 0
+}
