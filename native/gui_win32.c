@@ -75,6 +75,7 @@ enum {
 
 typedef struct {
     const char *code;
+    const char *name;
     const char *st_session;
     const char *st_online;
     const char *st_ts;
@@ -133,7 +134,7 @@ typedef struct {
 
 static const LangPack LANGS[LANG_COUNT] = {
     // 0: Español
-    { "ES", "En sesión", "En línea · 4G", "Tailscale P2P", "Iniciando...", "Listo · Wi-Fi",
+    { "ES", "Español", "En sesión", "En línea · 4G", "Tailscale P2P", "Iniciando...", "Listo · Wi-Fi",
       "Generando QR...", "Escanea desde BloodDesk Android", "Copiar código de acceso", "Nuevo",
       "Conectar a otro PC", "Pega el código de acceso o IP", "Conectar",
       "Acceso fijo sin asistencia", "Activa", "Desactivada",
@@ -151,7 +152,7 @@ static const LangPack LANGS[LANG_COUNT] = {
       "Configura un servidor Relay para conectar por ID", "No se pudo abrir el túnel Relay",
       "Acceso directo", "Acceso directo creado (%s)", "No se pudo crear el acceso directo" },
     // 1: English
-    { "EN", "In session", "Online · 4G", "Tailscale P2P", "Starting...", "Ready · Wi-Fi",
+    { "EN", "English", "In session", "Online · 4G", "Tailscale P2P", "Starting...", "Ready · Wi-Fi",
       "Generating QR...", "Scan with BloodDesk Android", "Copy access code", "New",
       "Connect to another PC", "Paste access code or IP", "Connect",
       "Unattended persistent access", "Active", "Off",
@@ -169,7 +170,7 @@ static const LangPack LANGS[LANG_COUNT] = {
       "Set a Relay server to connect by Device ID", "Could not start Relay tunnel",
       "Shortcut", "Shortcut created (%s)", "Could not create shortcut" },
     // 2: Français
-    { "FR", "En session", "En ligne · 4G", "Tailscale P2P", "Connexion...", "Prêt",
+    { "FR", "Français", "En session", "En ligne · 4G", "Tailscale P2P", "Connexion...", "Prêt",
       "Chargement QR...", "Scannez avec BloodDesk Android", "Copier le code d'accès", "Nouveau",
       "Connecter un autre PC", "Collez le code d'accès ou IP...", "Connecter",
       "Accès permanent sans présence", "Actif", "Inactif",
@@ -187,7 +188,7 @@ static const LangPack LANGS[LANG_COUNT] = {
       "Configurez un serveur Relais pour l'ID", "Impossible de démarrer le tunnel Relais",
       "Raccourci", "Raccourci créé (%s)", "Impossible de créer le raccourci" },
     // 3: Deutsch
-    { "DE", "Verbunden", "Online · 4G", "Tailscale P2P", "Verbinde...", "Bereit",
+    { "DE", "Deutsch", "Verbunden", "Online · 4G", "Tailscale P2P", "Verbinde...", "Bereit",
       "QR wird geladen...", "Mit BloodDesk Android scannen", "Zugangscode kopieren", "Neu",
       "Mit anderem PC verbinden", "Zugangscode oder IP einfügen...", "Verbinden",
       "Unbeaufsichtigter Zugriff", "Aktiv", "Aus",
@@ -205,7 +206,7 @@ static const LangPack LANGS[LANG_COUNT] = {
       "Relay-Server für Geräte-ID festlegen", "Relay-Tunnel konnte nicht starten",
       "Verknüpfung", "Verknüpfung erstellt (%s)", "Verknüpfung fehlgeschlagen" },
     // 4: Português
-    { "PT", "Em sessão", "Online · 4G", "Tailscale P2P", "Conectando...", "Pronto",
+    { "PT", "Português", "Em sessão", "Online · 4G", "Tailscale P2P", "Conectando...", "Pronto",
       "Carregando QR...", "Escaneie no BloodDesk Android", "Copiar código de acesso", "Novo",
       "Conectar a outro PC", "Cole o código de acesso ou IP...", "Conectar",
       "Acesso fixo sem assistência", "Ativo", "Desligado",
@@ -223,7 +224,7 @@ static const LangPack LANGS[LANG_COUNT] = {
       "Configure um servidor Relay para conectar por ID", "Não foi possível iniciar o túnel Relay",
       "Atalho", "Atalho criado (%s)", "Não foi possível criar atalho" },
     // 5: Italiano
-    { "IT", "In sessione", "Online · 4G", "Tailscale P2P", "Connessione...", "Pronto",
+    { "IT", "Italiano", "In sessione", "Online · 4G", "Tailscale P2P", "Connessione...", "Pronto",
       "Caricamento QR...", "Scansiona con BloodDesk Android", "Copia codice di accesso", "Nuovo",
       "Connetti a un altro PC", "Incolla codice di accesso o IP...", "Connetti",
       "Accesso fisso non presidiato", "Attivo", "Spento",
@@ -241,7 +242,7 @@ static const LangPack LANGS[LANG_COUNT] = {
       "Imposta un server Relay per connetterti per ID", "Impossibile avviare il tunnel Relay",
       "Scorciatoia", "Scorciatoia creata (%s)", "Impossibile creare scorciatoia" },
     // 6: 日本語
-    { "JA", "接続中", "オンライン · 4G", "Tailscale P2P", "接続中...", "待機中",
+    { "JA", "日本語", "接続中", "オンライン · 4G", "Tailscale P2P", "接続中...", "待機中",
       "QR読込中...", "BloodDesk Androidでスキャン", "アクセスコードをコピー", "更新",
       "他のPCに接続", "アクセスコードまたはIPを入力...", "接続",
       "常時リモートアクセス", "有効", "無効",
@@ -259,7 +260,7 @@ static const LangPack LANGS[LANG_COUNT] = {
       "ID接続にはRelayサーバーを設定してください", "Relayトンネルを開始できませんでした",
       "ショートカット", "作成済み (%s)", "作成できませんでした" },
     // 7: 中文
-    { "ZH", "会话中", "在线 · 4G", "Tailscale 直连", "连接中...", "就绪",
+    { "ZH", "中文", "会话中", "在线 · 4G", "Tailscale 直连", "连接中...", "就绪",
       "正在生成二维码...", "使用 BloodDesk Android 扫码", "复制访问码", "刷新",
       "连接到其他电脑", "粘贴访问码或 IP 地址...", "连接",
       "无人值守固定访问", "已开启", "未开启",
@@ -2587,7 +2588,7 @@ static void draw_lang_menu(int W, int H) {
     if (!g_app.lang_menu_open) return;
     add_hit(0, 0, W, H, ACT_LANG_DISMISS);
 
-    int pad = dp(4), gap = dp(2), row_h = dp(28), panel_w = dp(96);
+    int pad = dp(4), gap = dp(2), row_h = dp(28), panel_w = dp(120);
     int rows_h = LANG_COUNT * row_h + (LANG_COUNT - 1) * gap;
     int content_h = rows_h + pad * 2;
     int margin = dp(8);
@@ -2634,7 +2635,7 @@ static void draw_lang_menu(int W, int H) {
         fill_round_rect(view_x, ry, rows_w, row_h, (float)dp(6), bg, bg);
         int sel = (i == g_app.lang % LANG_COUNT);
         if (sel) fill_circle((float)(view_x + dp(10)), (float)(ry + row_h / 2), (float)dp(2), C_CRIMSON_HI);
-        draw_text_utf8(LANGS[i].code, view_x + (sel ? dp(18) : dp(10)), ry,
+        draw_text_utf8(LANGS[i].name, view_x + (sel ? dp(18) : dp(10)), ry,
             rows_w - (sel ? dp(22) : dp(14)), row_h, g_app.f_small,
             (sel || hov) ? C_TEXT : C_SEC, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
         int hit_top = ry < view_y ? view_y : ry;
