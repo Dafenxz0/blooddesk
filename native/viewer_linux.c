@@ -51,6 +51,7 @@ enum {
     LV_KIND_CLIPBOARD      = 24,
     LV_KIND_SET_QUALITY    = 26,
     LV_KIND_SWITCH_MONITOR = 27,
+    LV_KIND_SET_AUDIO      = 28,
     LV_KIND_KEY_REQ        = 29,
     LV_KIND_CLIPBOARD_IMAGE = 39,
     LV_KIND_PING           = 40,
@@ -1643,6 +1644,7 @@ typedef struct {
     pid_t audio_zombies[16];
     int audio_zombie_count;
     uint64_t audio_retry_after_us;
+    int audio_player;
     uint8_t audio_odd;
     int audio_has_odd;
 } LvApp;
@@ -1723,19 +1725,28 @@ static int lv_spawn_audio_player(char *const argv[], pid_t *out_pid) {
     return pfd[1];
 }
 
+#define LV_AUDIO_PLAYERS 4
+
 static int lv_audio_ensure_open(LvApp *a) {
     lv_reap_audio_zombies(a);
     if (a->audio_fd >= 0) return 0;
     uint64_t now = lv_now_us();
     if (now < a->audio_retry_after_us) return -1;
-    char *const pw_argv[] = { "pw-play", "--rate=24000", "--channels=1", "--format=s16", "-", NULL };
-    char *const pa_argv[] = { "pacat", "--rate=24000", "--channels=1", "--format=s16", "--raw", NULL };
-    char *const al_argv[] = { "aplay", "-f", "S16_LE", "-r", "24000", "-c", "1", "-t", "raw", "-q", "-", NULL };
+    // PipeWire 1.4 reads raw samples from stdin only with --raw; older versions reject the option.
+    static char *const players[LV_AUDIO_PLAYERS][12] = {
+        { "pw-play", "--raw", "--rate=24000", "--channels=1", "--format=s16", "-", NULL },
+        { "pw-play", "--rate=24000", "--channels=1", "--format=s16", "-", NULL },
+        { "pacat", "--rate=24000", "--channels=1", "--format=s16", "--raw", NULL },
+        { "aplay", "-f", "S16_LE", "-r", "24000", "-c", "1", "-t", "raw", "-q", "-", NULL },
+    };
     pid_t pid = 0;
-    int fd = lv_spawn_audio_player(pw_argv, &pid);
-    if (fd < 0) fd = lv_spawn_audio_player(pa_argv, &pid);
-    if (fd < 0) fd = lv_spawn_audio_player(al_argv, &pid);
-    if (fd < 0) { a->audio_retry_after_us = now + 3000000ULL; return -1; }
+    int fd = -1;
+    while (a->audio_player < LV_AUDIO_PLAYERS) {
+        fd = lv_spawn_audio_player(players[a->audio_player], &pid);
+        if (fd >= 0) break;
+        a->audio_player++;
+    }
+    if (fd < 0) { a->audio_player = 0; a->audio_retry_after_us = now + 3000000ULL; return -1; }
     a->audio_fd = fd;
     a->audio_pid = pid;
     a->audio_has_odd = 0;
@@ -1798,6 +1809,7 @@ static void lv_audio_handle_frame(LvApp *a, const uint8_t *pl, size_t plen) {
             a->audio_odd = ((size_t)wr < rem) ? bp[wr] : 0;
         }
     } else if (wr < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
+        a->audio_player++; // this player exited, so try the next one
         lv_audio_close(a);
     }
     free(tmp);
@@ -2110,7 +2122,11 @@ static void *lv_rx_thread(void *arg) {
                 }
             }
             pthread_mutex_unlock(&a->tx_mu);
-            if (promoted) { uint8_t q = 1; lv_send_bdk(a, LV_KIND_SET_QUALITY, 0, &q, 1); }
+            if (promoted) {
+                uint8_t q = 1, on = 1;
+                lv_send_bdk(a, LV_KIND_SET_QUALITY, 0, &q, 1);
+                lv_send_bdk(a, LV_KIND_SET_AUDIO, 0, &on, 1);
+            }
             if (dl < 16 || dec_b[0]!='B' || dec_b[1]!='D' || dec_b[2]!='K' || dec_b[3]!='1') continue;
             kind = dec_b[4]; flags = dec_b[5]; seq = lv_u32le(dec_b + 8); plen = lv_u32le(dec_b + 12);
             if (16u + (size_t)plen > (size_t)dl) continue;
