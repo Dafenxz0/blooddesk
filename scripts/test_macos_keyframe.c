@@ -11,23 +11,26 @@ void bd_h264_close(void);
 enum { width = 320, height = 192, bitrate = 2000000 };
 static uint8_t pixels[width * height * 4], output[1024 * 1024];
 
-// Parameter sets also start with an Annex B prefix. Look for an actual IDR slice.
-static int has_idr(int32_t n) {
+enum { IDLE = 0, NON_IDR = 1, IDR = 5 };
+
+// Skip Annex B parameter sets. A nonempty frame must contain a video slice.
+static int slice_type(int32_t n) {
+    if (n == 0) return IDLE;
+    if (n < 0 || (size_t)n > sizeof output) return -1;
     for (int32_t i = 0; i + 4 < n; i++) {
-        if (!memcmp(output + i, "\0\0\0\1", 4) && (output[i + 4] & 31) == 5) return 1;
+        if (memcmp(output + i, "\0\0\0\1", 4)) continue;
+        int type = output[i + 4] & 31;
+        if (type == NON_IDR || type == IDR) return type;
     }
-    return 0;
+    return -1;
 }
 
-enum expected { FRAME, KEYFRAME, IDLE };
-
-static int check_frame(const char *step, int force, enum expected want) {
+static int check_frame(const char *step, int force, int want) {
     uint32_t flags = 0;
     int32_t n = bd_h264_encode_rgba(pixels, width, height, force, bitrate, output, sizeof output, &flags);
-    if (want == IDLE && n == 0) return 1;
-    if (want == FRAME && n > 0) return 1;
-    if (want == KEYFRAME && (flags & 1) && has_idr(n)) return 1;
-    fprintf(stderr, "FAIL: %s (bytes=%d flags=%#x IDR=%d)\n", step, n, flags, has_idr(n));
+    int type = slice_type(n);
+    if (type == want && (flags & 1) == (want == IDR)) return 1;
+    fprintf(stderr, "FAIL: %s (bytes=%d flags=%#x slice=%d expected=%d)\n", step, n, flags, type, want);
     return 0;
 }
 
@@ -37,12 +40,14 @@ int main(void) {
         return 1;
     }
     // Startup automatically produces a keyframe. Only a later request tests recovery.
-    int ok = check_frame("startup", 0, KEYFRAME);
+    int ok = check_frame("startup", 0, IDR);
     memset(pixels + 32 * width * 4, 255, width * 4);
-    ok = ok && check_frame("changed pixels", 0, FRAME)
+    ok = ok && check_frame("changed pixels", 0, NON_IDR)
             && check_frame("idle before request", 0, IDLE)
-            && check_frame("forced refresh", 1, KEYFRAME)
+            && check_frame("forced refresh", 1, IDR)
             && check_frame("idle after request", 0, IDLE);
+    memset(pixels + 32 * width * 4, 0, width * 4);
+    ok = ok && check_frame("changed pixels after request", 0, NON_IDR);
     bd_h264_close();
     if (!ok) return 1;
     puts("PASS: requested H.264 IDR on an idle desktop");
