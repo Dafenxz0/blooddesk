@@ -2572,6 +2572,8 @@ static void close_lang_menu(void) {
     g_app.lang_drag_active = 0;
     g_app.lang_scroll_y = 0;
     g_app.lang_wheel_acc = 0;
+    if (g_app.hover_id >= ACT_LANG_PICK_BASE && g_app.hover_id <= ACT_LANG_PANEL) g_app.hover_id = ACT_NONE;
+    if (g_app.press_id >= ACT_LANG_PICK_BASE && g_app.press_id <= ACT_LANG_PANEL) g_app.press_id = ACT_NONE;
     if (GetCapture() == g_app.hwnd) ReleaseCapture();
 }
 
@@ -3273,6 +3275,7 @@ static LRESULT CALLBACK gui_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 return 0;
             }
             layout_edit_controls();
+            if (g_app.lang_menu_open) close_lang_menu();
             InvalidateRect(hwnd, NULL, FALSE);
             return 0;
         case WM_GETMINMAXINFO: {
