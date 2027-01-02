@@ -25,7 +25,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
-#define BD_LINUX_CUR_VER "4.1.0"
+#define BD_LINUX_CUR_VER "4.1.1"
 #define BD_LINUX_REPO    "Dafenxz0/blooddesk"
 // The release binary that replaces this one in an update.
 #if defined(__aarch64__)

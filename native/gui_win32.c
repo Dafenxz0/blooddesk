@@ -65,7 +65,7 @@
 #define WM_UPD_DONE          (WM_USER + 4)
 #define WM_UPD_STOP_CHILDREN (WM_USER + 5)
 
-#define BD_CUR_VERSION  "4.1.0"
+#define BD_CUR_VERSION  "4.1.1"
 #define BD_REPO_SLUG    "Dafenxz0/blooddesk"
 
 extern int32_t bd_win_list_windows(uint8_t *dst, size_t cap);
