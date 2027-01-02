@@ -3248,6 +3248,8 @@ priv fn handle_bloodhttp_request(
 
 priv const MAX_PREAUTH_WS_BUF: u64 = 4096
 priv const MAX_AUTH_WS_BUF: u64 = blooddesk.proto.MAX_CLIPBOARD_IMAGE_BYTES + 65_536
+/// Largest frame the host sends to a shell client: its clipboard image, which the client skips.
+priv const MAX_CLIENT_WS_FRAME: u64 = blooddesk.proto.MAX_CLIPBOARD_IMAGE_BYTES + 4096
 priv const MAX_SPECTATOR_WS_BUF: u64 = 65_536 + 1024
 priv const PREAUTH_DEADLINE_NS: u64 = 10_000_000_000
 
@@ -6054,6 +6056,11 @@ priv fn send_ws_client_session_pkt(
     }
 }
 
+/// Next frame from the host. It can be as large as a clipboard image, which the shell client skips.
+pub fn shell_host_frame(src: [u8]) -> blooddesk.web.WsFrame fails { blooddesk.web.WebError } {
+    blooddesk.web.ws_decode_frame(src, MAX_CLIENT_WS_FRAME)?
+}
+
 /// Headless interactive remote shell client over WS (`/ws`) with mandatory E2EE v4 (`flags=2`, AES-256-GCM).
 pub fn run_shell_client(
     target: str,
@@ -6202,7 +6209,7 @@ pub fn run_shell_client(
             }
         }
         while ws_buf.len() >= ws_off + 2 {
-            let parsed = try blooddesk.web.ws_decode_frame(ws_buf.view_of()[ws_off..ws_buf.len()], 1_048_576)
+            let parsed = try shell_host_frame(ws_buf.view_of()[ws_off..ws_buf.len()])
             match move parsed {
                 .Ok(fr) => {
                     ws_off += fr.consumed
@@ -6443,7 +6450,7 @@ pub fn run_shell_client(
             }
         }
         while !closed && ws_buf.len() >= ws_off + 2 {
-            let parsed = try blooddesk.web.ws_decode_frame(ws_buf.view_of()[ws_off..ws_buf.len()], 1_048_576)
+            let parsed = try shell_host_frame(ws_buf.view_of()[ws_off..ws_buf.len()])
             match move parsed {
                 .Ok(fr) => {
                     ws_off += fr.consumed

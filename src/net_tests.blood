@@ -583,6 +583,17 @@ test "run_shell_client rejects empty PIN with exit code 2 before connecting" {
     }
 }
 
+test "shell client accepts a frame that carries the largest clipboard image" {
+    let chunk: [u8; 4096] = [7; 4096]
+    let image = std.bytes.Bytes.with_capacity(blooddesk.proto.MAX_CLIPBOARD_IMAGE_BYTES + 4096)
+    while image.len() < blooddesk.proto.MAX_CLIPBOARD_IMAGE_BYTES { image.push_bytes(chunk) }
+    image.push_bytes(chunk[0..64])
+    let frame = std.bytes.Bytes.with_capacity(image.len() + 16)
+    blooddesk.web.ws_encode_server_frame(mut frame, 2, image.view_of())
+    let parsed = try shell_host_frame(frame.view_of())
+    assert parsed is .Ok(_)
+}
+
 test "tick_relay_keepalive rotates relay index on failure when multiple relays configured" {
     provide {
         std.sim.SimClockStore(),
