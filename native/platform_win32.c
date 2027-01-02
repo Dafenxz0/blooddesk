@@ -636,6 +636,8 @@ ID3D11Device *bd_win_dxgi_get_device(void) {
     return g_d3d_dev;
 }
 
+static void sync_input_desktop(void);
+
 // 100% Zero-Copy VRAM DXGI capture for GPU VideoProcessor -> NVENC/QSV/AMF (0 PCIe readback, ~0.04 ms!).
 // Returns: 1 = VRAM texture passed to cb, 0 = desktop & cursor idle, <0 = DXGI unavailable.
 int32_t bd_win_dxgi_read_gpu(
@@ -645,6 +647,7 @@ int32_t bd_win_dxgi_read_gpu(
     int32_t force_read
 ) {
     ensure_dpi_and_timer();
+    sync_input_desktop();
     if (g_target_hwnd) return -1;
     if (!cb || !dxgi_try_init() || !g_gpu_copy) return -1;
 
@@ -863,6 +866,7 @@ int32_t bd_win_dxgi_read_bgra(
     int32_t force_read
 ) {
     ensure_dpi_and_timer();
+    sync_input_desktop();
     if (g_target_hwnd) return -1;
     if (!cb || !dxgi_try_init()) return -1;
 
@@ -1238,6 +1242,7 @@ int32_t bd_win_mouse_move(uint16_t x, uint16_t y, uint16_t w, uint16_t h) {
 }
 
 int32_t bd_win_mouse_button(uint8_t button, uint8_t down) {
+    sync_input_desktop();
     INPUT inp;
     memset(&inp, 0, sizeof(inp));
     inp.type = INPUT_MOUSE;
@@ -1254,6 +1259,7 @@ int32_t bd_win_mouse_button(uint8_t button, uint8_t down) {
 }
 
 int32_t bd_win_mouse_wheel(int16_t delta_y) {
+    sync_input_desktop();
     INPUT inp;
     memset(&inp, 0, sizeof(inp));
     inp.type = INPUT_MOUSE;
@@ -1263,6 +1269,7 @@ int32_t bd_win_mouse_wheel(int16_t delta_y) {
 }
 
 int32_t bd_win_mouse_wheel_xy(int16_t delta_x, int16_t delta_y) {
+    sync_input_desktop();
     int32_t rc = 0;
     if (delta_y != 0) rc = bd_win_mouse_wheel(delta_y);
     if (delta_x != 0) {
@@ -1331,6 +1338,7 @@ int32_t bd_win_key_event(uint16_t vk, uint8_t down) {
 }
 
 int32_t bd_win_key_unicode(uint16_t utf16, uint8_t down) {
+    sync_input_desktop();
     INPUT inp;
     memset(&inp, 0, sizeof(inp));
     inp.type = INPUT_KEYBOARD;
@@ -2652,18 +2660,28 @@ int32_t bd_display_vdd_manage(int32_t action, uint32_t width, uint32_t height, u
     wchar_t winst[160];
     if (MultiByteToWideChar(CP_UTF8, 0, inst_id, -1, winst, 160) <= 0) return -2;
     if (action == 1) {
-        // Write requested custom resolution into MttVDD's C:\IddSampleDriver\option.txt if directory exists (no reparse points)
+        // Pin C:\IddSampleDriver open without reparse points and verify final path before writing option.txt (prevents TOCTOU junction swap).
         if (width >= 640u && height >= 480u) {
             if (hz < 30u || hz > 240u) hz = 60u;
-            DWORD dattrs = GetFileAttributesW(L"C:\\IddSampleDriver");
-            if (dattrs != INVALID_FILE_ATTRIBUTES &&
-                (dattrs & FILE_ATTRIBUTE_DIRECTORY) != 0 &&
-                (dattrs & FILE_ATTRIBUTE_REPARSE_POINT) == 0) {
-                FILE *f = win_open_regular_nofollow(L"C:\\IddSampleDriver\\option.txt", 1, 1, "w");
-                if (f) {
-                    fprintf(f, "1\n%u, %u, %u\n", width, height, hz);
-                    fclose(f);
+            HANDLE hdir = CreateFileW(L"C:\\IddSampleDriver", GENERIC_READ,
+                FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+            if (hdir != INVALID_HANDLE_VALUE) {
+                BY_HANDLE_FILE_INFORMATION bhfi;
+                wchar_t final_dir[MAX_PATH] = {0};
+                DWORD flen = GetFinalPathNameByHandleW(hdir, final_dir, MAX_PATH, FILE_NAME_NORMALIZED);
+                if (GetFileInformationByHandle(hdir, &bhfi) &&
+                    (bhfi.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 &&
+                    (bhfi.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0 &&
+                    flen > 0 && flen < MAX_PATH &&
+                    _wcsicmp(final_dir, L"\\\\?\\C:\\IddSampleDriver") == 0) {
+                    FILE *f = win_open_regular_nofollow(L"C:\\IddSampleDriver\\option.txt", 1, 1, "w");
+                    if (f) {
+                        fprintf(f, "1\n%u, %u, %u\n", width, height, hz);
+                        fclose(f);
+                    }
                 }
+                CloseHandle(hdir);
             }
         }
         wchar_t args[224];
@@ -2803,15 +2821,46 @@ static void WINAPI bd_svc_ctrl_handler(DWORD ctrl) {
     }
 }
 
-static int win_path_under_dir(const wchar_t *exe_full, const wchar_t *dir_env) {
-    wchar_t base[MAX_PATH] = {0}, base_full[MAX_PATH] = {0};
-    DWORD n = GetEnvironmentVariableW(dir_env, base, MAX_PATH);
+typedef HRESULT (WINAPI *PFN_SHGetKnownFolderPath)(const GUID *rfid, DWORD dwFlags, HANDLE hToken, PWSTR *ppszPath);
+
+// {905e63b6-c1bf-494e-b29c-65b732d3d21a}
+static const GUID BD_FOLDERID_ProgramFiles = {
+    0x905e63b6, 0xc1bf, 0x494e, {0xb2, 0x9c, 0x65, 0xb7, 0x32, 0xd3, 0xd2, 0x1a}
+};
+// {6d809377-6af0-444b-8957-a3773f02200e}
+static const GUID BD_FOLDERID_ProgramFilesX64 = {
+    0x6d809377, 0x6af0, 0x444b, {0x89, 0x57, 0xa3, 0x77, 0x3f, 0x02, 0x20, 0x0e}
+};
+
+static int win_final_path(const wchar_t *path, int is_dir, wchar_t out[MAX_PATH]) {
+    DWORD flags = is_dir ? FILE_FLAG_BACKUP_SEMANTICS : FILE_ATTRIBUTE_NORMAL;
+    HANDLE h = CreateFileW(path, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        NULL, OPEN_EXISTING, flags, NULL);
+    if (h == INVALID_HANDLE_VALUE) return 0;
+    DWORD n = GetFinalPathNameByHandleW(h, out, MAX_PATH, FILE_NAME_NORMALIZED);
+    CloseHandle(h);
     if (n == 0 || n >= MAX_PATH) return 0;
-    DWORD nf = GetFullPathNameW(base, MAX_PATH, base_full, NULL);
-    if (nf == 0 || nf >= MAX_PATH) return 0;
-    while (nf > 0 && base_full[nf - 1] == L'\\') base_full[--nf] = L'\0';
-    if (nf == 0) return 0;
-    return (_wcsnicmp(exe_full, base_full, nf) == 0 && exe_full[nf] == L'\\');
+    while (n > 0 && out[n - 1] == L'\\') out[--n] = L'\0';
+    return n > 0;
+}
+
+static int win_path_under_dir(const wchar_t *exe_final, const GUID *folder_id) {
+    static PFN_SHGetKnownFolderPath pSHGetKnownFolderPath = NULL;
+    static int tried = 0;
+    if (!tried) {
+        tried = 1;
+        HMODULE mod = LoadLibraryExW(L"shell32.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        if (mod) pSHGetKnownFolderPath = (PFN_SHGetKnownFolderPath)(void *)GetProcAddress(mod, "SHGetKnownFolderPath");
+    }
+    if (!pSHGetKnownFolderPath || !exe_final || !exe_final[0]) return 0;
+    PWSTR kf = NULL;
+    if (FAILED(pSHGetKnownFolderPath(folder_id, 0, NULL, &kf)) || !kf) return 0;
+    wchar_t base_final[MAX_PATH] = {0};
+    int ok = win_final_path(kf, 1, base_final);
+    CoTaskMemFree(kf);
+    if (!ok) return 0;
+    size_t nf = wcslen(base_final);
+    return (nf > 0 && _wcsnicmp(exe_final, base_final, nf) == 0 && exe_final[nf] == L'\\');
 }
 
 static HANDLE spawn_system_console_host(DWORD sess_id) {
@@ -2934,7 +2983,10 @@ int32_t bd_service_manage(int32_t action) {
             CloseServiceHandle(scm);
             return -2;
         }
-        if (!win_path_under_dir(exe_full, L"ProgramFiles") && !win_path_under_dir(exe_full, L"ProgramW6432")) {
+        wchar_t exe_final[MAX_PATH] = {0};
+        if (!win_final_path(exe_full, 0, exe_final) ||
+            (!win_path_under_dir(exe_final, &BD_FOLDERID_ProgramFiles) &&
+             !win_path_under_dir(exe_final, &BD_FOLDERID_ProgramFilesX64))) {
             fprintf(stderr, "[blooddesk] Refusing to install LocalSystem service from '%ls'. Copy blooddesk.exe into %%ProgramFiles%%\\BloodDesk\\ and re-run service install from there.\n", exe_full);
             CloseServiceHandle(scm);
             return -2;

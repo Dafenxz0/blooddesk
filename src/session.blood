@@ -186,6 +186,10 @@ pub fn RendezvousDirectory.register(
     }
     match dir.peers.get_view(device_id) {
         .Some(existing) => {
+            let is_active = now_ns >= existing.last_seen_ns && (now_ns - existing.last_seen_ns) <= PEER_TTL_NS
+            if is_active && existing.pubkey_hex != pubkey_hex {
+                return false
+            }
             let within_grace = now_ns < existing.last_seen_ns || (now_ns - existing.last_seen_ns) < REG_REPLAY_GRACE_NS
             if existing.last_reg_ts_ns > 0 && ts_ns <= existing.last_reg_ts_ns && within_grace {
                 return false

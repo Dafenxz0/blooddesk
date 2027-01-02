@@ -8,6 +8,12 @@
 #include <stddef.h>
 #include <string.h>
 #include <math.h>
+#if defined(_WIN32)
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#else
+#include <pthread.h>
+#endif
 
 // ---- Fast C11 2x2 RGBA box-filter downscaler (<0.8 ms on 3440x1440 -> 1720x720 with -O3) ----
 int32_t bd_rgba_downscale_2x(
@@ -117,11 +123,10 @@ static const float AAN_SF[8] = {
 
 typedef struct { uint16_t code; uint8_t len; } HuffCode;
 
-static int      g_huff_ready = 0;
 static HuffCode g_dc_y[12], g_dc_c[12], g_ac_y[256], g_ac_c[256];
-static int      g_cached_q = -1;
-static uint8_t  g_qt_y_zz[64], g_qt_c_zz[64];
-static float    g_fdt_y[64], g_fdt_c[64];
+static _Thread_local int     g_cached_q = -1;
+static _Thread_local uint8_t g_qt_y_zz[64], g_qt_c_zz[64];
+static _Thread_local float   g_fdt_y[64], g_fdt_c[64];
 
 static void build_huff(const uint8_t *nrcodes, const uint8_t *vals, HuffCode *tbl) {
     uint16_t code = 0;
@@ -136,14 +141,32 @@ static void build_huff(const uint8_t *nrcodes, const uint8_t *vals, HuffCode *tb
     }
 }
 
+static void init_huff_tables(void) {
+    build_huff(DC_Y_NRCODES, DC_Y_VALS, g_dc_y);
+    build_huff(DC_C_NRCODES, DC_C_VALS, g_dc_c);
+    build_huff(AC_Y_NRCODES, AC_Y_VALS, g_ac_y);
+    build_huff(AC_C_NRCODES, AC_C_VALS, g_ac_c);
+}
+
+#if defined(_WIN32)
+static INIT_ONCE g_huff_once = INIT_ONCE_STATIC_INIT;
+static BOOL WINAPI init_huff_once_cb(PINIT_ONCE once, PVOID param, PVOID *ctx) {
+    (void)once; (void)param; (void)ctx;
+    init_huff_tables();
+    return TRUE;
+}
+static void ensure_huff_ready(void) {
+    InitOnceExecuteOnce(&g_huff_once, init_huff_once_cb, NULL, NULL);
+}
+#else
+static pthread_once_t g_huff_once = PTHREAD_ONCE_INIT;
+static void ensure_huff_ready(void) {
+    pthread_once(&g_huff_once, init_huff_tables);
+}
+#endif
+
 static void init_tables(int quality) {
-    if (!g_huff_ready) {
-        build_huff(DC_Y_NRCODES, DC_Y_VALS, g_dc_y);
-        build_huff(DC_C_NRCODES, DC_C_VALS, g_dc_c);
-        build_huff(AC_Y_NRCODES, AC_Y_VALS, g_ac_y);
-        build_huff(AC_C_NRCODES, AC_C_VALS, g_ac_c);
-        g_huff_ready = 1;
-    }
+    ensure_huff_ready();
     if (quality < 10) quality = 10;
     if (quality > 96) quality = 96;
     if (g_cached_q == quality) return;

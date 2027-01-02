@@ -955,14 +955,15 @@ static int mv_ws_send_frame(MvConn *c, uint8_t opcode, const uint8_t *pl, size_t
     mv_rand_bytes(mask, 4);
     memcpy(hdr + hlen, mask, 4);
     hlen += 4;
-    uint8_t *frame = (uint8_t *)malloc(hlen + len);
+    uint8_t sbuf[256];
+    uint8_t *frame = (hlen + len <= sizeof(sbuf)) ? sbuf : (uint8_t *)malloc(hlen + len);
     if (!frame) return -1;
     memcpy(frame, hdr, hlen);
     for (size_t i = 0; i < len; i++) frame[hlen + i] = pl[i] ^ mask[i & 3];
     pthread_mutex_lock(&c->tx_mu);
     int rc = mv_conn_write_all(c, frame, hlen + len);
     pthread_mutex_unlock(&c->tx_mu);
-    free(frame);
+    if (frame != sbuf) free(frame);
     return rc;
 }
 
@@ -1423,7 +1424,10 @@ typedef struct {
     uint8_t sps[256], pps[256];
     size_t sps_len, pps_len;
     pthread_mutex_t frame_mu;
-    uint8_t *bgra;
+    uint8_t *bgra[2];
+    size_t bgra_cap[2];
+    uint8_t *avcc_buf;
+    size_t avcc_cap;
     uint32_t w, h;
     uint64_t frame_seq;
 } MvVtDec;
@@ -1437,20 +1441,24 @@ static void mv_vt_on_frame(void *refcon, void *src_ref, int32_t status, uint32_t
     size_t w = g_vt.fCVWidth(pb), h = g_vt.fCVHeight(pb), stride = g_vt.fCVStride(pb);
     const uint8_t *src = (const uint8_t *)g_vt.fCVBase(pb);
     if (src && w > 0 && h > 0 && w <= 8192 && h <= 4320) {
-        pthread_mutex_lock(&d->frame_mu);
-        if (d->w != (uint32_t)w || d->h != (uint32_t)h || !d->bgra) {
-            free(d->bgra);
-            d->bgra = (uint8_t *)malloc(w * h * 4u);
+        size_t need = w * h * 4u;
+        // Write into private back buffer (slot 0) without holding frame_mu.
+        if (d->bgra_cap[0] < need) {
+            uint8_t *nb = (uint8_t *)realloc(d->bgra[0], need);
+            if (nb) { d->bgra[0] = nb; d->bgra_cap[0] = need; }
+        }
+        if (d->bgra[0] && d->bgra_cap[0] >= need) {
+            for (size_t y = 0; y < h; y++) {
+                memcpy(d->bgra[0] + y * w * 4u, src + y * stride, w * 4u);
+            }
+            pthread_mutex_lock(&d->frame_mu);
+            uint8_t *tmp_p = d->bgra[1]; d->bgra[1] = d->bgra[0]; d->bgra[0] = tmp_p;
+            size_t tmp_c = d->bgra_cap[1]; d->bgra_cap[1] = d->bgra_cap[0]; d->bgra_cap[0] = tmp_c;
             d->w = (uint32_t)w;
             d->h = (uint32_t)h;
-        }
-        if (d->bgra) {
-            for (size_t y = 0; y < h; y++) {
-                memcpy(d->bgra + y * w * 4u, src + y * stride, w * 4u);
-            }
             d->frame_seq++;
+            pthread_mutex_unlock(&d->frame_mu);
         }
-        pthread_mutex_unlock(&d->frame_mu);
     }
     g_vt.fCVUnlock(pb, 1);
 }
@@ -1481,9 +1489,15 @@ static int mv_vt_rebuild(MvVtDec *d) {
 
 static int mv_vt_decode_annexb(MvVtDec *d, const uint8_t *data, size_t len) {
     if (!data || len < 5 || len > (SIZE_MAX - 64u) / 2u) return -1;
-    size_t avcc_cap = len * 2u + 64u;
-    uint8_t *avcc = (uint8_t *)malloc(avcc_cap);
-    if (!avcc) return -1;
+    size_t need_cap = len * 2u + 64u;
+    if (d->avcc_cap < need_cap) {
+        uint8_t *nb = (uint8_t *)realloc(d->avcc_buf, need_cap);
+        if (!nb) return -1;
+        d->avcc_buf = nb;
+        d->avcc_cap = need_cap;
+    }
+    uint8_t *avcc = d->avcc_buf;
+    size_t avcc_cap = d->avcc_cap;
     size_t avcc_len = 0;
     int ps_changed = 0;
 
@@ -1513,7 +1527,6 @@ static int mv_vt_decode_annexb(MvVtDec *d, const uint8_t *data, size_t len) {
                 }
             } else if (ntype == 1 || ntype == 5) {
                 if (nlen > avcc_cap || 4u > avcc_cap - nlen || avcc_len > avcc_cap - 4u - nlen) {
-                    free(avcc);
                     return -4;
                 }
                 mv_put32be(avcc + avcc_len, (uint32_t)nlen);
@@ -1525,9 +1538,9 @@ static int mv_vt_decode_annexb(MvVtDec *d, const uint8_t *data, size_t len) {
     }
 
     if (ps_changed || !d->sess) {
-        if (mv_vt_rebuild(d) != 0) { free(avcc); return -2; }
+        if (mv_vt_rebuild(d) != 0) return -2;
     }
-    if (avcc_len == 0 || !d->sess) { free(avcc); return 0; }
+    if (avcc_len == 0 || !d->sess) return 0;
 
     MvCMBlockBufferRef bb = NULL;
     MvCMSampleBufferRef sb = NULL;
@@ -1541,7 +1554,6 @@ static int mv_vt_decode_annexb(MvVtDec *d, const uint8_t *data, size_t len) {
         }
         g_vt.fCFRelease(bb);
     }
-    free(avcc);
     return rc;
 }
 
@@ -1564,13 +1576,18 @@ typedef struct {
     uint16_t monitor_info; // Atomic [count, active] from the authenticated host
     uint32_t tx_seq;
     uint32_t remote_w, remote_h;
+    uint8_t *rx_buf;
+    size_t rx_cap;
+    uint8_t *dec_buf;
+    size_t dec_cap;
     char status_msg[128];
 } MvApp;
 
 static const char *const MV_JPEG_MSG = "This host sends JPEG instead of H.264 (install ffmpeg on Linux or use the web viewer)";
 
 static int mv_send_bdk(MvApp *a, uint8_t kind, uint8_t flags, const uint8_t *pl, size_t len) {
-    uint8_t *raw = (uint8_t *)malloc(16 + len);
+    uint8_t raw_sbuf[256];
+    uint8_t *raw = (16 + len <= sizeof(raw_sbuf)) ? raw_sbuf : (uint8_t *)malloc(16 + len);
     if (!raw) return -1;
     pthread_mutex_lock(&a->send_mu);
     memcpy(raw, "BDK1", 4);
@@ -1581,21 +1598,31 @@ static int mv_send_bdk(MvApp *a, uint8_t kind, uint8_t flags, const uint8_t *pl,
 
     int rc;
     if (a->gcm.active) {
-        uint8_t *enc = (uint8_t *)malloc(16 + 16 + len + 16);
-        if (!enc) { pthread_mutex_unlock(&a->send_mu); free(raw); return -1; }
+        size_t enc_need = 16 + 16 + len + 16;
+        uint8_t enc_sbuf[256];
+        uint8_t *enc = (enc_need <= sizeof(enc_sbuf)) ? enc_sbuf : (uint8_t *)malloc(enc_need);
+        if (!enc) {
+            pthread_mutex_unlock(&a->send_mu);
+            if (raw != raw_sbuf) free(raw);
+            return -1;
+        }
         uint64_t sq = 0;
         int elen = mv_gcm_seal(&a->gcm, raw, 16 + len, enc + 16, &sq);
-        free(raw);
-        if (elen < 0) { pthread_mutex_unlock(&a->send_mu); free(enc); return -1; }
+        if (raw != raw_sbuf) free(raw);
+        if (elen < 0) {
+            pthread_mutex_unlock(&a->send_mu);
+            if (enc != enc_sbuf) free(enc);
+            return -1;
+        }
         memcpy(enc, "BDK1", 4);
         enc[4] = MV_KIND_ENCRYPTED; enc[5] = 1; enc[6] = 0; enc[7] = 0;
         mv_put32(enc + 8, (uint32_t)sq);
         mv_put32(enc + 12, (uint32_t)elen);
         rc = mv_ws_send_frame(&a->conn, 0x2, enc, 16 + (size_t)elen);
-        free(enc);
+        if (enc != enc_sbuf) free(enc);
     } else {
         rc = mv_ws_send_frame(&a->conn, 0x2, raw, 16 + len);
-        free(raw);
+        if (raw != raw_sbuf) free(raw);
     }
     pthread_mutex_unlock(&a->send_mu);
     return rc;
@@ -1887,40 +1914,47 @@ static void *mv_net_thread(void *arg) {
         uint8_t mkey[4] = {0};
         if (masked && mv_conn_read_exact(&a->conn, mkey, 4) != 0) break;
         if (plen > 8u * 1024u * 1024u) break;
-        uint8_t *buf = (uint8_t *)malloc(plen > 0 ? (size_t)plen : 1u);
-        if (!buf) break;
-        if (plen > 0 && mv_conn_read_exact(&a->conn, buf, (size_t)plen) != 0) { free(buf); break; }
+        size_t rx_need = plen > 0 ? (size_t)plen : 1u;
+        if (a->rx_cap < rx_need) {
+            uint8_t *nb = (uint8_t *)realloc(a->rx_buf, rx_need);
+            if (!nb) break;
+            a->rx_buf = nb;
+            a->rx_cap = rx_need;
+        }
+        uint8_t *buf = a->rx_buf;
+        if (plen > 0 && mv_conn_read_exact(&a->conn, buf, (size_t)plen) != 0) break;
         if (masked) for (size_t i = 0; i < plen; i++) buf[i] ^= mkey[i & 3];
 
-        if (op == 0x8) { free(buf); break; }
+        if (op == 0x8) break;
         if (op == 0x9) {
             __atomic_store_n(&a->last_rx_us, mv_now_us(), __ATOMIC_RELAXED);
             mv_ws_send_frame(&a->conn, 0xA, buf, (size_t)plen);
-            free(buf);
             continue;
         }
         if (op == 0xA) {
             __atomic_store_n(&a->last_rx_us, mv_now_us(), __ATOMIC_RELAXED);
-            free(buf);
             continue;
         }
-        if (op != 0x2 || plen < 16 || memcmp(buf, "BDK1", 4) != 0) { free(buf); continue; }
+        if (op != 0x2 || plen < 16 || memcmp(buf, "BDK1", 4) != 0) continue;
 
         uint8_t *pkt = buf;
         size_t pkt_len = (size_t)plen;
-        uint8_t *dec_buf = NULL;
         if (a->gcm.active && pkt[4] != MV_KIND_ENCRYPTED) {
             snprintf(a->status_msg, sizeof(a->status_msg), "Rejected unencrypted packet after E2EE started");
-            free(buf);
             break;
         }
         if (pkt[4] == MV_KIND_ENCRYPTED) {
-            if (!a->gcm.active) { free(buf); continue; }
+            if (!a->gcm.active) continue;
             uint32_t seq = mv_u32le(pkt + 8);
             uint32_t clen = mv_u32le(pkt + 12);
-            if (16u + clen > pkt_len || clen < 16u) { free(buf); continue; }
-            dec_buf = (uint8_t *)malloc(clen);
-            if (!dec_buf) { free(buf); continue; }
+            if (16u + clen > pkt_len || clen < 16u) continue;
+            if (a->dec_cap < clen) {
+                uint8_t *nb = (uint8_t *)realloc(a->dec_buf, clen);
+                if (!nb) continue;
+                a->dec_buf = nb;
+                a->dec_cap = clen;
+            }
+            uint8_t *dec_buf = a->dec_buf;
             int dl = mv_gcm_open(&a->gcm, seq, pkt + 16, clen, dec_buf);
             if (dl < 0 && pending_init_send && have_pw_keys && !tried_pw_fallback) {
                 tried_pw_fallback = 1;
@@ -1943,10 +1977,9 @@ static void *mv_net_thread(void *arg) {
                     mv_send_bdk(a, MV_KIND_SET_QUALITY, 0, &quality, 1);
                     mv_send_bdk(a, MV_KIND_KEY_REQ, 0, NULL, 0);
                 }
-            } else { free(dec_buf); free(buf); continue; }
+            } else { continue; }
         } else if (pkt[4] != MV_KIND_AUTH_CHALLENGE && pkt[4] != MV_KIND_AUTH_OK && pkt[4] != MV_KIND_AUTH_REJECT) {
             snprintf(a->status_msg, sizeof(a->status_msg), "Rejected unencrypted packet before E2EE");
-            free(buf);
             break;
         }
 
@@ -1954,14 +1987,13 @@ static void *mv_net_thread(void *arg) {
         uint8_t flags = pkt[5];
         uint32_t seq = mv_u32le(pkt + 8);
         uint32_t blen = mv_u32le(pkt + 12);
-        if (16u + blen > pkt_len) { free(dec_buf); free(buf); continue; }
+        if (16u + blen > pkt_len) continue;
         const uint8_t *body = pkt + 16;
         __atomic_store_n(&a->last_rx_us, mv_now_us(), __ATOMIC_RELAXED);
 
         if (kind == MV_KIND_AUTH_CHALLENGE && blen >= 65) {
             if (a->authed || challenged || a->gcm.active || pending_init_send) {
                 snprintf(a->status_msg, sizeof(a->status_msg), "Rejected duplicate auth challenge");
-                free(dec_buf); free(buf);
                 break;
             }
             challenged = 1;
@@ -2023,7 +2055,6 @@ static void *mv_net_thread(void *arg) {
                 snprintf(a->status_msg, sizeof(a->status_msg), "Host refused E2EE encryption");
                 fprintf(stderr, "[blooddesk] %s\n", a->status_msg);
                 a->running = 0;
-                free(dec_buf); free(buf);
                 break;
             }
             pthread_mutex_lock(&a->send_mu);
@@ -2042,7 +2073,6 @@ static void *mv_net_thread(void *arg) {
             a->status_msg[cl] = '\0';
             fprintf(stderr, "[blooddesk] Connection rejected: %s\n", a->status_msg[0] ? a->status_msg : "auth failed");
             a->running = 0;
-            free(dec_buf); free(buf);
             break;
         } else if (kind == MV_KIND_MONITOR_INFO) {
             mv_monitor_info(a, body, blen);
@@ -2069,8 +2099,6 @@ static void *mv_net_thread(void *arg) {
         } else if (kind == MV_KIND_CLIPBOARD_IMAGE && blen > 0) {
             mv_pbcopy_png(body, blen);
         }
-        free(dec_buf);
-        free(buf);
     }
     a->running = 0;
     return NULL;
@@ -2505,6 +2533,8 @@ int32_t bd_viewer_run(const uint8_t *target, size_t target_len, const uint8_t *p
     pthread_create(&net_tid, NULL, mv_net_thread, &app);
 
     void *cs = fCGCS();
+    uint8_t *present_buf = NULL;
+    size_t present_cap = 0;
     uint64_t last_seq = 0;
     uint64_t last_mods = 0;
     int cmd_held = 0, cmd_sent_ctrl = 0, ctrl_held = 0, user_closed = 0;
@@ -2694,15 +2724,26 @@ int32_t bd_viewer_run(const uint8_t *target, size_t target_len, const uint8_t *p
         }
 
         // Present latest VideoToolbox decoded BGRA frame via CoreAnimation CALayer (owned copy avoids async CA race!)
+        uint32_t pf_w = 0, pf_h = 0;
+        int have_frame = 0;
         pthread_mutex_lock(&app.vt.frame_mu);
-        if (app.vt.bgra && app.vt.frame_seq != last_seq && app.vt.w > 0 && app.vt.h > 0 && layer) {
-            size_t sz = (size_t)app.vt.w * (size_t)app.vt.h * 4u;
+        if (app.vt.bgra[1] && app.vt.frame_seq != last_seq && app.vt.w > 0 && app.vt.h > 0 && layer) {
+            uint8_t *tmp_p = present_buf; present_buf = app.vt.bgra[1]; app.vt.bgra[1] = tmp_p;
+            size_t tmp_c = present_cap; present_cap = app.vt.bgra_cap[1]; app.vt.bgra_cap[1] = tmp_c;
+            pf_w = app.vt.w;
+            pf_h = app.vt.h;
+            last_seq = app.vt.frame_seq;
+            have_frame = 1;
+        }
+        pthread_mutex_unlock(&app.vt.frame_mu);
+        if (have_frame && present_buf) {
+            size_t sz = (size_t)pf_w * (size_t)pf_h * 4u;
             uint8_t *copy = (uint8_t *)malloc(sz);
             if (copy) {
-                memcpy(copy, app.vt.bgra, sz);
+                memcpy(copy, present_buf, sz);
                 void *prov = fCGProv(NULL, copy, sz, (void *)mv_free_cg_buf);
                 if (prov) {
-                    void *img = fCGImg(app.vt.w, app.vt.h, 8, 32, (size_t)app.vt.w * 4u, cs,
+                    void *img = fCGImg(pf_w, pf_h, 8, 32, (size_t)pf_w * 4u, cs,
                                        0x2006u /* kCGBitmapByteOrder32Little | kCGImageAlphaNoneSkipFirst */,
                                        prov, NULL, 0u, 0);
                     if (img) {
@@ -2718,9 +2759,7 @@ int32_t bd_viewer_run(const uint8_t *target, size_t target_len, const uint8_t *p
             if (jpeg_label) {
                 ((fn_msg_vbool)fSend)(jpeg_label, fSel("setHidden:"), 1u);
             }
-            last_seq = app.vt.frame_seq;
         }
-        pthread_mutex_unlock(&app.vt.frame_mu);
 
         if (__atomic_exchange_n(&app.title_dirty, 0, __ATOMIC_ACQUIRE) && !jpeg_label_shown) {
             jpeg_label_shown = 1;
@@ -2800,7 +2839,12 @@ int32_t bd_viewer_run(const uint8_t *target, size_t target_len, const uint8_t *p
     mv_conn_close(&app.conn);
     pthread_join(net_tid, NULL);
     mv_vt_close(&app.vt);
-    free(app.vt.bgra);
+    free(present_buf);
+    free(app.vt.bgra[0]);
+    free(app.vt.bgra[1]);
+    free(app.vt.avcc_buf);
+    free(app.rx_buf);
+    free(app.dec_buf);
     pthread_mutex_destroy(&app.send_mu);
     pthread_mutex_destroy(&app.vt.frame_mu);
     if (cs && fCGCSRel) fCGCSRel(cs);

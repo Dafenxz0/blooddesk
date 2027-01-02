@@ -693,11 +693,12 @@ pub fn build_stun_binding_response(
     req: [u8],
     peer_ip_be: u32,
     peer_port: u16,
+    local_ufrag: str,
     ice_pwd: str,
     mut out: std.bytes.Bytes,
 ) -> bool {
     if !is_stun_packet(req) || read_u16_be(req, 0) != 0x0001 { return false }
-    if !stun_check_attrs(req, "", ice_pwd) { return false }
+    if !stun_check_attrs(req, local_ufrag, ice_pwd) { return false }
     out.clear()
     // Header: 0x0101 Binding Success Response, initial len = 12 (XMA) + 24 (MI) = 36
     push_u16_be(mut out, 0x0101)
@@ -875,6 +876,7 @@ pub struct WebRtcSession {
     priv fec_blk_start: u16
     priv fec_blk_len: u32
     priv nack_seen: u32
+    priv last_nack_ns: u64
 
     // 2048-slot NACK retransmit ring (handles >2.5s RTT without wrap!)
     priv nack_ring: Vec<NackEntry>
@@ -891,6 +893,7 @@ pub struct WebRtcSession {
     priv scratch_fua: std.bytes.Bytes
     priv scratch_stap: std.bytes.Bytes
     priv scratch_ff: std.bytes.Bytes
+    priv scratch_rtx: std.bytes.Bytes
     priv scratch_xor: Vec<u8>
     priv scratch_starts: Vec<u64>
     priv scratch_ends: Vec<u64>
@@ -977,6 +980,7 @@ pub fn WebRtcSession.new_inactive() -> WebRtcSession {
         fec_blk_start: 0
         fec_blk_len: 0
         nack_seen: 0
+        last_nack_ns: 0
         nack_ring: []
         stat_rtcp_ok: 0
         stat_rtcp_fail: 0
@@ -990,6 +994,7 @@ pub fn WebRtcSession.new_inactive() -> WebRtcSession {
         scratch_fua: std.bytes.Bytes.with_capacity(RTP_MAX_PAYLOAD + 8)
         scratch_stap: std.bytes.Bytes.with_capacity(RTP_MAX_PAYLOAD + 8)
         scratch_ff: std.bytes.Bytes.with_capacity(RTP_MAX_PAYLOAD + 48)
+        scratch_rtx: std.bytes.Bytes.with_capacity(RTP_MAX_PAYLOAD + 8)
         scratch_xor: Vec.filled<u8>(RTP_MAX_PAYLOAD + 16, 0)
         scratch_starts: []
         scratch_ends: []
@@ -1103,6 +1108,7 @@ pub fn WebRtcSession.init_from_offer(
     s.fec_blk_start = 0
     s.fec_blk_len = 0
     s.nack_seen = 0
+    s.last_nack_ns = 0
     s.nack_ring = []
     for _ in 0..NACK_RING_SZ {
         s.nack_ring.push(NackEntry { seq: 0, twcc_seq: 0, valid: false, marker: false, outer_pt: 0, ts: 0, raw_payload: [], srtp_pkt: [], last_rtx_ns: 0 })
@@ -1132,8 +1138,8 @@ pub fn WebRtcSession.on_udp_packet(
     if !s.active || pkt.len < 4 { return }
     let b0 = pkt[0]
     if b0 <= 3 {
-        // STUN (RFC 5389) — verify USERNAME and HMAC-SHA1 MESSAGE-INTEGRITY before pinning peer, and rate-limit replies.
-        if !is_stun_packet(pkt) || read_u16_be(pkt, 0) != 0x0001 || s.ice_pwd.is_empty() || !stun_check_attrs(pkt, s.ice_ufrag, s.ice_pwd) { return }
+        // STUN (RFC 5389) — verify USERNAME and HMAC-SHA1 MESSAGE-INTEGRITY once inside build_stun_binding_response before pinning peer.
+        if !is_stun_packet(pkt) || read_u16_be(pkt, 0) != 0x0001 || s.ice_pwd.is_empty() { return }
         if s.peer_port != 0 && (peer_ip != s.peer_ip || peer_port != s.peer_port) { return }
         let now_s = std.perf.now_ns()
         if s.stun_win_start_ns == 0 || now_s >= s.stun_win_start_ns + 1_000_000_000 {
@@ -1142,7 +1148,7 @@ pub fn WebRtcSession.on_udp_packet(
         }
         if s.stun_win_cnt >= STUN_RATE_MAX_PER_SEC { return }
         let resp = std.bytes.Bytes.with_capacity(80)
-        if build_stun_binding_response(pkt, peer_ip, peer_port, s.ice_pwd, mut resp) {
+        if build_stun_binding_response(pkt, peer_ip, peer_port, s.ice_ufrag, s.ice_pwd, mut resp) {
             if s.peer_port == 0 {
                 s.peer_ip = peer_ip
                 s.peer_port = peer_port
@@ -1202,6 +1208,14 @@ pub fn WebRtcSession.tick(mut s: WebRtcSession) needs { blooddesk.platform.DeskP
     if s.ready && now > s.last_sr_ns + 500_000_000 {
         s.last_sr_ns = now
         send_rtcp_sr(mut s, now)
+    }
+    if s.ready && s.nack_seen > 0 {
+        if s.last_nack_ns == 0 {
+            s.last_nack_ns = now
+        } else if now > s.last_nack_ns && (now - s.last_nack_ns) >= 1_500_000_000 {
+            s.nack_seen -= 1
+            s.last_nack_ns = now
+        }
     }
 }
 
@@ -2339,9 +2353,10 @@ priv fn handle_srtcp_packet(mut s: WebRtcSession, pkt: [u8]) needs { blooddesk.p
                     s.twcc_loss_permille = (s.twcc_loss_permille * 3 + sample_pm) / 4
                 }
                 s.stat_twcc_fb += 1
-                if lost > 0 && s.nack_seen == 0 {
+                if lost > 0 {
                     // Instantly arm 2D Matrix FlexFEC-03 on the first TWCC-detected loss!
-                    s.nack_seen = 1
+                    if s.nack_seen == 0 { s.nack_seen = 1 }
+                    s.last_nack_ns = now_ns
                 } else if lost == 0 && s.twcc_loss_permille < 10 && s.nack_seen > 0 {
                     // Stand down 2D Matrix FlexFEC once link loss clears.
                     s.nack_seen = if s.nack_seen > 1 { s.nack_seen / 2 } else { 0 }
@@ -2363,6 +2378,7 @@ priv fn handle_srtcp_packet(mut s: WebRtcSession, pkt: [u8]) needs { blooddesk.p
                     }
                 }
                 if s.nack_seen < 16 { s.nack_seen += 1 }
+                s.last_nack_ns = now_ns
                 fci += 4
             }
         }
@@ -2423,19 +2439,19 @@ priv fn retransmit_seq(mut s: WebRtcSession, seq: u16, now_ns: u64) needs { bloo
             let marker = s.nack_ring[slot].marker
             let ts = s.nack_ring[slot].ts
             let raw_p = s.nack_ring[slot].raw_payload.view_of()
-            let rtx_pay = std.bytes.Bytes.with_capacity(2 + raw_p.len)
-            push_u16_be(mut rtx_pay, seq)
-            rtx_pay.push_bytes(raw_p)
+            s.scratch_rtx.clear()
+            push_u16_be(mut s.scratch_rtx, seq)
+            s.scratch_rtx.push_bytes(raw_p)
             let (rseq, rroc) = next_rtx_seq(mut s)
-            let hdr = std.bytes.Bytes.with_capacity(12)
-            hdr.push_byte(0x80)
-            hdr.push_byte((if marker { 0x80 } else { 0 }) | (rtx_pt & 0x7f))
-            push_u16_be(mut hdr, rseq)
-            push_u32_be(mut hdr, ts)
-            push_u32_be(mut hdr, s.rtx_ssrc)
-            let wire = std.bytes.Bytes.with_capacity(12 + 2 + raw_p.len + 16)
-            if srtp_protect_gcm(mut s.tx_rtp_key, s.tx_rtp_salt, s.rtx_ssrc, rroc, rseq, hdr.view_of(), rtx_pay.view_of(), mut wire) {
-                let _ = blooddesk.platform.DeskPlatform.udp_send(s.peer_ip, s.peer_port, wire.view_of())
+            s.scratch_hdr.clear()
+            s.scratch_hdr.push_byte(0x80)
+            s.scratch_hdr.push_byte((if marker { 0x80 } else { 0 }) | (rtx_pt & 0x7f))
+            push_u16_be(mut s.scratch_hdr, rseq)
+            push_u32_be(mut s.scratch_hdr, ts)
+            push_u32_be(mut s.scratch_hdr, s.rtx_ssrc)
+            s.scratch_wire.clear()
+            if srtp_protect_gcm(mut s.tx_rtp_key, s.tx_rtp_salt, s.rtx_ssrc, rroc, rseq, s.scratch_hdr.view_of(), s.scratch_rtx.view_of(), mut s.scratch_wire) {
+                let _ = blooddesk.platform.DeskPlatform.udp_send(s.peer_ip, s.peer_port, s.scratch_wire.view_of())
             }
         } else {
             let _ = blooddesk.platform.DeskPlatform.udp_send(s.peer_ip, s.peer_port, s.nack_ring[slot].srtp_pkt.view_of())

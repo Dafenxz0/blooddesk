@@ -138,6 +138,18 @@ test "websocket decoder rejects RSV bits and oversized/fragmented control frames
     assert (try ws_decode_frame(frag_ping, 1024)) is .Err(.InvalidFrame)
     let big_ping: [u8; 4] = [0x89, 126, 0, 126] // PING > 125 bytes
     assert (try ws_decode_frame(big_ping, 1024)) is .Err(.InvalidFrame)
+    let cont_frame: [u8; 2] = [0x80, 0x00] // OP_CONT unsupported
+    assert (try ws_decode_frame(cont_frame, 1024)) is .Err(.InvalidFrame)
+    let frag_bin: [u8; 2] = [0x02, 0x00] // FIN=0 binary frame unsupported
+    assert (try ws_decode_frame(frag_bin, 1024)) is .Err(.InvalidFrame)
+    let rsv_data_op: [u8; 2] = [0x83, 0x00] // reserved opcode 3
+    assert (try ws_decode_frame(rsv_data_op, 1024)) is .Err(.InvalidFrame)
+    let rsv_ctrl_op: [u8; 2] = [0x8b, 0x00] // reserved opcode 0xB
+    assert (try ws_decode_frame(rsv_ctrl_op, 1024)) is .Err(.InvalidFrame)
+    let unmasked_bin: [u8; 2] = [0x82, 0x00] // unmasked client frame
+    assert (try ws_decode_frame_masked(unmasked_bin, 1024)) is .Err(.InvalidFrame)
+    let masked_empty: [u8; 6] = [0x82, 0x80, 1, 2, 3, 4]
+    assert (try ws_decode_frame_masked(masked_empty, 1024)) is .Ok(_)
 }
 
 test "viewer_html escapes untrusted labels, validates qr_svg, and CSP is tightened" {

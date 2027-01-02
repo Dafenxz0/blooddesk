@@ -13,6 +13,8 @@
 #include <shellapi.h>
 #include <shlobj.h>
 #include <objbase.h>
+#include <wintrust.h>
+#include <softpub.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -1410,9 +1412,18 @@ static void start_host_process(void) {
     wchar_t pin_w[32] = {0}, wan_w[192] = {0}, win_arg[96] = {0}, relay_arg[240] = {0}, rkey_w[128] = {0}, cmd[1280];
     MultiByteToWideChar(CP_UTF8, 0, g_app.pin, -1, pin_w, 32);
     if (g_app.target_win_hwnd[0]) {
-        wchar_t win_w[32] = {0};
-        MultiByteToWideChar(CP_UTF8, 0, g_app.target_win_hwnd, -1, win_w, 32);
-        _snwprintf(win_arg, 96, L" --window %ls", win_w);
+        int pure_digits = 1;
+        for (size_t i = 0; g_app.target_win_hwnd[i]; i++) {
+            if (g_app.target_win_hwnd[i] < '0' || g_app.target_win_hwnd[i] > '9') {
+                pure_digits = 0;
+                break;
+            }
+        }
+        if (pure_digits) {
+            wchar_t win_w[32] = {0};
+            MultiByteToWideChar(CP_UTF8, 0, g_app.target_win_hwnd, -1, win_w, 32);
+            _snwprintf(win_arg, 96, L" --window %ls", win_w);
+        }
     }
     if (g_app.relay[0]) {
         char rclean[192];
@@ -1458,7 +1469,7 @@ static void start_host_process(void) {
     si.hStdError = w;
     si.wShowWindow = SW_HIDE;
 
-    if (CreateProcessW(NULL, cmd, NULL, NULL, TRUE, CREATE_NO_WINDOW, NULL, NULL, &si, &g_app.host_pi)) {
+    if (CreateProcessW(exe_path, cmd, NULL, NULL, TRUE, CREATE_NO_WINDOW, NULL, NULL, &si, &g_app.host_pi)) {
         g_app.host_stdout_r = r;
         g_app.host_running = 1;
     } else {
@@ -1505,7 +1516,7 @@ static void launch_cloudflared_now(void) {
     si.hStdError = w;
     si.wShowWindow = SW_HIDE;
 
-    if (CreateProcessW(NULL, cmd, NULL, NULL, TRUE, CREATE_NO_WINDOW, NULL, NULL, &si, &g_app.cf_pi)) {
+    if (CreateProcessW(cf_path, cmd, NULL, NULL, TRUE, CREATE_NO_WINDOW, NULL, NULL, &si, &g_app.cf_pi)) {
         g_app.cf_stderr_r = r;
         g_app.wan_connecting = 1;
     } else {
@@ -1524,6 +1535,43 @@ static int verify_pe_file(const wchar_t *path, long long min_size) {
     long long sz = _ftelli64(f);
     fclose(f);
     return (rd == 2 && mz[0] == 'M' && mz[1] == 'Z' && sz >= min_size);
+}
+
+static int verify_authenticode_file(const wchar_t *path) {
+    if (!path || !path[0]) return 0;
+    wchar_t dll_path[MAX_PATH];
+    UINT dn = GetSystemDirectoryW(dll_path, MAX_PATH);
+    if (dn == 0 || dn + 14 >= MAX_PATH) return 0;
+    wcscat(dll_path, L"\\wintrust.dll");
+    HMODULE mod = LoadLibraryW(dll_path);
+    if (!mod) return 0;
+    typedef LONG (WINAPI *pWinVerifyTrust)(HWND, GUID *, LPVOID);
+    pWinVerifyTrust fVerify = (pWinVerifyTrust)(void *)GetProcAddress(mod, "WinVerifyTrust");
+    if (!fVerify) {
+        FreeLibrary(mod);
+        return 0;
+    }
+
+    GUID action = WINTRUST_ACTION_GENERIC_VERIFY_V2;
+    WINTRUST_FILE_INFO fi;
+    memset(&fi, 0, sizeof(fi));
+    fi.cbStruct = sizeof(fi);
+    fi.pcwszFilePath = path;
+
+    WINTRUST_DATA wd;
+    memset(&wd, 0, sizeof(wd));
+    wd.cbStruct = sizeof(wd);
+    wd.dwUIChoice = WTD_UI_NONE;
+    wd.fdwRevocationChecks = WTD_REVOKE_NONE;
+    wd.dwUnionChoice = WTD_CHOICE_FILE;
+    wd.pFile = &fi;
+    wd.dwStateAction = WTD_STATEACTION_VERIFY;
+
+    LONG st = fVerify(NULL, &action, &wd);
+    wd.dwStateAction = WTD_STATEACTION_CLOSE;
+    fVerify(NULL, &action, &wd);
+    FreeLibrary(mod);
+    return st == ERROR_SUCCESS;
 }
 
 static DWORD WINAPI download_cf_thread(LPVOID param) {
@@ -1558,7 +1606,7 @@ static DWORD WINAPI download_cf_thread(LPVOID param) {
         }
         CloseHandle(pi.hProcess);
         CloseHandle(pi.hThread);
-        if (code == 0 && verify_pe_file(tmp_path, 1000000LL)) {
+        if (code == 0 && verify_pe_file(tmp_path, 1000000LL) && verify_authenticode_file(tmp_path)) {
             MoveFileExW(tmp_path, cf_path, MOVEFILE_REPLACE_EXISTING);
         } else {
             DeleteFileW(tmp_path);
@@ -2305,7 +2353,7 @@ static int start_relay_bridge_and_wait(const char *digits9, uint16_t listen_port
     si.cb = sizeof(si);
     si.dwFlags = STARTF_USESHOWWINDOW;
     si.wShowWindow = SW_HIDE;
-    int started = CreateProcessW(NULL, cmd, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &g_app.relay_pi) ? 1 : 0;
+    int started = CreateProcessW(exe, cmd, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &g_app.relay_pi) ? 1 : 0;
     SetEnvironmentVariableW(L"BDK_RELAY_KEY", NULL);
     SecureZeroMemory(wrk, sizeof(wrk));
     if (!started) return 0;
@@ -3208,8 +3256,10 @@ static void on_action(ActionId id) {
         copy_to_clipboard(g_app.ts_code);
         show_toast(lp->t_ts_copied);
     } else if (id == ACT_OPEN_WEB && g_app.web_url[0]) {
-        if (_strnicmp(g_app.web_url, "http://", 7) == 0 || _strnicmp(g_app.web_url, "https://", 8) == 0) {
-            ShellExecuteA(NULL, "open", g_app.web_url, NULL, NULL, SW_SHOWNORMAL);
+        char safe_web[256];
+        sanitize_cli_arg(safe_web, sizeof(safe_web), g_app.web_url);
+        if (_strnicmp(safe_web, "http://", 7) == 0 || _strnicmp(safe_web, "https://", 8) == 0) {
+            ShellExecuteA(NULL, "open", safe_web, NULL, NULL, SW_SHOWNORMAL);
         }
     } else if (id == ACT_CREATE_SHORTCUT) {
         char exe_utf8[MAX_PATH] = {0};

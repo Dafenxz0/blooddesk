@@ -288,8 +288,8 @@ priv fn run_cli() -> u8 needs {
         let cli_pass = parse_str_flag(args, "--password", "")
         let env_pass = std.sys.Env.var("BDK_PASSWORD") ?? ""
         let password = if !cli_pass.is_empty() { cli_pass } else { env_pass }
-        if !password.is_empty() && password.len() < 4 {
-            std.sys.Stdio.eprintln("[blooddesk] invalid --password value: password must be at least 4 characters")
+        if !password.is_empty() && password.len() < 8 {
+            std.sys.Stdio.eprintln("[blooddesk] invalid --password value: password must be at least 8 characters")
             return 2
         }
         let public_host = parse_str_flag(args, "--public", "")
@@ -760,8 +760,8 @@ priv fn run_password_cli(args: Vec<str>) -> u8 needs {
             std.sys.Stdio.eprintln("Usage: blooddesk password set [<SECRET>]")
             return 2
         }
-        if secret.len() < 4 {
-            std.sys.Stdio.eprintln("[blooddesk] Unattended password must be at least 4 characters")
+        if secret.len() < 8 {
+            std.sys.Stdio.eprintln("[blooddesk] Unattended password must be at least 8 characters")
             return 2
         }
         let salt_raw = std.sys.Random.bytes(16)?
@@ -957,7 +957,7 @@ USAGE:
       Open a headless authenticated remote shell session over plain WS (`cmd.exe` on Windows, `/bin/sh` on Linux/macOS; disabled by `--no-shell` or `--view-only`).
 
   blooddesk password <set [<SECRET>]|clear>
-      Save or clear the persistent unattended password hash in config.ini (min 4 chars; omit <SECRET> to read from stdin).
+      Save or clear the persistent unattended password hash in config.ini (min 8 chars; omit <SECRET> to read from stdin).
 
   blooddesk windows
       List open windows on Windows so you can stream a single occluded window with `host --window <title|hwnd>`.

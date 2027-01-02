@@ -211,6 +211,10 @@ public final class BdkClient {
     private final byte[] txMaskPool = new byte[4096];
     private int txMaskPos = 4096;
     private byte[] txWsBuf = new byte[2048];
+    private byte[] rxScratch = new byte[65536];
+    private final byte[] rxMask = new byte[4];
+    private static final byte[] EMPTY_BYTES = new byte[0];
+    private static final int RX_SHRINK_THRESHOLD = 2 * 1024 * 1024;
 
     public static final class UploadResult {
         public final long bytes;
@@ -1025,6 +1029,9 @@ public final class BdkClient {
                 try {
                     b0 = in.readUnsignedByte();
                 } catch (SocketTimeoutException idleTick) {
+                    if (rxScratch.length > RX_SHRINK_THRESHOLD) {
+                        rxScratch = new byte[65536];
+                    }
                     long nowIdle = System.nanoTime();
                     if (nowIdle - lastRxNs > RX_INACTIVITY_TIMEOUT_NS) {
                         reason = "Connection timed out";
@@ -1053,16 +1060,21 @@ public final class BdkClient {
                 if (len == 126) len = in.readUnsignedShort();
                 else if (len == 127) len = in.readLong();
                 if (len < 0 || len > MAX_WS_PAYLOAD) throw new IOException("WS frame too large: " + len);
-                byte[] mask = null;
                 if (masked) {
-                    mask = new byte[4];
-                    in.readFully(mask);
+                    in.readFully(rxMask);
                 }
-                byte[] data = new byte[(int) len];
-                if (len > 0) {
-                    in.readFully(data);
+                int dataLen = (int) len;
+                byte[] data;
+                if (dataLen == 0) {
+                    data = EMPTY_BYTES;
+                } else {
+                    if (rxScratch.length < dataLen) {
+                        rxScratch = new byte[Math.max(dataLen, rxScratch.length * 2)];
+                    }
+                    data = rxScratch;
+                    in.readFully(data, 0, dataLen);
                     if (masked) {
-                        for (int i = 0; i < data.length; i++) data[i] ^= mask[i & 3];
+                        for (int i = 0; i < dataLen; i++) data[i] ^= rxMask[i & 3];
                     }
                 }
                 lastRxNs = System.nanoTime();
@@ -1071,7 +1083,8 @@ public final class BdkClient {
                     reason = "Host closed connection";
                     break;
                 } else if (opcode == 0x09) {
-                    enqueueCtrl(new TxItem(0x0A, 0, data));
+                    byte[] pongPayload = dataLen == 0 ? EMPTY_BYTES : Arrays.copyOf(data, dataLen);
+                    enqueueCtrl(new TxItem(0x0A, 0, pongPayload));
                     continue;
                 } else if (opcode == 0x0A) {
                     continue;
@@ -1079,37 +1092,38 @@ public final class BdkClient {
 
                 if (opcode == 0x00) {
                     if (fragBuf == null) continue;
-                    if (fragBuf.size() + data.length > MAX_WS_PAYLOAD) {
+                    if (fragBuf.size() + dataLen > MAX_WS_PAYLOAD) {
                         throw new IOException("WS fragmented message too large");
                     }
-                    fragBuf.write(data);
+                    fragBuf.write(data, 0, dataLen);
                     if (!fin) continue;
                     data = fragBuf.toByteArray();
+                    dataLen = data.length;
                     opcode = fragOpcode;
                     fragBuf = null;
                     fragOpcode = 0;
                 } else if (!fin) {
                     if (opcode != 0x01 && opcode != 0x02) continue;
                     fragOpcode = opcode;
-                    fragBuf = new ByteArrayOutputStream(Math.max(data.length, 4096));
-                    fragBuf.write(data);
+                    fragBuf = new ByteArrayOutputStream(Math.max(dataLen, 4096));
+                    fragBuf.write(data, 0, dataLen);
                     continue;
                 } else if (fragBuf != null) {
                     fragBuf = null;
                     fragOpcode = 0;
                 }
 
-                if (opcode != 0x02 || data.length < 16) {
+                if (opcode != 0x02 || dataLen < 16) {
                     continue;
                 }
 
-                bytesRx += data.length;
+                bytesRx += dataLen;
                 if (data[0] != 'B' || data[1] != 'D' || data[2] != 'K' || data[3] != '1') continue;
                 int kind = data[4] & 0xFF;
                 int flags = data[5] & 0xFF;
                 int pktSeq = getU32LE(data, 8);
                 int plen = getU32LE(data, 12);
-                if (plen < 0 || plen > data.length - 16) continue;
+                if (plen < 0 || plen > dataLen - 16) continue;
 
                 // Transparently decrypt AES-256-GCM EncryptedFrame (15) when E2EE v2 is active!
                 if (kind == KIND_ENCRYPTED_FRAME) {
@@ -1142,11 +1156,12 @@ public final class BdkClient {
                         continue;
                     }
                     data = plain;
+                    dataLen = plain.length;
                     kind = data[4] & 0xFF;
                     flags = data[5] & 0xFF;
                     pktSeq = getU32LE(data, 8);
                     plen = getU32LE(data, 12);
-                    if (plen < 0 || plen > data.length - 16) continue;
+                    if (plen < 0 || plen > dataLen - 16) continue;
                 } else if (e2eeSession != null) {
                     reason = "Protocol downgrade rejected";
                     break;
@@ -1221,7 +1236,7 @@ public final class BdkClient {
                         frames++;
                         lastDirty = 1;
                         lastDecodeUs = decodeUs;
-                        if (listener != null) listener.onFrameComplete(fbW, fbH, 1, decodeUs, data.length);
+                        if (listener != null) listener.onFrameComplete(fbW, fbH, 1, decodeUs, dataLen);
                     }
                 } else if (kind == KIND_JPEG_FRAME) {
                     long t0 = System.nanoTime();
@@ -1232,7 +1247,7 @@ public final class BdkClient {
                         frames++;
                         lastDirty = rects;
                         lastDecodeUs = decodeUs;
-                        if (listener != null) listener.onFrameComplete(fbW, fbH, rects, decodeUs, data.length);
+                        if (listener != null) listener.onFrameComplete(fbW, fbH, rects, decodeUs, dataLen);
                     }
                 } else if (kind == KIND_KEYFRAME || kind == KIND_TILE_DELTA) {
                     long t0 = System.nanoTime();
@@ -1258,7 +1273,7 @@ public final class BdkClient {
                         frames++;
                         lastDirty = dirty;
                         lastDecodeUs = decodeUs;
-                        if (listener != null) listener.onFrameComplete(fbW, fbH, dirty, decodeUs, data.length);
+                        if (listener != null) listener.onFrameComplete(fbW, fbH, dirty, decodeUs, dataLen);
                     }
                 }
 

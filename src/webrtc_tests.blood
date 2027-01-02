@@ -68,7 +68,7 @@ test "STUN Binding response includes valid XOR-MAPPED-ADDRESS, MESSAGE-INTEGRITY
 
     let resp = std.bytes.Bytes.with_capacity(80)
     let ip_127: u32 = 0x0100007f // 127.0.0.1 in network byte order
-    assert build_stun_binding_response(req.view_of(), ip_127, 54321, "testpassword12345678", mut resp)
+    assert build_stun_binding_response(req.view_of(), ip_127, 54321, "", "testpassword12345678", mut resp)
     let rv = resp.view_of()
     assert rv.len == 64
     assert read_u16_be(rv, 0) == 0x0101
@@ -206,7 +206,7 @@ test "STUN validates declared length and USERNAME attribute" {
     push_u32_be(mut bad_len, 0x2112a442)
     for i in 0..12 { bad_len.push_byte(i.to_u8()) }
     let resp = std.bytes.Bytes.with_capacity(80)
-    assert !build_stun_binding_response(bad_len.view_of(), 0x0100007f, 5000, "pwd", mut resp)
+    assert !build_stun_binding_response(bad_len.view_of(), 0x0100007f, 5000, "abcd", "pwd", mut resp)
     assert !stun_check_attrs(bad_len.view_of(), "abcd", "")
 
     // Missing USERNAME fails when local_ufrag is known; valid "<local_ufrag>:remote" passes.
@@ -224,7 +224,7 @@ test "STUN validates declared length and USERNAME attribute" {
     assert stun_check_attrs(req.view_of(), "abcd", "")
     assert !stun_check_attrs(req.view_of(), "wxyz", "")
     // Missing MESSAGE-INTEGRITY must fail integrity validation and response generation.
-    assert !build_stun_binding_response(req.view_of(), 0x0100007f, 5000, "pwd", mut resp)
+    assert !build_stun_binding_response(req.view_of(), 0x0100007f, 5000, "abcd", "pwd", mut resp)
     assert !stun_check_attrs(req.view_of(), "abcd", "pwd")
 
     // Build a valid STUN Binding Request with USERNAME + MESSAGE-INTEGRITY + trailing FINGERPRINT.
@@ -251,8 +251,9 @@ test "STUN validates declared length and USERNAME attribute" {
     push_u16_be(mut full, 0x8028); push_u16_be(mut full, 4); push_u32_be(mut full, fp)
     assert stun_check_attrs(full.view_of(), "abcd", "pwd")
     assert !stun_check_attrs(full.view_of(), "abcd", "wrong")
-    assert build_stun_binding_response(full.view_of(), 0x0100007f, 5000, "pwd", mut resp)
-    assert !build_stun_binding_response(full.view_of(), 0x0100007f, 5000, "wrong", mut resp)
+    assert build_stun_binding_response(full.view_of(), 0x0100007f, 5000, "abcd", "pwd", mut resp)
+    assert !build_stun_binding_response(full.view_of(), 0x0100007f, 5000, "wxyz", "pwd", mut resp)
+    assert !build_stun_binding_response(full.view_of(), 0x0100007f, 5000, "abcd", "wrong", mut resp)
 
     // on_udp_packet must NOT pin peer_ip/peer_port when MESSAGE-INTEGRITY is missing or invalid.
     provide {
@@ -536,4 +537,25 @@ test "DTLS ignores peers before STUN, STUN rejects duplicate USERNAME, SDP scope
     assert (try ans_v6.find("o=- 424242 2 IN IP6 ::1\r\n")) is .Ok(_)
     assert (try ans_v6.find("c=IN IP6 ::1\r\n")) is .Ok(_)
     assert (try ans_v6.find("a=mid:vid1\r\n")) is .Ok(_)
+}
+
+test "WebRtcSession.tick decays nack_seen after 1.5s without NACK" {
+    provide {
+        blooddesk.platform.NativeHost,
+        blooddesk.platform.DeskPlatform.Live,
+    } {
+        let s = WebRtcSession.new_inactive()
+        s.active = true
+        s.ready = true
+        s.peer_port = 5000
+        let now = std.perf.now_ns()
+        s.last_sr_ns = now
+        s.nack_seen = 3
+        s.last_nack_ns = if now > 2_000_000_000 { now - 2_000_000_000 } else { 1 }
+        s.tick()
+        assert s.nack_seen == 2
+        // Immediate second tick must not decay again before another 1.5s elapses.
+        s.tick()
+        assert s.nack_seen == 2
+    }
 }

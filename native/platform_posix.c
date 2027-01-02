@@ -1277,31 +1277,93 @@ static uint16_t vk_to_linux_key(uint16_t vk) {
     }
 }
 
+static uint32_t g_grim_w = 0u;
+static uint32_t g_grim_h = 0u;
+static uint64_t g_grim_ts_ms = 0u;
+
+static uint64_t grim_now_ms(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0u;
+    return (uint64_t)ts.tv_sec * 1000u + (uint64_t)(ts.tv_nsec / 1000000L);
+}
+
+static FILE *spawn_grim_ppm(pid_t *out_pid) {
+    int p[2];
+#if defined(__linux__)
+    if (pipe2(p, O_CLOEXEC) != 0) return NULL;
+#else
+    if (pipe(p) != 0) return NULL;
+    (void)fcntl(p[0], F_SETFD, FD_CLOEXEC);
+    (void)fcntl(p[1], F_SETFD, FD_CLOEXEC);
+#endif
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(p[0]);
+        close(p[1]);
+        return NULL;
+    }
+    if (pid == 0) {
+        dup2(p[1], STDOUT_FILENO);
+        int dn = open("/dev/null", O_WRONLY);
+        if (dn >= 0) { dup2(dn, STDERR_FILENO); close(dn); }
+        close(p[0]);
+        close(p[1]);
+        char *const argv[] = { (char *)"grim", (char *)"-t", (char *)"ppm", (char *)"-", NULL };
+        execvp("grim", argv);
+        _exit(127);
+    }
+    close(p[1]);
+    FILE *fp = fdopen(p[0], "r");
+    if (!fp) {
+        close(p[0]);
+        int st = 0;
+        while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+        return NULL;
+    }
+    *out_pid = pid;
+    return fp;
+}
+
+static int close_grim_ppm(FILE *fp, pid_t pid, int allow_sigpipe) {
+    fclose(fp);
+    int st = 0;
+    pid_t wr;
+    while ((wr = waitpid(pid, &st, 0)) < 0 && errno == EINTR) {}
+    if (wr != pid) return -1;
+    if (WIFEXITED(st) && WEXITSTATUS(st) == 0) return 0;
+    if (allow_sigpipe && WIFSIGNALED(st) && WTERMSIG(st) == SIGPIPE) return 0;
+    return -1;
+}
+
 static int capture_wayland_grim_rgba(uint8_t *dst, size_t dst_cap, uint32_t *out_w, uint32_t *out_h) {
-    FILE *p = popen("grim -t ppm - 2>/dev/null", "r");
+    pid_t pid = -1;
+    FILE *p = spawn_grim_ppm(&pid);
     if (!p) return -1;
     char hdr[64] = {0};
     int w = 0, h = 0, maxv = 0;
     if (fscanf(p, "%63s %d %d %d", hdr, &w, &h, &maxv) != 4 || strcmp(hdr, "P6") != 0 ||
         maxv != 255 || w <= 0 || h <= 0 || w > 16384 || h > 16384) {
-        pclose(p);
+        (void)close_grim_ppm(p, pid, 1);
         return -1;
     }
     fgetc(p);
     size_t pixels = (size_t)w * (size_t)h;
     if ((size_t)w > SIZE_MAX / (size_t)h || pixels > SIZE_MAX / 4u || pixels * 4u > (size_t)INT32_MAX) {
-        pclose(p);
+        (void)close_grim_ppm(p, pid, 1);
         return -1;
     }
+    g_grim_w = (uint32_t)w;
+    g_grim_h = (uint32_t)h;
+    g_grim_ts_ms = grim_now_ms();
     size_t need = pixels * 4u;
     if (out_w) *out_w = (uint32_t)w;
     if (out_h) *out_h = (uint32_t)h;
-    if (!dst || dst_cap < need) { pclose(p); return -2; }
+    if (!dst || dst_cap < need) { (void)close_grim_ppm(p, pid, 1); return -2; }
     size_t rgb_len = pixels * 3u;
     uint8_t *rgb = (uint8_t *)malloc(rgb_len);
-    if (!rgb) { pclose(p); return -3; }
+    if (!rgb) { (void)close_grim_ppm(p, pid, 1); return -3; }
     size_t got = fread(rgb, 1, rgb_len, p);
-    pclose(p);
+    (void)close_grim_ppm(p, pid, 0);
     if (got != rgb_len) { free(rgb); return -4; }
     for (size_t i = 0, o = 0; i < rgb_len; i += 3, o += 4) {
         dst[o] = rgb[i]; dst[o + 1] = rgb[i + 1]; dst[o + 2] = rgb[i + 2]; dst[o + 3] = 255u;
@@ -1314,13 +1376,27 @@ int32_t bd_win_screen_size(uint32_t *out_w, uint32_t *out_h) {
     if (is_wayland_session()) {
         if (bd_portal_is_active() && bd_portal_screen_size(out_w, out_h) == 0) return 0;
         if (!g_grim_failed) {
-            FILE *p = popen("grim -t ppm - 2>/dev/null", "r");
+            uint64_t now = grim_now_ms();
+            if (g_grim_w > 0u && g_grim_h > 0u && now >= g_grim_ts_ms && (now - g_grim_ts_ms) < 2000u) {
+                if (out_w) *out_w = g_grim_w;
+                if (out_h) *out_h = g_grim_h;
+                return 0;
+            }
+            pid_t pid = -1;
+            FILE *p = spawn_grim_ppm(&pid);
             if (p) {
                 char hdr[32] = {0}; int w = 0, h = 0, mv = 0;
                 int ok = (fscanf(p, "%31s %d %d %d", hdr, &w, &h, &mv) == 4 && strcmp(hdr, "P6") == 0 &&
                           mv == 255 && w > 0 && h > 0 && w <= 16384 && h <= 16384);
-                int rc = pclose(p);
-                if (ok && rc == 0) { if (out_w) *out_w = (uint32_t)w; if (out_h) *out_h = (uint32_t)h; return 0; }
+                int rc = close_grim_ppm(p, pid, ok);
+                if (ok && rc == 0) {
+                    g_grim_w = (uint32_t)w;
+                    g_grim_h = (uint32_t)h;
+                    g_grim_ts_ms = grim_now_ms();
+                    if (out_w) *out_w = (uint32_t)w;
+                    if (out_h) *out_h = (uint32_t)h;
+                    return 0;
+                }
             }
             g_grim_failed = 1;
         }
@@ -2217,7 +2293,7 @@ static int start_linux_video_pipe(int is_hevc, int is_hdr10, uint32_t w, uint32_
     }
     w &= ~1u; h &= ~1u;
     if (w < 64u || h < 64u) return -1;
-    if (system("command -v ffmpeg >/dev/null 2>&1") != 0) return -1;
+    if (!bd_in_path("ffmpeg")) return -1;
     if (!g_ff_sigpipe_ign) {
         struct sigaction sa;
         memset(&sa, 0, sizeof(sa));
@@ -2257,7 +2333,7 @@ static int start_linux_video_pipe(int is_hevc, int is_hdr10, uint32_t w, uint32_
         if (dn >= 0) { dup2(dn, STDERR_FILENO); close(dn); }
         close(in_p[0]); close(in_p[1]); close(out_p[0]); close(out_p[1]);
 
-        char sz[32], fr[16], br[24], mr[24], bs[24], cmd[768];
+        char sz[32], fr[16], br[24], mr[24], bs[24], gop_s[16], params[128];
         uint32_t br_k = eff_br / 1000u;
         uint32_t max_k = br_k * 2u;
         uint32_t gop = eff_fps * 2u;
@@ -2266,38 +2342,119 @@ static int start_linux_video_pipe(int is_hevc, int is_hdr10, uint32_t w, uint32_
         snprintf(br, sizeof(br), "%uk", br_k);
         snprintf(mr, sizeof(mr), "%uk", max_k);
         snprintf(bs, sizeof(bs), "%uk", br_k);
+        snprintf(gop_s, sizeof(gop_s), "%u", gop);
+
+        char *argv[40];
+        int ac = 0;
+        argv[ac++] = (char *)"ffmpeg";
+        argv[ac++] = (char *)"-loglevel";
+        argv[ac++] = (char *)"quiet";
+        argv[ac++] = (char *)"-f";
+        argv[ac++] = (char *)"rawvideo";
+        argv[ac++] = (char *)"-pix_fmt";
+        argv[ac++] = (char *)"rgba";
+        argv[ac++] = (char *)"-s";
+        argv[ac++] = sz;
+        argv[ac++] = (char *)"-r";
+        argv[ac++] = fr;
+        argv[ac++] = (char *)"-i";
+        argv[ac++] = (char *)"pipe:0";
 
         if (is_hevc && has_vaapi) {
-            const char *vf = is_hdr10 ? "format=p010,hwupload" : "format=nv12,hwupload";
-            snprintf(cmd, sizeof(cmd),
-                "exec ffmpeg -loglevel quiet -f rawvideo -pix_fmt rgba -s %s -r %s -i pipe:0 "
-                "-vaapi_device /dev/dri/renderD128 -vf '%s' -c:v hevc_vaapi -rc_mode VBR "
-                "-b:v %s -maxrate %s -bufsize %s -bf 0 -g %u "
-                "-bsf:v hevc_metadata=aud=insert -f hevc pipe:1",
-                sz, fr, vf, br, mr, bs, gop);
+            argv[ac++] = (char *)"-vaapi_device";
+            argv[ac++] = (char *)"/dev/dri/renderD128";
+            argv[ac++] = (char *)"-vf";
+            argv[ac++] = (char *)(is_hdr10 ? "format=p010,hwupload" : "format=nv12,hwupload");
+            argv[ac++] = (char *)"-c:v";
+            argv[ac++] = (char *)"hevc_vaapi";
+            argv[ac++] = (char *)"-rc_mode";
+            argv[ac++] = (char *)"VBR";
+            argv[ac++] = (char *)"-b:v";
+            argv[ac++] = br;
+            argv[ac++] = (char *)"-maxrate";
+            argv[ac++] = mr;
+            argv[ac++] = (char *)"-bufsize";
+            argv[ac++] = bs;
+            argv[ac++] = (char *)"-bf";
+            argv[ac++] = (char *)"0";
+            argv[ac++] = (char *)"-g";
+            argv[ac++] = gop_s;
+            argv[ac++] = (char *)"-bsf:v";
+            argv[ac++] = (char *)"hevc_metadata=aud=insert";
+            argv[ac++] = (char *)"-f";
+            argv[ac++] = (char *)"hevc";
+            argv[ac++] = (char *)"pipe:1";
         } else if (has_vaapi && !is_hevc) {
-            snprintf(cmd, sizeof(cmd),
-                "exec ffmpeg -loglevel quiet -f rawvideo -pix_fmt rgba -s %s -r %s -i pipe:0 "
-                "-vaapi_device /dev/dri/renderD128 -vf 'format=nv12,hwupload' -c:v h264_vaapi -rc_mode VBR "
-                "-b:v %s -maxrate %s -bufsize %s -bf 0 -g %u "
-                "-bsf:v h264_metadata=aud=insert -f h264 pipe:1",
-                sz, fr, br, mr, bs, gop);
+            argv[ac++] = (char *)"-vaapi_device";
+            argv[ac++] = (char *)"/dev/dri/renderD128";
+            argv[ac++] = (char *)"-vf";
+            argv[ac++] = (char *)"format=nv12,hwupload";
+            argv[ac++] = (char *)"-c:v";
+            argv[ac++] = (char *)"h264_vaapi";
+            argv[ac++] = (char *)"-rc_mode";
+            argv[ac++] = (char *)"VBR";
+            argv[ac++] = (char *)"-b:v";
+            argv[ac++] = br;
+            argv[ac++] = (char *)"-maxrate";
+            argv[ac++] = mr;
+            argv[ac++] = (char *)"-bufsize";
+            argv[ac++] = bs;
+            argv[ac++] = (char *)"-bf";
+            argv[ac++] = (char *)"0";
+            argv[ac++] = (char *)"-g";
+            argv[ac++] = gop_s;
+            argv[ac++] = (char *)"-bsf:v";
+            argv[ac++] = (char *)"h264_metadata=aud=insert";
+            argv[ac++] = (char *)"-f";
+            argv[ac++] = (char *)"h264";
+            argv[ac++] = (char *)"pipe:1";
         } else if (is_hevc) {
-            snprintf(cmd, sizeof(cmd),
-                "exec ffmpeg -loglevel quiet -f rawvideo -pix_fmt rgba -s %s -r %s -i pipe:0 "
-                "-c:v libx265 -preset ultrafast -tune zerolatency -pix_fmt %s "
-                "-b:v %s -maxrate %s -bufsize %s "
-                "-x265-params aud=1:keyint=%u:min-keyint=15:scenecut=0:qpmax=32 -f hevc pipe:1",
-                sz, fr, is_hdr10 ? "yuv420p10le" : "yuv420p", br, mr, bs, gop);
+            snprintf(params, sizeof(params), "aud=1:keyint=%u:min-keyint=15:scenecut=0:qpmax=32", gop);
+            argv[ac++] = (char *)"-c:v";
+            argv[ac++] = (char *)"libx265";
+            argv[ac++] = (char *)"-preset";
+            argv[ac++] = (char *)"ultrafast";
+            argv[ac++] = (char *)"-tune";
+            argv[ac++] = (char *)"zerolatency";
+            argv[ac++] = (char *)"-pix_fmt";
+            argv[ac++] = (char *)(is_hdr10 ? "yuv420p10le" : "yuv420p");
+            argv[ac++] = (char *)"-b:v";
+            argv[ac++] = br;
+            argv[ac++] = (char *)"-maxrate";
+            argv[ac++] = mr;
+            argv[ac++] = (char *)"-bufsize";
+            argv[ac++] = bs;
+            argv[ac++] = (char *)"-x265-params";
+            argv[ac++] = params;
+            argv[ac++] = (char *)"-f";
+            argv[ac++] = (char *)"hevc";
+            argv[ac++] = (char *)"pipe:1";
         } else {
-            snprintf(cmd, sizeof(cmd),
-                "exec ffmpeg -loglevel quiet -f rawvideo -pix_fmt rgba -s %s -r %s -i pipe:0 "
-                "-c:v libx264 -preset ultrafast -tune zerolatency -pix_fmt yuv420p "
-                "-b:v %s -maxrate %s -bufsize %s -bf 0 "
-                "-x264-params aud=1:keyint=%u:min-keyint=15:scenecut=0:qpmax=32 -f h264 pipe:1",
-                sz, fr, br, mr, bs, gop);
+            snprintf(params, sizeof(params), "aud=1:keyint=%u:min-keyint=15:scenecut=0:qpmax=32", gop);
+            argv[ac++] = (char *)"-c:v";
+            argv[ac++] = (char *)"libx264";
+            argv[ac++] = (char *)"-preset";
+            argv[ac++] = (char *)"ultrafast";
+            argv[ac++] = (char *)"-tune";
+            argv[ac++] = (char *)"zerolatency";
+            argv[ac++] = (char *)"-pix_fmt";
+            argv[ac++] = (char *)"yuv420p";
+            argv[ac++] = (char *)"-b:v";
+            argv[ac++] = br;
+            argv[ac++] = (char *)"-maxrate";
+            argv[ac++] = mr;
+            argv[ac++] = (char *)"-bufsize";
+            argv[ac++] = bs;
+            argv[ac++] = (char *)"-bf";
+            argv[ac++] = (char *)"0";
+            argv[ac++] = (char *)"-x264-params";
+            argv[ac++] = params;
+            argv[ac++] = (char *)"-f";
+            argv[ac++] = (char *)"h264";
+            argv[ac++] = (char *)"pipe:1";
         }
-        execl("/bin/sh", "sh", "-c", cmd, (char *)NULL);
+        argv[ac] = NULL;
+        execvp("ffmpeg", argv);
         _exit(127);
     }
     close(in_p[0]);
@@ -2807,13 +2964,16 @@ int32_t bd_display_match(int32_t action, int32_t mon_idx, uint32_t req_w, uint32
 
 int32_t bd_service_manage(int32_t action) {
     if (action == 0) {
-        return system("systemctl --user is-active --quiet blooddesk-host.service 2>/dev/null") == 0 ? 2 : 0;
+        char *const argv[] = { (char *)"systemctl", (char *)"--user", (char *)"is-active", (char *)"--quiet", (char *)"blooddesk-host.service", NULL };
+        return posix_exec_quiet(argv) == 0 ? 2 : 0;
     }
     if (action == 1) {
-        return system("systemctl --user enable --now blooddesk-host.service >/dev/null 2>&1") == 0 ? 0 : -1;
+        char *const argv[] = { (char *)"systemctl", (char *)"--user", (char *)"enable", (char *)"--now", (char *)"blooddesk-host.service", NULL };
+        return posix_exec_quiet(argv) == 0 ? 0 : -1;
     }
     if (action == 2) {
-        return system("systemctl --user disable --now blooddesk-host.service >/dev/null 2>&1") == 0 ? 0 : -1;
+        char *const argv[] = { (char *)"systemctl", (char *)"--user", (char *)"disable", (char *)"--now", (char *)"blooddesk-host.service", NULL };
+        return posix_exec_quiet(argv) == 0 ? 0 : -1;
     }
     return -1;
 }

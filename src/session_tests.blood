@@ -222,3 +222,24 @@ test "rendezvous directory registration lookup relay and ttl eviction" {
     assert dir.active_count() == 0
     assert dir.claim_relay(0x5555_6666_7777_8888, future) is .None
 }
+
+test "rendezvous directory rejects pubkey hijack of active device_id until expired" {
+    let dir = RendezvousDirectory.new()
+    assert dir.register(482_917_304, "192.168.1.10", 21118, "abcdef01", 1_000, 1_000)
+    // Different pubkey must be rejected while record is active, even past replay grace with newer ts_ns.
+    assert !dir.register(482_917_304, "10.0.0.9", 21118, "deadbeef", 1_000 + REG_REPLAY_GRACE_NS + 1, 2_000)
+    if dir.lookup(482_917_304, 1_000 + REG_REPLAY_GRACE_NS + 1) is .Some(rec) {
+        assert rec.pubkey_hex == "abcdef01"
+    } else {
+        assert false
+    }
+    // Same pubkey continues to refresh normally.
+    assert dir.register(482_917_304, "192.168.1.10", 21118, "abcdef01", 1_000 + PEER_TTL_NS, 3_000)
+    // Once expired past PEER_TTL_NS, a different pubkey may claim the device_id.
+    assert dir.register(482_917_304, "10.0.0.9", 21118, "deadbeef", 1_000 + PEER_TTL_NS * 2 + 1, 4_000)
+    if dir.lookup(482_917_304, 1_000 + PEER_TTL_NS * 2 + 1) is .Some(rec) {
+        assert rec.pubkey_hex == "deadbeef"
+    } else {
+        assert false
+    }
+}

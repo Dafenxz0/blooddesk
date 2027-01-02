@@ -275,14 +275,58 @@ typedef struct {
 
 static void *check_update_linux_thread(void *arg) {
     UpdateCheckCtx *uctx = (UpdateCheckCtx *)arg;
-    const char *cmd = uctx->nightly
-        ? "curl --proto '=https' --proto-redir '=https' -fsSL --max-time 6 -H 'User-Agent: BloodDesk/" BD_LINUX_CUR_VER "' 'https://api.github.com/repos/Dafenxz0/blooddesk/releases?per_page=1' 2>/dev/null"
-        : "curl --proto '=https' --proto-redir '=https' -fsSL --max-time 6 -H 'User-Agent: BloodDesk/" BD_LINUX_CUR_VER "' https://api.github.com/repos/Dafenxz0/blooddesk/releases/latest 2>/dev/null";
-    FILE *p = popen(cmd, "r");
-    if (p) {
-        char buf[8192];
-        size_t n = fread(buf, 1, sizeof(buf) - 1, p);
-        pclose(p);
+    char buf[8192];
+    size_t n = 0;
+    int pfd[2];
+    if (pipe2(pfd, O_CLOEXEC) == 0) {
+        pid_t pid = fork();
+        if (pid == 0) {
+            if (pfd[1] != STDOUT_FILENO) {
+                dup2(pfd[1], STDOUT_FILENO);
+                close(pfd[1]);
+            }
+            if (pfd[0] != STDOUT_FILENO) close(pfd[0]);
+            int dn = open("/dev/null", O_WRONLY | O_CLOEXEC);
+            if (dn >= 0) {
+                if (dn != STDERR_FILENO) {
+                    dup2(dn, STDERR_FILENO);
+                    close(dn);
+                }
+            }
+            char a_curl[] = "curl";
+            char a_proto[] = "--proto";
+            char a_https[] = "=https";
+            char a_predir[] = "--proto-redir";
+            char a_flags[] = "-fsSL";
+            char a_maxt[] = "--max-time";
+            char a_tval[] = "6";
+            char a_hdr[] = "-H";
+            char a_ua[] = "User-Agent: BloodDesk/" BD_LINUX_CUR_VER;
+            char a_url_nightly[] = "https://api.github.com/repos/" BD_LINUX_REPO "/releases?per_page=1";
+            char a_url_latest[] = "https://api.github.com/repos/" BD_LINUX_REPO "/releases/latest";
+            char *argv[] = {
+                a_curl, a_proto, a_https, a_predir, a_https,
+                a_flags, a_maxt, a_tval, a_hdr, a_ua,
+                uctx->nightly ? a_url_nightly : a_url_latest, NULL
+            };
+            execvp("curl", argv);
+            _exit(127);
+        }
+        close(pfd[1]);
+        if (pid > 0) {
+            while (n < sizeof(buf) - 1) {
+                ssize_t r = read(pfd[0], buf + n, sizeof(buf) - 1 - n);
+                if (r > 0) n += (size_t)r;
+                else if (r < 0 && errno == EINTR) continue;
+                else break;
+            }
+            close(pfd[0]);
+            while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {}
+        } else {
+            close(pfd[0]);
+        }
+    }
+    if (n > 0) {
         buf[n] = '\0';
         const char *k = strstr(buf, "\"tag_name\"");
         if (k) {

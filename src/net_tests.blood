@@ -176,27 +176,33 @@ test "BDP pacing window, TCP queue-drain, and BBR queueing-delay bitrate adaptat
 
 test "ws_origin_allowed rejects spoofed loopback prefixes and missing Host" {
     // Non-browser native clients omitting Origin stay allowed.
-    assert ws_origin_allowed("GET /ws HTTP/1.1\r\nHost: 192.168.1.10:21118\r\n\r\n")
+    assert ws_origin_allowed("GET /ws HTTP/1.1\r\nHost: 192.168.1.10:21118\r\n\r\n", false)
+    assert ws_origin_allowed("GET /ws HTTP/1.1\r\nHost: 192.168.1.10:21118\r\n\r\n", true)
 
     // Exact Host match and case-insensitive host match are allowed.
-    assert ws_origin_allowed("GET /ws HTTP/1.1\r\nHost: 192.168.1.10:21118\r\nOrigin: http://192.168.1.10:21118\r\n\r\n")
-    assert ws_origin_allowed("GET /ws HTTP/1.1\r\nHost: demo.trycloudflare.com\r\nOrigin: https://DEMO.trycloudflare.com\r\n\r\n")
+    assert ws_origin_allowed("GET /ws HTTP/1.1\r\nHost: 192.168.1.10:21118\r\nOrigin: http://192.168.1.10:21118\r\n\r\n", false)
+    assert ws_origin_allowed("GET /ws HTTP/1.1\r\nHost: demo.trycloudflare.com\r\nOrigin: https://DEMO.trycloudflare.com\r\n\r\n", false)
+    // TLS listener rejects same-host http:// and ws:// origins, accepts https:// and wss:// (case-insensitive).
+    assert !ws_origin_allowed("GET /ws HTTP/1.1\r\nHost: 192.168.1.10:21118\r\nOrigin: http://192.168.1.10:21118\r\n\r\n", true)
+    assert !ws_origin_allowed("GET /ws HTTP/1.1\r\nHost: 192.168.1.10:21118\r\nOrigin: ws://192.168.1.10:21118\r\n\r\n", true)
+    assert ws_origin_allowed("GET /ws HTTP/1.1\r\nHost: 192.168.1.10:21118\r\nOrigin: HTTPS://192.168.1.10:21118\r\n\r\n", true)
+    assert ws_origin_allowed("GET /ws HTTP/1.1\r\nHost: 192.168.1.10:21118\r\nOrigin: WSS://192.168.1.10:21118\r\n\r\n", true)
     // Default scheme port (:443 for https/wss, :80 for http/ws) matches host with or without explicit default port.
-    assert ws_origin_allowed("GET /ws HTTP/1.1\r\nHost: demo.trycloudflare.com:443\r\nOrigin: https://demo.trycloudflare.com\r\n\r\n")
-    assert ws_origin_allowed("GET /ws HTTP/1.1\r\nHost: demo.trycloudflare.com\r\nOrigin: https://demo.trycloudflare.com:443\r\n\r\n")
-    assert ws_origin_allowed("GET /ws HTTP/1.1\r\nHost: 192.168.1.10:80\r\nOrigin: http://192.168.1.10\r\n\r\n")
-    assert !ws_origin_allowed("GET /ws HTTP/1.1\r\nHost: demo.trycloudflare.com\r\nOrigin: http://demo.trycloudflare.com:443\r\n\r\n")
-    assert !ws_origin_allowed("GET /ws HTTP/1.1\r\nHost: demo.trycloudflare.com\r\nOrigin: https://demo.trycloudflare.com:8443\r\n\r\n")
+    assert ws_origin_allowed("GET /ws HTTP/1.1\r\nHost: demo.trycloudflare.com:443\r\nOrigin: https://demo.trycloudflare.com\r\n\r\n", false)
+    assert ws_origin_allowed("GET /ws HTTP/1.1\r\nHost: demo.trycloudflare.com\r\nOrigin: https://demo.trycloudflare.com:443\r\n\r\n", false)
+    assert ws_origin_allowed("GET /ws HTTP/1.1\r\nHost: 192.168.1.10:80\r\nOrigin: http://192.168.1.10\r\n\r\n", false)
+    assert !ws_origin_allowed("GET /ws HTTP/1.1\r\nHost: demo.trycloudflare.com\r\nOrigin: http://demo.trycloudflare.com:443\r\n\r\n", false)
+    assert !ws_origin_allowed("GET /ws HTTP/1.1\r\nHost: demo.trycloudflare.com\r\nOrigin: https://demo.trycloudflare.com:8443\r\n\r\n", false)
 
     // Cross-origin loopback origins must be rejected when Host is a different host or port.
-    assert !ws_origin_allowed("GET /ws HTTP/1.1\r\nHost: 192.168.1.10:21118\r\nOrigin: http://localhost\r\n\r\n")
-    assert !ws_origin_allowed("GET /ws HTTP/1.1\r\nHost: 192.168.1.10:21118\r\nOrigin: http://localhost:21118\r\n\r\n")
-    assert !ws_origin_allowed("GET /ws HTTP/1.1\r\nHost: 192.168.1.10:21118\r\nOrigin: http://127.0.0.1\r\n\r\n")
-    assert !ws_origin_allowed("GET /ws HTTP/1.1\r\nHost: 192.168.1.10:21118\r\nOrigin: http://127.0.0.1:21118\r\n\r\n")
-    assert !ws_origin_allowed("GET /ws HTTP/1.1\r\nHost: 192.168.1.10:21118\r\nOrigin: http://[::1]:21118\r\n\r\n")
-    assert !ws_origin_allowed("GET /ws HTTP/1.1\r\nHost: 127.0.0.1:21118\r\nOrigin: http://127.0.0.1:9999\r\n\r\n")
-    assert ws_origin_allowed("GET /ws HTTP/1.1\r\nHost: 127.0.0.1:21118\r\nOrigin: http://127.0.0.1:21118\r\n\r\n")
-    assert ws_origin_allowed("GET /ws HTTP/1.1\r\nHost: [::1]:21118\r\nOrigin: http://[::1]:21118\r\n\r\n")
+    assert !ws_origin_allowed("GET /ws HTTP/1.1\r\nHost: 192.168.1.10:21118\r\nOrigin: http://localhost\r\n\r\n", false)
+    assert !ws_origin_allowed("GET /ws HTTP/1.1\r\nHost: 192.168.1.10:21118\r\nOrigin: http://localhost:21118\r\n\r\n", false)
+    assert !ws_origin_allowed("GET /ws HTTP/1.1\r\nHost: 192.168.1.10:21118\r\nOrigin: http://127.0.0.1\r\n\r\n", false)
+    assert !ws_origin_allowed("GET /ws HTTP/1.1\r\nHost: 192.168.1.10:21118\r\nOrigin: http://127.0.0.1:21118\r\n\r\n", false)
+    assert !ws_origin_allowed("GET /ws HTTP/1.1\r\nHost: 192.168.1.10:21118\r\nOrigin: http://[::1]:21118\r\n\r\n", false)
+    assert !ws_origin_allowed("GET /ws HTTP/1.1\r\nHost: 127.0.0.1:21118\r\nOrigin: http://127.0.0.1:9999\r\n\r\n", false)
+    assert ws_origin_allowed("GET /ws HTTP/1.1\r\nHost: 127.0.0.1:21118\r\nOrigin: http://127.0.0.1:21118\r\n\r\n", false)
+    assert ws_origin_allowed("GET /ws HTTP/1.1\r\nHost: [::1]:21118\r\nOrigin: http://[::1]:21118\r\n\r\n", false)
 
     assert is_valid_ws_upgrade("GET /ws HTTP/1.1\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\n\r\n")
     assert is_valid_ws_upgrade("GET /ws?a=1 HTTP/1.1\r\nUpgrade: WebSocket\r\nSec-WebSocket-Version: 13\r\n\r\n")
@@ -205,19 +211,19 @@ test "ws_origin_allowed rejects spoofed loopback prefixes and missing Host" {
     assert !is_valid_ws_upgrade("GET /ws HTTP/1.1\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 12\r\n\r\n")
 
     // Spoofed loopback prefixes, userinfo, invalid ports, null origin, and missing Host are rejected.
-    assert !ws_origin_allowed("GET /ws HTTP/1.1\r\nHost: 192.168.1.10:21118\r\nOrigin: http://localhost.evil.com\r\n\r\n")
-    assert !ws_origin_allowed("GET /ws HTTP/1.1\r\nHost: 192.168.1.10:21118\r\nOrigin: http://127.0.0.1.evil.com\r\n\r\n")
-    assert !ws_origin_allowed("GET /ws HTTP/1.1\r\nHost: 192.168.1.10:21118\r\nOrigin: http://localhost@evil.com\r\n\r\n")
-    assert !ws_origin_allowed("GET /ws HTTP/1.1\r\nHost: 192.168.1.10:21118\r\nOrigin: http://localhost:notaport\r\n\r\n")
-    assert !ws_origin_allowed("GET /ws HTTP/1.1\r\nHost: 192.168.1.10:21118\r\nOrigin: http://127.0.0.1:99999\r\n\r\n")
-    assert !ws_origin_allowed("GET /ws HTTP/1.1\r\nHost: 192.168.1.10:21118\r\nOrigin: null\r\n\r\n")
-    assert !ws_origin_allowed("GET /ws HTTP/1.1\r\nOrigin: https://attacker.example\r\n\r\n")
-    assert !ws_origin_allowed("GET /ws HTTP/1.1\r\nHost: \r\nOrigin: http://localhost\r\n\r\n")
+    assert !ws_origin_allowed("GET /ws HTTP/1.1\r\nHost: 192.168.1.10:21118\r\nOrigin: http://localhost.evil.com\r\n\r\n", false)
+    assert !ws_origin_allowed("GET /ws HTTP/1.1\r\nHost: 192.168.1.10:21118\r\nOrigin: http://127.0.0.1.evil.com\r\n\r\n", false)
+    assert !ws_origin_allowed("GET /ws HTTP/1.1\r\nHost: 192.168.1.10:21118\r\nOrigin: http://localhost@evil.com\r\n\r\n", false)
+    assert !ws_origin_allowed("GET /ws HTTP/1.1\r\nHost: 192.168.1.10:21118\r\nOrigin: http://localhost:notaport\r\n\r\n", false)
+    assert !ws_origin_allowed("GET /ws HTTP/1.1\r\nHost: 192.168.1.10:21118\r\nOrigin: http://127.0.0.1:99999\r\n\r\n", false)
+    assert !ws_origin_allowed("GET /ws HTTP/1.1\r\nHost: 192.168.1.10:21118\r\nOrigin: null\r\n\r\n", false)
+    assert !ws_origin_allowed("GET /ws HTTP/1.1\r\nOrigin: https://attacker.example\r\n\r\n", false)
+    assert !ws_origin_allowed("GET /ws HTTP/1.1\r\nHost: \r\nOrigin: http://localhost\r\n\r\n", false)
     // Non-ASCII Origin/Host values must return false instead of trapping on mid-codepoint slices.
-    assert !ws_origin_allowed("GET /ws HTTP/1.1\r\nHost: demo.example\r\nOrigin: aaaééé\r\n\r\n")
-    assert !ws_origin_allowed("GET /ws HTTP/1.1\r\nHost: demo.example\r\nOrigin: aaaaaé\r\n\r\n")
-    assert !ws_origin_allowed("GET /ws HTTP/1.1\r\nHost: ééa\r\nOrigin: http://demo.example\r\n\r\n")
-    assert !ws_origin_allowed("GET /ws HTTP/1.1\r\nHost: demo.example\r\nOrigin: http://ééa\r\n\r\n")
+    assert !ws_origin_allowed("GET /ws HTTP/1.1\r\nHost: demo.example\r\nOrigin: aaaééé\r\n\r\n", false)
+    assert !ws_origin_allowed("GET /ws HTTP/1.1\r\nHost: demo.example\r\nOrigin: aaaaaé\r\n\r\n", false)
+    assert !ws_origin_allowed("GET /ws HTTP/1.1\r\nHost: ééa\r\nOrigin: http://demo.example\r\n\r\n", false)
+    assert !ws_origin_allowed("GET /ws HTTP/1.1\r\nHost: demo.example\r\nOrigin: http://ééa\r\n\r\n", false)
 }
 
 test "file_chunk_in_bounds rejects writes past total_bytes" {
@@ -532,6 +538,12 @@ test "AuthGuardTable isolates lockouts per IP and evicts oldest entries" {
     // Success clears lockout entry for that IP.
     g.record_success(ip_a)
     assert !g.is_locked(ip_a, 10_000)
+    // After 10 min idle, fail_count decays/resets so one typo does not escalate lockout.
+    let ip_c: u32 = 0x0a000003
+    assert !g.record_failure(ip_c, 1_000)
+    assert !g.record_failure(ip_c, 2_000)
+    assert !g.record_failure(ip_c, 2_000 + 600_000_000_001)
+    assert !g.is_locked(ip_c, 2_000 + 600_000_000_002)
 }
 
 test "verify_auth_proof strictly requires v4 flags=2 bound proof and rejects legacy flags=1" {

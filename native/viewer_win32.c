@@ -903,6 +903,10 @@ typedef struct {
     int mf_started;
     int64_t pts;
 
+    // Dedicated CPU NV12 repack scratch (never aliases bgra)
+    uint8_t *nv12_pack;
+    size_t nv12_pack_cap;
+
     // CPU fallback BGRA buffer (for headless/WARP VMs or screenshot capture)
     uint8_t *bgra;
     uint32_t bgra_w, bgra_h;
@@ -1393,6 +1397,7 @@ typedef struct {
     HWND overlay_hwnd;
     HFONT f_ui;
     HFONT f_mono;
+    HBRUSH bg_brush;
     CRITICAL_SECTION rx_cs;
     CRITICAL_SECTION tx_cs;
     CRITICAL_SECTION vid_cs;
@@ -2029,17 +2034,16 @@ static int vp_drain_outputs(VideoPipeline *v, uint32_t w, uint32_t h, int *prese
                                         uploaded = 1;
                                     } else {
                                         size_t pack_sz = (size_t)w * (size_t)(h + h / 2u);
-                                        if (v->bgra_cap < pack_sz) {
-                                            uint8_t *nb = (uint8_t *)realloc(v->bgra, pack_sz);
-                                            if (nb) { v->bgra = nb; v->bgra_cap = pack_sz; }
+                                        if (v->nv12_pack_cap < pack_sz) {
+                                            uint8_t *nb = (uint8_t *)realloc(v->nv12_pack, pack_sz);
+                                            if (nb) { v->nv12_pack = nb; v->nv12_pack_cap = pack_sz; }
                                         }
-                                        if (v->bgra) {
-                                            v->has_bgra = 0;
-                                            for (uint32_t y = 0; y < h; y++) memcpy(v->bgra + (size_t)y * w, nv12 + (size_t)y * stride, w);
+                                        if (v->nv12_pack) {
+                                            for (uint32_t y = 0; y < h; y++) memcpy(v->nv12_pack + (size_t)y * w, nv12 + (size_t)y * stride, w);
                                             const uint8_t *uvs = nv12 + (size_t)stride * ah;
-                                            uint8_t *uvd = v->bgra + (size_t)w * h;
+                                            uint8_t *uvd = v->nv12_pack + (size_t)w * h;
                                             for (uint32_t y = 0; y < h / 2u; y++) memcpy(uvd + (size_t)y * w, uvs + (size_t)y * stride, w);
-                                            ID3D11DeviceContext_UpdateSubresource(v->ctx, (ID3D11Resource *)v->nv12_tex, 0, NULL, v->bgra, w, 0);
+                                            ID3D11DeviceContext_UpdateSubresource(v->ctx, (ID3D11Resource *)v->nv12_tex, 0, NULL, v->nv12_pack, w, 0);
                                             uploaded = 1;
                                         }
                                     }
@@ -3968,28 +3972,40 @@ static LRESULT CALLBACK viewer_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
             PAINTSTRUCT ps;
             HDC hdc = BeginPaint(hwnd, &ps);
             RECT cr; GetClientRect(hwnd, &cr);
+            int has_cpu = 0;
+            uint32_t bw = 0, bh = 0;
+            RECT dst = {0};
             EnterCriticalSection(&g_vw.vid_cs);
-            if (!g_vw.vid.gpu_ready && g_vw.vid.has_bgra && g_vw.vid.bgra) {
-                HBRUSH bg = CreateSolidBrush(RGB(11, 12, 14));
-                FillRect(hdc, &cr, bg);
-                DeleteObject(bg);
-                RECT dst = compute_fit_rect(cr.right, cr.bottom, (int)g_vw.vid.bgra_w, (int)g_vw.vid.bgra_h);
+            if (!g_vw.vid.gpu_ready && g_vw.vid.has_bgra && g_vw.vid.bgra && g_vw.vid.bgra_w > 0 && g_vw.vid.bgra_h > 0) {
+                has_cpu = 1;
+                bw = g_vw.vid.bgra_w;
+                bh = g_vw.vid.bgra_h;
+                dst = compute_fit_rect(cr.right, cr.bottom, (int)bw, (int)bh);
                 g_vw.vid.video_rc = dst;
+            }
+            LeaveCriticalSection(&g_vw.vid_cs);
+
+            HBRUSH bg = g_vw.bg_brush ? g_vw.bg_brush : (HBRUSH)GetStockObject(BLACK_BRUSH);
+            if (has_cpu) {
+                FillRect(hdc, &cr, bg);
                 BITMAPINFO bmi;
                 memset(&bmi, 0, sizeof(bmi));
                 bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-                bmi.bmiHeader.biWidth = (LONG)g_vw.vid.bgra_w;
-                bmi.bmiHeader.biHeight = -(LONG)g_vw.vid.bgra_h;
+                bmi.bmiHeader.biWidth = (LONG)bw;
+                bmi.bmiHeader.biHeight = -(LONG)bh;
                 bmi.bmiHeader.biPlanes = 1;
                 bmi.bmiHeader.biBitCount = 32;
                 bmi.bmiHeader.biCompression = BI_RGB;
                 SetStretchBltMode(hdc, HALFTONE);
-                StretchDIBits(hdc, dst.left, dst.top, dst.right - dst.left, dst.bottom - dst.top,
-                    0, 0, (int)g_vw.vid.bgra_w, (int)g_vw.vid.bgra_h, g_vw.vid.bgra, &bmi, DIB_RGB_COLORS, SRCCOPY);
+                EnterCriticalSection(&g_vw.vid_cs);
+                if (!g_vw.vid.gpu_ready && g_vw.vid.has_bgra && g_vw.vid.bgra &&
+                    g_vw.vid.bgra_w == bw && g_vw.vid.bgra_h == bh) {
+                    StretchDIBits(hdc, dst.left, dst.top, dst.right - dst.left, dst.bottom - dst.top,
+                        0, 0, (int)bw, (int)bh, g_vw.vid.bgra, &bmi, DIB_RGB_COLORS, SRCCOPY);
+                }
+                LeaveCriticalSection(&g_vw.vid_cs);
             } else if (g_vw.frames_total == 0) {
-                HBRUSH bg = CreateSolidBrush(RGB(11, 12, 14));
                 FillRect(hdc, &cr, bg);
-                DeleteObject(bg);
                 SetBkMode(hdc, TRANSPARENT);
                 SetTextColor(hdc, RGB(200, 204, 214));
                 HGDIOBJ of = SelectObject(hdc, g_vw.f_ui);
@@ -4000,7 +4016,6 @@ static LRESULT CALLBACK viewer_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
                 DrawTextW(hdc, wmsg, -1, &cr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
                 SelectObject(hdc, of);
             }
-            LeaveCriticalSection(&g_vw.vid_cs);
             EndPaint(hwnd, &ps);
             return 0;
         }
@@ -4240,6 +4255,7 @@ int32_t bd_viewer_run(const uint8_t *target, size_t target_len, const uint8_t *p
         vw_set_status(init_st);
     }
 
+    g_vw.bg_brush = CreateSolidBrush(RGB(11, 12, 14));
     g_vw.f_ui = CreateFontW(-14, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
         DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI");
     g_vw.f_mono = CreateFontW(-13, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
@@ -4289,6 +4305,7 @@ int32_t bd_viewer_run(const uint8_t *target, size_t target_len, const uint8_t *p
         ww, wh, NULL, NULL, hInst, NULL);
     if (!g_vw.hwnd) {
         if (g_vw.reconnect_event) CloseHandle(g_vw.reconnect_event);
+        if (g_vw.bg_brush) DeleteObject(g_vw.bg_brush);
         if (g_vw.f_ui) DeleteObject(g_vw.f_ui);
         if (g_vw.f_mono) DeleteObject(g_vw.f_mono);
         DeleteCriticalSection(&g_vw.upload_cs);
@@ -4365,6 +4382,7 @@ int32_t bd_viewer_run(const uint8_t *target, size_t target_len, const uint8_t *p
     EnterCriticalSection(&g_vw.vid_cs);
     vp_destroy_dec(&g_vw.vid);
     vp_destroy_d3d(&g_vw.vid);
+    free(g_vw.vid.nv12_pack);
     free(g_vw.vid.bgra);
     if (g_vw.vid.mf_started) MFShutdown();
     LeaveCriticalSection(&g_vw.vid_cs);
@@ -4373,6 +4391,7 @@ int32_t bd_viewer_run(const uint8_t *target, size_t target_len, const uint8_t *p
     gcm_close(&g_vw.pend_pin);
     gcm_close(&g_vw.pend_pass);
     if (g_vw.reconnect_event) { CloseHandle(g_vw.reconnect_event); g_vw.reconnect_event = NULL; }
+    if (g_vw.bg_brush) DeleteObject(g_vw.bg_brush);
     DeleteObject(g_vw.f_ui);
     DeleteObject(g_vw.f_mono);
     DeleteCriticalSection(&g_vw.upload_cs);

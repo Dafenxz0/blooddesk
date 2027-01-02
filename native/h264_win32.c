@@ -186,12 +186,15 @@ static ID3D11Texture2D               *g_gpu_cur_tex    = NULL;
 static ID3D11VideoProcessorInputView *g_gpu_cur_view   = NULL;
 static ID3D11Texture2D               *g_gpu_out_tex[4] = { NULL, NULL, NULL, NULL };
 static ID3D11VideoProcessorOutputView *g_gpu_out_view[4] = { NULL, NULL, NULL, NULL };
+static IMFMediaBuffer                *g_gpu_out_mb[4]  = { NULL, NULL, NULL, NULL };
 static uint32_t                       g_gpu_vp_sw      = 0;
 static uint32_t                       g_gpu_vp_sh      = 0;
 static uint32_t                       g_gpu_slot       = 0;
+static uint32_t                       g_gpu_vp_fail_streak = 0;
 
 static void gpu_enc_shutdown(void) {
     for (int i = 0; i < 4; i++) {
+        if (g_gpu_out_mb[i])   { IMFMediaBuffer_Release(g_gpu_out_mb[i]); g_gpu_out_mb[i] = NULL; }
         if (g_gpu_out_view[i]) { ID3D11VideoProcessorOutputView_Release(g_gpu_out_view[i]); g_gpu_out_view[i] = NULL; }
         if (g_gpu_out_tex[i])  { ID3D11Texture2D_Release(g_gpu_out_tex[i]); g_gpu_out_tex[i] = NULL; }
     }
@@ -209,6 +212,7 @@ static void gpu_enc_shutdown(void) {
     g_gpu_vp_sw = 0;
     g_gpu_vp_sh = 0;
     g_gpu_slot = 0;
+    g_gpu_vp_fail_streak = 0;
     g_gpu_enc_active = 0;
 }
 
@@ -256,17 +260,20 @@ void bd_h264_close(void) {
     }
 }
 
-// Branchless BT.601 studio-swing RGB->YUV (mathematical output stays strictly in [16..240] for 0..255 inputs -> auto-vectorizes).
-static inline uint8_t rgb_to_y(int r, int g, int b) {
-    return (uint8_t)(((66 * r + 129 * g + 25 * b + 128) >> 8) + 16);
+// Branchless BT.601 / BT.709 studio-swing RGB->YUV (matches MF_MT_YUV_MATRIX: BT.709 for >= 720p, BT.601 below).
+static inline uint8_t rgb_to_y(int r, int g, int b, int bt709) {
+    int y = bt709 ? (47 * r + 157 * g + 16 * b + 128) : (66 * r + 129 * g + 25 * b + 128);
+    return (uint8_t)((y >> 8) + 16);
 }
 
-static inline uint8_t rgb_to_u(int r, int g, int b) {
-    return (uint8_t)(((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128);
+static inline uint8_t rgb_to_u(int r, int g, int b, int bt709) {
+    int u = bt709 ? (-26 * r - 87 * g + 112 * b + 128) : (-38 * r - 74 * g + 112 * b + 128);
+    return (uint8_t)((u >> 8) + 128);
 }
 
-static inline uint8_t rgb_to_v(int r, int g, int b) {
-    return (uint8_t)(((112 * r - 94 * g - 18 * b + 128) >> 8) + 128);
+static inline uint8_t rgb_to_v(int r, int g, int b, int bt709) {
+    int v = bt709 ? (112 * r - 102 * g - 10 * b + 128) : (112 * r - 94 * g - 18 * b + 128);
+    return (uint8_t)((v >> 8) + 128);
 }
 
 // Fast RGBA -> NV12 converter supporting 1:1, crisp 2x2 box downscale, and arbitrary resolution scaling.
@@ -277,6 +284,7 @@ static void rgba_to_nv12(
     uint8_t *y_plane = nv12;
     uint8_t *uv_plane = nv12 + (size_t)dw * (size_t)dh;
     size_t sstride = (size_t)sw * 4u;
+    int bt709 = (dh >= 720u) ? 1 : 0;
 
     if (sw == dw && sh == dh) {
         for (uint32_t y = 0; y < dh; y += 2) {
@@ -290,15 +298,15 @@ static void rgba_to_nv12(
                 const uint8_t *p01 = p00 + 4;
                 const uint8_t *p10 = r1 + (size_t)x * 4u;
                 const uint8_t *p11 = p10 + 4;
-                dy0[x]     = rgb_to_y(p00[0], p00[1], p00[2]);
-                dy0[x + 1] = rgb_to_y(p01[0], p01[1], p01[2]);
-                dy1[x]     = rgb_to_y(p10[0], p10[1], p10[2]);
-                dy1[x + 1] = rgb_to_y(p11[0], p11[1], p11[2]);
+                dy0[x]     = rgb_to_y(p00[0], p00[1], p00[2], bt709);
+                dy0[x + 1] = rgb_to_y(p01[0], p01[1], p01[2], bt709);
+                dy1[x]     = rgb_to_y(p10[0], p10[1], p10[2], bt709);
+                dy1[x + 1] = rgb_to_y(p11[0], p11[1], p11[2], bt709);
                 int cr = (p00[0] + p01[0] + p10[0] + p11[0] + 2) >> 2;
                 int cg = (p00[1] + p01[1] + p10[1] + p11[1] + 2) >> 2;
                 int cb = (p00[2] + p01[2] + p10[2] + p11[2] + 2) >> 2;
-                duv[x]     = rgb_to_u(cr, cg, cb);
-                duv[x + 1] = rgb_to_v(cr, cg, cb);
+                duv[x]     = rgb_to_u(cr, cg, cb, bt709);
+                duv[x + 1] = rgb_to_v(cr, cg, cb, bt709);
             }
         }
     } else if (sw >= dw * 2u && sh >= dh * 2u && sw <= dw * 2u + 1u && sh <= dh * 2u + 1u) {
@@ -330,16 +338,16 @@ static void rgba_to_nv12(
                 int g11 = (s2[ox1 + 1] + s2[ox1 + 5] + s3[ox1 + 1] + s3[ox1 + 5] + 2) >> 2;
                 int b11 = (s2[ox1 + 2] + s2[ox1 + 6] + s3[ox1 + 2] + s3[ox1 + 6] + 2) >> 2;
 
-                dy0[x]     = rgb_to_y(r00, g00, b00);
-                dy0[x + 1] = rgb_to_y(r01, g01, b01);
-                dy1[x]     = rgb_to_y(r10, g10, b10);
-                dy1[x + 1] = rgb_to_y(r11, g11, b11);
+                dy0[x]     = rgb_to_y(r00, g00, b00, bt709);
+                dy0[x + 1] = rgb_to_y(r01, g01, b01, bt709);
+                dy1[x]     = rgb_to_y(r10, g10, b10, bt709);
+                dy1[x + 1] = rgb_to_y(r11, g11, b11, bt709);
 
                 int cr = (r00 + r01 + r10 + r11 + 2) >> 2;
                 int cg = (g00 + g01 + g10 + g11 + 2) >> 2;
                 int cb = (b00 + b01 + b10 + b11 + 2) >> 2;
-                duv[x]     = rgb_to_u(cr, cg, cb);
-                duv[x + 1] = rgb_to_v(cr, cg, cb);
+                duv[x]     = rgb_to_u(cr, cg, cb, bt709);
+                duv[x + 1] = rgb_to_v(cr, cg, cb, bt709);
             }
         }
     } else {
@@ -362,15 +370,15 @@ static void rgba_to_nv12(
                 const uint8_t *p01 = r0 + (size_t)sx1 * 4u;
                 const uint8_t *p10 = r1 + (size_t)sx0 * 4u;
                 const uint8_t *p11 = r1 + (size_t)sx1 * 4u;
-                dy0[x]     = rgb_to_y(p00[0], p00[1], p00[2]);
-                dy0[x + 1] = rgb_to_y(p01[0], p01[1], p01[2]);
-                dy1[x]     = rgb_to_y(p10[0], p10[1], p10[2]);
-                dy1[x + 1] = rgb_to_y(p11[0], p11[1], p11[2]);
+                dy0[x]     = rgb_to_y(p00[0], p00[1], p00[2], bt709);
+                dy0[x + 1] = rgb_to_y(p01[0], p01[1], p01[2], bt709);
+                dy1[x]     = rgb_to_y(p10[0], p10[1], p10[2], bt709);
+                dy1[x + 1] = rgb_to_y(p11[0], p11[1], p11[2], bt709);
                 int cr = (p00[0] + p01[0] + p10[0] + p11[0] + 2) >> 2;
                 int cg = (p00[1] + p01[1] + p10[1] + p11[1] + 2) >> 2;
                 int cb = (p00[2] + p01[2] + p10[2] + p11[2] + 2) >> 2;
-                duv[x]     = rgb_to_u(cr, cg, cb);
-                duv[x + 1] = rgb_to_v(cr, cg, cb);
+                duv[x]     = rgb_to_u(cr, cg, cb, bt709);
+                duv[x + 1] = rgb_to_v(cr, cg, cb, bt709);
             }
         }
     }
@@ -1098,16 +1106,16 @@ static inline __m128i sse2_pair_sum_4(__m128i v8) {
 static void bgra_to_nv12_same_strip(
     const uint8_t *restrict bgra, uint32_t pitch,
     uint8_t *restrict y_plane, uint8_t *restrict uv_plane,
-    uint32_t dw, uint32_t y_start, uint32_t y_end
+    uint32_t dw, uint32_t y_start, uint32_t y_end, int bt709
 ) {
-    const __m128i c66  = _mm_set1_epi16(66);
-    const __m128i c129 = _mm_set1_epi16(129);
-    const __m128i c25  = _mm_set1_epi16(25);
-    const __m128i cm38 = _mm_set1_epi16(-38);
-    const __m128i cm74 = _mm_set1_epi16(-74);
+    const __m128i c66  = _mm_set1_epi16(bt709 ? 47 : 66);
+    const __m128i c129 = _mm_set1_epi16(bt709 ? 157 : 129);
+    const __m128i c25  = _mm_set1_epi16(bt709 ? 16 : 25);
+    const __m128i cm38 = _mm_set1_epi16(bt709 ? -26 : -38);
+    const __m128i cm74 = _mm_set1_epi16(bt709 ? -87 : -74);
     const __m128i c112 = _mm_set1_epi16(112);
-    const __m128i cm94 = _mm_set1_epi16(-94);
-    const __m128i cm18 = _mm_set1_epi16(-18);
+    const __m128i cm94 = _mm_set1_epi16(bt709 ? -102 : -94);
+    const __m128i cm18 = _mm_set1_epi16(bt709 ? -10 : -18);
     const __m128i c128 = _mm_set1_epi16(128);
     const __m128i c16  = _mm_set1_epi16(16);
     const __m128i c2   = _mm_set1_epi16(2);
@@ -1166,15 +1174,15 @@ static void bgra_to_nv12_same_strip(
             const uint8_t *p01 = p00 + 4;
             const uint8_t *p10 = r1 + (size_t)x * 4u;
             const uint8_t *p11 = p10 + 4;
-            dy0[x]     = rgb_to_y(p00[2], p00[1], p00[0]);
-            dy0[x + 1] = rgb_to_y(p01[2], p01[1], p01[0]);
-            dy1[x]     = rgb_to_y(p10[2], p10[1], p10[0]);
-            dy1[x + 1] = rgb_to_y(p11[2], p11[1], p11[0]);
+            dy0[x]     = rgb_to_y(p00[2], p00[1], p00[0], bt709);
+            dy0[x + 1] = rgb_to_y(p01[2], p01[1], p01[0], bt709);
+            dy1[x]     = rgb_to_y(p10[2], p10[1], p10[0], bt709);
+            dy1[x + 1] = rgb_to_y(p11[2], p11[1], p11[0], bt709);
             int cr = (p00[2] + p01[2] + p10[2] + p11[2] + 2) >> 2;
             int cg = (p00[1] + p01[1] + p10[1] + p11[1] + 2) >> 2;
             int cb = (p00[0] + p01[0] + p10[0] + p11[0] + 2) >> 2;
-            duv[x]     = rgb_to_u(cr, cg, cb);
-            duv[x + 1] = rgb_to_v(cr, cg, cb);
+            duv[x]     = rgb_to_u(cr, cg, cb, bt709);
+            duv[x + 1] = rgb_to_v(cr, cg, cb, bt709);
         }
     }
 }
@@ -1188,21 +1196,22 @@ typedef struct {
     uint32_t y0;
     uint32_t y1;
     int half_scale;
+    int bt709;
 } StripJob;
 
 static void bgra_to_nv12_half_strip(
     const uint8_t *restrict bgra, uint32_t pitch,
     uint8_t *restrict y_plane, uint8_t *restrict uv_plane,
-    uint32_t dw, uint32_t y_start, uint32_t y_end
+    uint32_t dw, uint32_t y_start, uint32_t y_end, int bt709
 ) {
-    const __m128i c66  = _mm_set1_epi16(66);
-    const __m128i c129 = _mm_set1_epi16(129);
-    const __m128i c25  = _mm_set1_epi16(25);
-    const __m128i cm38 = _mm_set1_epi16(-38);
-    const __m128i cm74 = _mm_set1_epi16(-74);
+    const __m128i c66  = _mm_set1_epi16(bt709 ? 47 : 66);
+    const __m128i c129 = _mm_set1_epi16(bt709 ? 157 : 129);
+    const __m128i c25  = _mm_set1_epi16(bt709 ? 16 : 25);
+    const __m128i cm38 = _mm_set1_epi16(bt709 ? -26 : -38);
+    const __m128i cm74 = _mm_set1_epi16(bt709 ? -87 : -74);
     const __m128i c112 = _mm_set1_epi16(112);
-    const __m128i cm94 = _mm_set1_epi16(-94);
-    const __m128i cm18 = _mm_set1_epi16(-18);
+    const __m128i cm94 = _mm_set1_epi16(bt709 ? -102 : -94);
+    const __m128i cm18 = _mm_set1_epi16(bt709 ? -10 : -18);
     const __m128i c128 = _mm_set1_epi16(128);
     const __m128i c16  = _mm_set1_epi16(16);
     const __m128i c2   = _mm_set1_epi16(2);
@@ -1285,15 +1294,15 @@ static void bgra_to_nv12_half_strip(
             int b11 = (s2[ox1] + s2[ox1 + 4] + s3[ox1] + s3[ox1 + 4] + 2) >> 2;
             int g11 = (s2[ox1 + 1] + s2[ox1 + 5] + s3[ox1 + 1] + s3[ox1 + 5] + 2) >> 2;
             int r11 = (s2[ox1 + 2] + s2[ox1 + 6] + s3[ox1 + 2] + s3[ox1 + 6] + 2) >> 2;
-            dy0[x] = rgb_to_y(r00, g00, b00);
-            dy0[x + 1] = rgb_to_y(r01, g01, b01);
-            dy1[x] = rgb_to_y(r10, g10, b10);
-            dy1[x + 1] = rgb_to_y(r11, g11, b11);
+            dy0[x] = rgb_to_y(r00, g00, b00, bt709);
+            dy0[x + 1] = rgb_to_y(r01, g01, b01, bt709);
+            dy1[x] = rgb_to_y(r10, g10, b10, bt709);
+            dy1[x + 1] = rgb_to_y(r11, g11, b11, bt709);
             int cr = (r00 + r01 + r10 + r11 + 2) >> 2;
             int cg = (g00 + g01 + g10 + g11 + 2) >> 2;
             int cb = (b00 + b01 + b10 + b11 + 2) >> 2;
-            duv[x] = rgb_to_u(cr, cg, cb);
-            duv[x + 1] = rgb_to_v(cr, cg, cb);
+            duv[x] = rgb_to_u(cr, cg, cb, bt709);
+            duv[x + 1] = rgb_to_v(cr, cg, cb, bt709);
         }
     }
 }
@@ -1313,9 +1322,9 @@ static DWORD WINAPI strip_worker_proc(LPVOID param) {
         if (InterlockedCompareExchange(&g_pool_quit, 0, 0) != 0) break;
         StripJob *j = &g_pool_jobs[idx];
         if (j->half_scale) {
-            bgra_to_nv12_half_strip(j->bgra, j->pitch, j->y_plane, j->uv_plane, j->dw, j->y0, j->y1);
+            bgra_to_nv12_half_strip(j->bgra, j->pitch, j->y_plane, j->uv_plane, j->dw, j->y0, j->y1, j->bt709);
         } else {
-            bgra_to_nv12_same_strip(j->bgra, j->pitch, j->y_plane, j->uv_plane, j->dw, j->y0, j->y1);
+            bgra_to_nv12_same_strip(j->bgra, j->pitch, j->y_plane, j->uv_plane, j->dw, j->y0, j->y1, j->bt709);
         }
         SetEvent(g_pool_done[idx]);
     }
@@ -1360,7 +1369,7 @@ static void strip_pool_shutdown(void) {
 static void strip_pool_dispatch(
     const uint8_t *bgra, uint32_t pitch,
     uint8_t *y_plane, uint8_t *uv_plane,
-    uint32_t dw, uint32_t dh, int half_scale
+    uint32_t dw, uint32_t dh, int half_scale, int bt709
 ) {
     strip_pool_init();
     uint32_t q1 = (dh / 4u) & ~1u;
@@ -1378,14 +1387,15 @@ static void strip_pool_dispatch(
             g_pool_jobs[i].y0 = starts[i];
             g_pool_jobs[i].y1 = ends[i];
             g_pool_jobs[i].half_scale = half_scale;
+            g_pool_jobs[i].bt709 = bt709;
             SetEvent(g_pool_start[i]);
         }
-        if (half_scale) bgra_to_nv12_half_strip(bgra, pitch, y_plane, uv_plane, dw, 0, q1);
-        else bgra_to_nv12_same_strip(bgra, pitch, y_plane, uv_plane, dw, 0, q1);
+        if (half_scale) bgra_to_nv12_half_strip(bgra, pitch, y_plane, uv_plane, dw, 0, q1, bt709);
+        else bgra_to_nv12_same_strip(bgra, pitch, y_plane, uv_plane, dw, 0, q1, bt709);
         WaitForMultipleObjects(3, g_pool_done, TRUE, INFINITE);
     } else {
-        if (half_scale) bgra_to_nv12_half_strip(bgra, pitch, y_plane, uv_plane, dw, 0, dh);
-        else bgra_to_nv12_same_strip(bgra, pitch, y_plane, uv_plane, dw, 0, dh);
+        if (half_scale) bgra_to_nv12_half_strip(bgra, pitch, y_plane, uv_plane, dw, 0, dh, bt709);
+        else bgra_to_nv12_same_strip(bgra, pitch, y_plane, uv_plane, dw, 0, dh, bt709);
     }
 }
 #else
@@ -1398,13 +1408,14 @@ static void bgra_to_nv12(
 ) {
     uint8_t *y_plane = nv12;
     uint8_t *uv_plane = nv12 + (size_t)dw * (size_t)dh;
+    int bt709 = (dh >= 720u) ? 1 : 0;
 
     if (sw == dw && sh == dh) {
 #ifdef BD_HAVE_SSE2
         if (dh >= 480u) {
-            strip_pool_dispatch(bgra, pitch, y_plane, uv_plane, dw, dh, 0);
+            strip_pool_dispatch(bgra, pitch, y_plane, uv_plane, dw, dh, 0, bt709);
         } else {
-            bgra_to_nv12_same_strip(bgra, pitch, y_plane, uv_plane, dw, 0, dh);
+            bgra_to_nv12_same_strip(bgra, pitch, y_plane, uv_plane, dw, 0, dh, bt709);
         }
 #else
         for (uint32_t y = 0; y < dh; y += 2) {
@@ -1418,24 +1429,24 @@ static void bgra_to_nv12(
                 const uint8_t *p01 = p00 + 4;
                 const uint8_t *p10 = r1 + (size_t)x * 4u;
                 const uint8_t *p11 = p10 + 4;
-                dy0[x]     = rgb_to_y(p00[2], p00[1], p00[0]);
-                dy0[x + 1] = rgb_to_y(p01[2], p01[1], p01[0]);
-                dy1[x]     = rgb_to_y(p10[2], p10[1], p10[0]);
-                dy1[x + 1] = rgb_to_y(p11[2], p11[1], p11[0]);
+                dy0[x]     = rgb_to_y(p00[2], p00[1], p00[0], bt709);
+                dy0[x + 1] = rgb_to_y(p01[2], p01[1], p01[0], bt709);
+                dy1[x]     = rgb_to_y(p10[2], p10[1], p10[0], bt709);
+                dy1[x + 1] = rgb_to_y(p11[2], p11[1], p11[0], bt709);
                 int cr = (p00[2] + p01[2] + p10[2] + p11[2] + 2) >> 2;
                 int cg = (p00[1] + p01[1] + p10[1] + p11[1] + 2) >> 2;
                 int cb = (p00[0] + p01[0] + p10[0] + p11[0] + 2) >> 2;
-                duv[x]     = rgb_to_u(cr, cg, cb);
-                duv[x + 1] = rgb_to_v(cr, cg, cb);
+                duv[x]     = rgb_to_u(cr, cg, cb, bt709);
+                duv[x + 1] = rgb_to_v(cr, cg, cb, bt709);
             }
         }
 #endif
     } else if (sw >= dw * 2u && sh >= dh * 2u && sw <= dw * 2u + 1u && sh <= dh * 2u + 1u) {
 #ifdef BD_HAVE_SSE2
         if (dh >= 480u) {
-            strip_pool_dispatch(bgra, pitch, y_plane, uv_plane, dw, dh, 1);
+            strip_pool_dispatch(bgra, pitch, y_plane, uv_plane, dw, dh, 1, bt709);
         } else {
-            bgra_to_nv12_half_strip(bgra, pitch, y_plane, uv_plane, dw, 0, dh);
+            bgra_to_nv12_half_strip(bgra, pitch, y_plane, uv_plane, dw, 0, dh, bt709);
         }
 #else
         for (uint32_t y = 0; y < dh; y += 2) {
@@ -1465,16 +1476,16 @@ static void bgra_to_nv12(
                 int g11 = (s2[ox1 + 1] + s2[ox1 + 5] + s3[ox1 + 1] + s3[ox1 + 5] + 2) >> 2;
                 int r11 = (s2[ox1 + 2] + s2[ox1 + 6] + s3[ox1 + 2] + s3[ox1 + 6] + 2) >> 2;
 
-                dy0[x]     = rgb_to_y(r00, g00, b00);
-                dy0[x + 1] = rgb_to_y(r01, g01, b01);
-                dy1[x]     = rgb_to_y(r10, g10, b10);
-                dy1[x + 1] = rgb_to_y(r11, g11, b11);
+                dy0[x]     = rgb_to_y(r00, g00, b00, bt709);
+                dy0[x + 1] = rgb_to_y(r01, g01, b01, bt709);
+                dy1[x]     = rgb_to_y(r10, g10, b10, bt709);
+                dy1[x + 1] = rgb_to_y(r11, g11, b11, bt709);
 
                 int cr = (r00 + r01 + r10 + r11 + 2) >> 2;
                 int cg = (g00 + g01 + g10 + g11 + 2) >> 2;
                 int cb = (b00 + b01 + b10 + b11 + 2) >> 2;
-                duv[x]     = rgb_to_u(cr, cg, cb);
-                duv[x + 1] = rgb_to_v(cr, cg, cb);
+                duv[x]     = rgb_to_u(cr, cg, cb, bt709);
+                duv[x + 1] = rgb_to_v(cr, cg, cb, bt709);
             }
         }
 #endif
@@ -1498,15 +1509,15 @@ static void bgra_to_nv12(
                 const uint8_t *p01 = r0 + (size_t)sx1 * 4u;
                 const uint8_t *p10 = r1 + (size_t)sx0 * 4u;
                 const uint8_t *p11 = r1 + (size_t)sx1 * 4u;
-                dy0[x]     = rgb_to_y(p00[2], p00[1], p00[0]);
-                dy0[x + 1] = rgb_to_y(p01[2], p01[1], p01[0]);
-                dy1[x]     = rgb_to_y(p10[2], p10[1], p10[0]);
-                dy1[x + 1] = rgb_to_y(p11[2], p11[1], p11[0]);
+                dy0[x]     = rgb_to_y(p00[2], p00[1], p00[0], bt709);
+                dy0[x + 1] = rgb_to_y(p01[2], p01[1], p01[0], bt709);
+                dy1[x]     = rgb_to_y(p10[2], p10[1], p10[0], bt709);
+                dy1[x + 1] = rgb_to_y(p11[2], p11[1], p11[0], bt709);
                 int cr = (p00[2] + p01[2] + p10[2] + p11[2] + 2) >> 2;
                 int cg = (p00[1] + p01[1] + p10[1] + p11[1] + 2) >> 2;
                 int cb = (p00[0] + p01[0] + p10[0] + p11[0] + 2) >> 2;
-                duv[x]     = rgb_to_u(cr, cg, cb);
-                duv[x + 1] = rgb_to_v(cr, cg, cb);
+                duv[x]     = rgb_to_u(cr, cg, cb, bt709);
+                duv[x + 1] = rgb_to_v(cr, cg, cb, bt709);
             }
         }
     }
@@ -1798,6 +1809,7 @@ static int gpu_enc_ensure_vp(ID3D11Device *dev, ID3D11DeviceContext *ctx, uint32
     if (g_gpu_vp && g_gpu_vp_sw == sw && g_gpu_vp_sh == sh && g_gpu_out_view[0]) return 1;
 
     for (int i = 0; i < 4; i++) {
+        if (g_gpu_out_mb[i])   { IMFMediaBuffer_Release(g_gpu_out_mb[i]); g_gpu_out_mb[i] = NULL; }
         if (g_gpu_out_view[i]) { ID3D11VideoProcessorOutputView_Release(g_gpu_out_view[i]); g_gpu_out_view[i] = NULL; }
         if (g_gpu_out_tex[i])  { ID3D11Texture2D_Release(g_gpu_out_tex[i]); g_gpu_out_tex[i] = NULL; }
     }
@@ -1885,7 +1897,16 @@ static int gpu_enc_ensure_vp(ID3D11Device *dev, ID3D11DeviceContext *ctx, uint32
 
 typedef struct {
     IMFMediaBuffer *mb;
+    int cb_failed;
 } GpuConvCtx;
+
+static int gpu_slot_is_free(uint32_t slot) {
+    IMFMediaBuffer *mb = g_gpu_out_mb[slot];
+    if (!mb) return 1;
+    IMFMediaBuffer_AddRef(mb);
+    ULONG refs = IMFMediaBuffer_Release(mb);
+    return refs == 1u;
+}
 
 // 100% VRAM-resident BGRA -> NV12/P010 + cursor composite via D3D11 VideoProcessor (0 bytes read to CPU!).
 static int32_t on_dxgi_gpu_tex(
@@ -1893,7 +1914,8 @@ static int32_t on_dxgi_gpu_tex(
     uint32_t sw, uint32_t sh, int32_t cur_x, int32_t cur_y, int32_t cur_vis, void *ud
 ) {
     GpuConvCtx *gc = (GpuConvCtx *)ud;
-    if (!gpu_enc_ensure_vp(dev, ctx, sw, sh)) return -1;
+    gc->cb_failed = 0;
+    if (!gpu_enc_ensure_vp(dev, ctx, sw, sh)) { gc->cb_failed = 1; return -1; }
 
     if (g_gpu_in_tex != tex || !g_gpu_in_view) {
         if (g_gpu_in_view) { ID3D11VideoProcessorInputView_Release(g_gpu_in_view); g_gpu_in_view = NULL; }
@@ -1902,12 +1924,18 @@ static int32_t on_dxgi_gpu_tex(
         ivd.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
         if (FAILED(ID3D11VideoDevice_CreateVideoProcessorInputView(
                 g_gpu_vdev, (ID3D11Resource *)tex, g_gpu_vpenum, &ivd, &g_gpu_in_view)) || !g_gpu_in_view) {
+            gc->cb_failed = 1;
             return -1;
         }
         g_gpu_in_tex = tex;
     }
 
-    uint32_t slot = g_gpu_slot & 3u;
+    uint32_t slot = 4u;
+    for (uint32_t n = 0; n < 4u; n++) {
+        uint32_t cand = (g_gpu_slot + n) & 3u;
+        if (gpu_slot_is_free(cand)) { slot = cand; break; }
+    }
+    if (slot >= 4u) return -1; // All 4 VRAM surfaces are still in flight in async HW MFT.
     g_gpu_slot = (slot + 1u) & 3u;
 
     RECT src_r = { 0, 0, (LONG)sw, (LONG)sh };
@@ -1980,15 +2008,19 @@ static int32_t on_dxgi_gpu_tex(
     }
 
     HRESULT hr = ID3D11VideoContext_VideoProcessorBlt(g_gpu_vctx, g_gpu_vp, g_gpu_out_view[slot], 0, scnt, streams);
-    if (FAILED(hr)) return -1;
+    if (FAILED(hr)) { gc->cb_failed = 1; return -1; }
 
-    IMFMediaBuffer *mb = NULL;
-    hr = MFCreateDXGISurfaceBuffer(&IID_ID3D11Texture2D, (IUnknown *)g_gpu_out_tex[slot], 0, FALSE, &mb);
-    if (FAILED(hr) || !mb) return -1;
+    IMFMediaBuffer *mb = g_gpu_out_mb[slot];
+    if (!mb) {
+        hr = MFCreateDXGISurfaceBuffer(&IID_ID3D11Texture2D, (IUnknown *)g_gpu_out_tex[slot], 0, FALSE, &mb);
+        if (FAILED(hr) || !mb) { gc->cb_failed = 1; return -1; }
+        g_gpu_out_mb[slot] = mb;
+    }
 
     size_t nv12_sz = (size_t)g_enc_w * (size_t)g_enc_h * 3u / 2u;
     size_t buf_sz = g_is_hdr10 ? (nv12_sz * 2u) : nv12_sz;
     IMFMediaBuffer_SetCurrentLength(mb, (DWORD)buf_sz);
+    IMFMediaBuffer_AddRef(mb);
     gc->mb = mb;
     return 0;
 }
@@ -2017,7 +2049,7 @@ int32_t bd_h264_capture_and_encode(
         if (g_gpu_enc_active) {
             ULONGLONG now_ms = GetTickCount64();
             int eff_key = force_key;
-            GpuConvCtx gc = { NULL };
+            GpuConvCtx gc = { NULL, 0 };
             int32_t grc = bd_win_dxgi_read_gpu(on_dxgi_gpu_tex, &gc, eff_key);
             if (grc == 0) {
                 if (!eff_key && motion_settle_due_on_idle(now_ms)) {
@@ -2027,6 +2059,7 @@ int32_t bd_h264_capture_and_encode(
                 if (grc == 0) return 0; // Desktop + cursor idle -> 0.01 ms skip!
             }
             if (grc > 0 && gc.mb) {
+                g_gpu_vp_fail_streak = 0;
                 int32_t enc = encode_nv12_buffer(gc.mb, eff_key, bitrate_bps, out_buf, out_cap, out_flags);
                 if (enc >= 0) {
                     if (enc > 0) motion_note_encoded(enc, out_flags ? *out_flags : 0u, now_ms);
@@ -2044,8 +2077,17 @@ int32_t bd_h264_capture_and_encode(
                 } else {
                     return enc;
                 }
+            } else if (grc < 0 && gc.cb_failed) {
+                if (++g_gpu_vp_fail_streak >= 3u) {
+                    uint32_t rw = g_enc_w, rh = g_enc_h, rfps = g_enc_fps, rbr = g_enc_bitrate;
+                    int rhevc = g_is_hevc, rhdr = g_is_hdr10;
+                    release_mft_only();
+                    if (init_video_mft_ex(rhevc, rhdr, rw, rh, rfps, rbr, 0) != 0) return -1;
+                } else {
+                    return -99;
+                }
             } else {
-                // Transient WAIT_TIMEOUT / ACCESS_LOST / --window: fall back for this frame only, keep GPU path enabled.
+                // Transient WAIT_TIMEOUT / ACCESS_LOST / --window / all-4-busy: fall back for this frame only.
                 return -99;
             }
         }

@@ -70,6 +70,8 @@ public final class RemoteSurfaceView extends FrameLayout implements TextureView.
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private final Object frameLock = new Object();
     private final Object codecLock = new Object();
+    private final Object lifecycleLock = new Object();
+    private boolean codecReleasing;
     private final BitmapFactory.Options jpegOpts = new BitmapFactory.Options();
     private final AtomicBoolean vsyncQueued = new AtomicBoolean(false);
     private final Runnable longPressTask;
@@ -328,12 +330,14 @@ public final class RemoteSurfaceView extends FrameLayout implements TextureView.
 
     /** Releases hardware MediaCodec cleanly on disconnect or activity destroy. */
     public void resetDecoder() {
-        synchronized (codecLock) {
-            releaseCodecLocked();
-            pendingKeyData = null;
-            pendingKeyW = 0;
-            pendingKeyH = 0;
-            h264Mode = false;
+        synchronized (lifecycleLock) {
+            releaseCodec();
+            synchronized (codecLock) {
+                pendingKeyData = null;
+                pendingKeyW = 0;
+                pendingKeyH = 0;
+                h264Mode = false;
+            }
         }
         lastLocalCursorMoveMs = 0L;
         overlayView.removeCallbacks(hideLocalCursorTask);
@@ -355,6 +359,9 @@ public final class RemoteSurfaceView extends FrameLayout implements TextureView.
         boolean switchedToH264 = !h264Mode;
         h264Mode = true;
         boolean needKeyReq = false;
+        boolean needStart = false;
+        boolean doFeed = false;
+        boolean feedIsKey = isKey;
 
         synchronized (codecLock) {
             if (videoSurface == null) {
@@ -368,26 +375,49 @@ public final class RemoteSurfaceView extends FrameLayout implements TextureView.
             if (h264Codec == null || decW != w || decH != h) {
                 if (!isKey) {
                     needKeyReq = allowKeyReqLocked();
-                } else if (!startCodecLocked(w, h, data, off, len)) {
-                    h264Mode = false;
-                    sink.onH264FallbackRequested();
-                    return;
                 } else {
-                    switchedToH264 = true;
+                    needStart = true;
                 }
             }
-            if (!needKeyReq && h264Codec != null) {
-                if (decWaitingKey) {
-                    if (!isKey) {
-                        needKeyReq = allowKeyReqLocked();
-                    } else {
-                        decWaitingKey = false;
-                        needKeyReq = feedCodecLocked(data, off, len, true);
+        }
+
+        if (needStart) {
+            synchronized (lifecycleLock) {
+                if (!startCodec(w, h, data, off, len)) {
+                    boolean notifyFallback = false;
+                    synchronized (codecLock) {
+                        if (videoSurface != null) {
+                            h264Mode = false;
+                            notifyFallback = true;
+                        }
                     }
-                } else {
-                    needKeyReq = feedCodecLocked(data, off, len, isKey);
+                    if (notifyFallback) sink.onH264FallbackRequested();
+                    return;
+                }
+                switchedToH264 = true;
+            }
+        }
+
+        if (!needKeyReq) {
+            synchronized (codecLock) {
+                if (h264Codec != null && !codecReleasing) {
+                    if (decWaitingKey) {
+                        if (!isKey) {
+                            needKeyReq = allowKeyReqLocked();
+                        } else {
+                            decWaitingKey = false;
+                            doFeed = true;
+                            feedIsKey = true;
+                        }
+                    } else {
+                        doFeed = true;
+                    }
                 }
             }
+        }
+
+        if (doFeed) {
+            needKeyReq = feedCodec(data, off, len, feedIsKey);
         }
 
         if (needKeyReq) sink.onRequestKeyframe();
@@ -432,9 +462,13 @@ public final class RemoteSurfaceView extends FrameLayout implements TextureView.
         }
     }
 
-    private boolean startCodecLocked(int w, int h, byte[] keyData, int keyOff, int keyLen) {
-        releaseCodecLocked();
-        if (videoSurface == null) return false;
+    private boolean startCodec(int w, int h, byte[] keyData, int keyOff, int keyLen) {
+        releaseCodec();
+        Surface surface;
+        synchronized (codecLock) {
+            surface = videoSurface;
+        }
+        if (surface == null) return false;
         // Tier 0: low-latency + 120Hz + vendor hints; Tier 1: standard low-latency 60Hz (keeps KEY_LOW_LATENCY=1!); Tier 2: bare fallback.
         for (int attempt = 0; attempt < 3; attempt++) {
             MediaCodec codec = null;
@@ -456,14 +490,16 @@ public final class RemoteSurfaceView extends FrameLayout implements TextureView.
                         fmt.setInteger("vendor.low-latency.enable", 1);
                     }
                 }
-                codec.configure(fmt, videoSurface, null, 0);
+                codec.configure(fmt, surface, null, 0);
                 codec.start();
-                h264Codec = codec;
-                decW = w;
-                decH = h;
-                decWaitingKey = true;
-                decPtsUs = 0L;
-                startDrainThreadLocked(codec);
+                synchronized (codecLock) {
+                    h264Codec = codec;
+                    decW = w;
+                    decH = h;
+                    decWaitingKey = true;
+                    decPtsUs = 0L;
+                    startDrainThreadLocked(codec);
+                }
                 return true;
             } catch (Throwable t) {
                 if (codec != null) {
@@ -471,38 +507,53 @@ public final class RemoteSurfaceView extends FrameLayout implements TextureView.
                 }
             }
         }
-        releaseCodecLocked();
+        releaseCodec();
         return false;
     }
 
-    private boolean feedCodecLocked(byte[] data, int off, int len, boolean isKey) {
-        MediaCodec codec = h264Codec;
-        if (codec == null) return allowKeyReqLocked();
+    private boolean feedCodec(byte[] data, int off, int len, boolean isKey) {
+        MediaCodec codec;
+        synchronized (codecLock) {
+            codec = h264Codec;
+            if (codec == null || codecReleasing) return allowKeyReqLocked();
+        }
         try {
             // Never drop IDR keyframes due to brief decoder contention; keep P-frames ultra-snappy (4 ms max wait).
+            // Run blocking dequeueInputBuffer outside codecLock so teardown/drain never stall or deadlock.
             int inIdx = codec.dequeueInputBuffer(isKey ? 25_000L : 4_000L);
             if (inIdx >= 0) {
                 ByteBuffer inBuf = codec.getInputBuffer(inIdx);
                 if (inBuf != null && inBuf.capacity() >= len) {
+                    long pts;
+                    synchronized (codecLock) {
+                        if (h264Codec != codec || codecReleasing) return allowKeyReqLocked();
+                        decPtsUs += 16_667L;
+                        pts = decPtsUs;
+                    }
                     inBuf.clear();
                     inBuf.put(data, off, len);
-                    decPtsUs += 16_667L;
                     int flags = isKey ? MediaCodec.BUFFER_FLAG_KEY_FRAME : 0;
-                    codec.queueInputBuffer(inIdx, 0, len, decPtsUs, flags);
+                    codec.queueInputBuffer(inIdx, 0, len, pts, flags);
                     return false;
                 } else {
                     codec.queueInputBuffer(inIdx, 0, 0, 0L, 0);
+                    synchronized (codecLock) {
+                        decWaitingKey = true;
+                        return allowKeyReqLocked();
+                    }
+                }
+            } else {
+                synchronized (codecLock) {
                     decWaitingKey = true;
                     return allowKeyReqLocked();
                 }
-            } else {
+            }
+        } catch (Throwable t) {
+            releaseCodecIfCurrent(codec);
+            synchronized (codecLock) {
                 decWaitingKey = true;
                 return allowKeyReqLocked();
             }
-        } catch (Throwable t) {
-            releaseCodecLocked();
-            decWaitingKey = true;
-            return allowKeyReqLocked();
         }
     }
 
@@ -525,17 +576,26 @@ public final class RemoteSurfaceView extends FrameLayout implements TextureView.
                     }
                 } catch (Throwable ignored) {
                     boolean needKeyReq = false;
-                    boolean released = false;
+                    boolean shouldRelease = false;
                     if (drainRunning) {
                         synchronized (codecLock) {
-                            if (codec == h264Codec) {
-                                releaseCodecLocked();
-                                released = true;
+                            if (codec == h264Codec && !codecReleasing) {
+                                drainRunning = false;
+                                drainThread = null;
+                                h264Codec = null;
+                                decW = 0;
+                                decH = 0;
+                                decWaitingKey = true;
+                                shouldRelease = true;
                                 needKeyReq = allowKeyReqLocked();
                             }
                         }
                     }
-                    if (released && needKeyReq) {
+                    if (shouldRelease) {
+                        try { codec.stop(); } catch (Throwable ignored2) {}
+                        try { codec.release(); } catch (Throwable ignored2) {}
+                    }
+                    if (shouldRelease && needKeyReq) {
                         sink.onRequestKeyframe();
                     }
                     break;
@@ -546,22 +606,42 @@ public final class RemoteSurfaceView extends FrameLayout implements TextureView.
         drainThread.start();
     }
 
-    private void releaseCodecLocked() {
-        drainRunning = false;
-        Thread dt = drainThread;
-        drainThread = null;
-        if (dt != null && dt != Thread.currentThread()) {
-            dt.interrupt();
-            try { dt.join(250L); } catch (InterruptedException ignored) {}
+    private void releaseCodecIfCurrent(MediaCodec target) {
+        synchronized (lifecycleLock) {
+            synchronized (codecLock) {
+                if (h264Codec != target) return;
+            }
+            releaseCodec();
         }
-        MediaCodec c = h264Codec;
-        h264Codec = null;
-        decW = 0;
-        decH = 0;
-        decWaitingKey = true;
-        if (c != null) {
-            try { c.stop(); } catch (Throwable ignored) {}
-            try { c.release(); } catch (Throwable ignored) {}
+    }
+
+    private void releaseCodec() {
+        Thread dt;
+        MediaCodec c;
+        synchronized (codecLock) {
+            drainRunning = false;
+            codecReleasing = true;
+            dt = drainThread;
+            drainThread = null;
+            c = h264Codec;
+            h264Codec = null;
+            decW = 0;
+            decH = 0;
+            decWaitingKey = true;
+        }
+        try {
+            if (dt != null && dt != Thread.currentThread()) {
+                dt.interrupt();
+                try { dt.join(250L); } catch (InterruptedException ignored) {}
+            }
+            if (c != null) {
+                try { c.stop(); } catch (Throwable ignored) {}
+                try { c.release(); } catch (Throwable ignored) {}
+            }
+        } finally {
+            synchronized (codecLock) {
+                codecReleasing = false;
+            }
         }
     }
 
@@ -1079,22 +1159,33 @@ public final class RemoteSurfaceView extends FrameLayout implements TextureView.
     @Override
     public void onSurfaceTextureAvailable(SurfaceTexture st, int width, int height) {
         boolean needKeyRequest = false;
-        synchronized (codecLock) {
-            videoSurface = new Surface(st);
-            if (pendingKeyData != null && pendingKeyW > 0 && pendingKeyH > 0) {
-                byte[] k = pendingKeyData;
-                int kw = pendingKeyW, kh = pendingKeyH;
-                pendingKeyData = null;
-                if (startCodecLocked(kw, kh, k, 0, k.length)) {
-                    decWaitingKey = false;
-                    needKeyRequest = feedCodecLocked(k, 0, k.length, true);
+        byte[] k = null;
+        int kw = 0, kh = 0;
+        boolean started = false;
+        synchronized (lifecycleLock) {
+            synchronized (codecLock) {
+                videoSurface = new Surface(st);
+                if (pendingKeyData != null && pendingKeyW > 0 && pendingKeyH > 0) {
+                    k = pendingKeyData;
+                    kw = pendingKeyW;
+                    kh = pendingKeyH;
+                    pendingKeyData = null;
+                } else if (h264Mode && h264Codec == null) {
+                    needKeyRequest = allowKeyReqLocked();
+                }
+            }
+            if (k != null) {
+                if (startCodec(kw, kh, k, 0, k.length)) {
+                    synchronized (codecLock) { decWaitingKey = false; }
+                    started = true;
                 } else {
                     h264Mode = false;
                     sink.onH264FallbackRequested();
                 }
-            } else if (h264Mode && h264Codec == null) {
-                needKeyRequest = allowKeyReqLocked();
             }
+        }
+        if (started) {
+            needKeyRequest = feedCodec(k, 0, k.length, true);
         }
         if (needKeyRequest) sink.onRequestKeyframe();
         requestRender();
@@ -1107,11 +1198,13 @@ public final class RemoteSurfaceView extends FrameLayout implements TextureView.
 
     @Override
     public boolean onSurfaceTextureDestroyed(SurfaceTexture st) {
-        synchronized (codecLock) {
-            releaseCodecLocked();
-            if (videoSurface != null) {
-                videoSurface.release();
-                videoSurface = null;
+        synchronized (lifecycleLock) {
+            releaseCodec();
+            synchronized (codecLock) {
+                if (videoSurface != null) {
+                    videoSurface.release();
+                    videoSurface = null;
+                }
             }
         }
         return true;

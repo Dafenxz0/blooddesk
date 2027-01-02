@@ -624,10 +624,8 @@ pub fn TileEncoder.encode_jpeg_delta(
     }
 
     if is_key {
-        let prev_all = enc.prev_frame.items.slice_mut(0, need)
-        for i in 0..need {
-            prev_all[i] = rgba[i]
-        }
+        enc.prev_frame.clear()
+        enc.prev_frame.push_bytes(rgba)
         enc.has_prev = true
         let jlen = blooddesk.platform.DeskPlatform.jpeg_encode_rect(
             rgba, enc.width, enc.height, 0, 0, enc.width, enc.height, quality, mut jpeg_scratch,

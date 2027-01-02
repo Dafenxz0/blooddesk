@@ -66,7 +66,11 @@ pub fn ws_decode_frame(src: [u8], max_payload: u64) -> WsFrame fails { WebError 
     let is_ctrl = (opcode & 0x08) != 0
     let masked = (b1 & 0x80) != 0
     let len7: u64 = (b1 & 0x7f).to_u64()
-    if is_ctrl && (!fin || len7 > 125) { fail .InvalidFrame }
+    if !fin { fail .InvalidFrame }
+    if opcode != OP_TEXT && opcode != OP_BINARY && opcode != OP_CLOSE && opcode != OP_PING && opcode != OP_PONG {
+        fail .InvalidFrame
+    }
+    if is_ctrl && len7 > 125 { fail .InvalidFrame }
 
     let pos: u64 = 2
     let payload_len: u64 = if len7 < 126 {
@@ -114,6 +118,13 @@ pub fn ws_decode_frame(src: [u8], max_payload: u64) -> WsFrame fails { WebError 
         payload
         consumed: pos + payload_len
     }
+}
+
+/// Decodes one masked RFC 6455 client-to-server WebSocket frame from `src`.
+pub fn ws_decode_frame_masked(src: [u8], max_payload: u64) -> WsFrame fails { WebError } {
+    if src.len < 2 { fail .Truncated }
+    if (src[1] & 0x80) == 0 { fail .InvalidFrame }
+    ws_decode_frame(src, max_payload)?
 }
 
 /// Extracts a case-insensitive HTTP header value from a raw HTTP/1.1 request header block.
@@ -1598,12 +1609,14 @@ pub fn viewer_html(
   }
 
   const MAX_DEC_W = 7680, MAX_DEC_H = 4320;
+  let fbImg = null, fbW = 0, fbH = 0;
   async function decodeTileFrame(dv, off, len) {
     if (len < 8) return;
     const w = dv.getUint16(off, true), h = dv.getUint16(off + 2, true);
     if (w === 0 || h === 0 || w > MAX_DEC_W || h > MAX_DEC_H) return;
     const ts = dv.getUint8(off + 5), dirty = dv.getUint16(off + 6, true);
     if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
+    if (!fbImg || fbW !== w || fbH !== h) { fbImg = ctx.createImageData(w, h); fbW = w; fbH = h; }
     let pos = off + 8;
     const end = off + len, ops = [];
     for (let i = 0; i < dirty && pos + 14 <= end; i++) {
@@ -1616,19 +1629,48 @@ pub fn viewer_html(
       if (tw > 0 && th > 0 && x0 + tw <= w && y0 + th <= h) {
         if (enc === 0 && dlen === 4) ops.push({ enc: 0, x0, y0, tw, th, r: dv.getUint8(pos), g: dv.getUint8(pos + 1), b: dv.getUint8(pos + 2) });
         else if (enc === 1) ops.push({ enc: 1, x0, y0, tw, th, raw: new Uint8ClampedArray(dv.buffer, dv.byteOffset + pos, dlen) });
-        else if (enc === 2) ops.push({ enc: 2, x0, y0, tw, th, p: inflateRaw(new Uint8Array(dv.buffer, dv.byteOffset + pos, dlen)) });
+        else if (enc === 2) ops.push({ enc: 2, x0, y0, tw, th, src: new Uint8Array(dv.buffer, dv.byteOffset + pos, dlen) });
       }
       pos += dlen;
     }
-    const jobs = [];
-    for (const op of ops) if (op.enc === 2) jobs.push(op.p.then((raw) => { op.raw = new Uint8ClampedArray(raw.buffer, raw.byteOffset, raw.byteLength); }));
-    if (jobs.length) {
-      try { await Promise.all(jobs); } catch { return; }
+    const comp = ops.filter((op) => op.enc === 2);
+    for (let i = 0; i < comp.length; i += 16) {
+      const batch = comp.slice(i, i + 16);
+      try {
+        await Promise.all(batch.map((op) => inflateRaw(op.src).then((raw) => {
+          op.raw = new Uint8ClampedArray(raw.buffer, raw.byteOffset, raw.byteLength);
+        })));
+      } catch {
+        sendPacket(29, new Uint8Array(0));
+        return;
+      }
     }
+    const fb = fbImg.data;
+    let dx0 = w, dy0 = h, dx1 = 0, dy1 = 0;
     for (const op of ops) {
-      if (op.enc === 0) { ctx.fillStyle = 'rgb(' + op.r + ',' + op.g + ',' + op.b + ')'; ctx.fillRect(op.x0, op.y0, op.tw, op.th); }
-      else if (op.raw && op.raw.length === op.tw * op.th * 4) ctx.putImageData(new ImageData(op.raw, op.tw, op.th), op.x0, op.y0);
+      if (op.enc === 0) {
+        const r = op.r, g = op.g, b = op.b;
+        for (let y = 0; y < op.th; y++) {
+          let row = ((op.y0 + y) * w + op.x0) * 4;
+          for (let x = 0; x < op.tw; x++) {
+            fb[row] = r; fb[row + 1] = g; fb[row + 2] = b; fb[row + 3] = 255;
+            row += 4;
+          }
+        }
+      } else if (op.raw && op.raw.length === op.tw * op.th * 4) {
+        const rowBytes = op.tw * 4;
+        for (let y = 0; y < op.th; y++) {
+          fb.set(op.raw.subarray(y * rowBytes, (y + 1) * rowBytes), ((op.y0 + y) * w + op.x0) * 4);
+        }
+      } else {
+        continue;
+      }
+      if (op.x0 < dx0) dx0 = op.x0;
+      if (op.y0 < dy0) dy0 = op.y0;
+      if (op.x0 + op.tw > dx1) dx1 = op.x0 + op.tw;
+      if (op.y0 + op.th > dy1) dy1 = op.y0 + op.th;
     }
+    if (dx1 > dx0 && dy1 > dy0) ctx.putImageData(fbImg, 0, 0, dx0, dy0, dx1 - dx0, dy1 - dy0);
     frames++;
   }
 
@@ -2150,7 +2192,7 @@ pub fn viewer_html(
           const ms = Math.max(0.1, performance.now() - dv.getFloat64(16, true));
           rttEl.textContent = ms < 10 ? ms.toFixed(1) : String(Math.round(ms));
         } else if (kind === 10 || kind === 11 || kind === 12 || kind === 14) {
-          await processFrameQueue(kind, seq, dv, plen);
+          processFrameQueue(kind, seq, dv, plen).catch(() => {});
         }
         const now = performance.now();
         if (now - lastStat >= 1000) {

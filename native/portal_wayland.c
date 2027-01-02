@@ -177,10 +177,15 @@ static struct {
     pthread_mutex_t px_mu;
     pthread_cond_t px_cond;
     uint8_t *px;
+    uint8_t *px_back;
+    int px_reading;
+    int px_pending;
     uint32_t w;
     uint32_t h;
     uint32_t fmt;
     int has_frame;
+    _Atomic uint64_t frame_seq;
+    _Atomic uint64_t last_cap_seq;
 } P = {
     .wake_fd = -1,
     .init_mu = PTHREAD_MUTEX_INITIALIZER,
@@ -294,6 +299,8 @@ static void init_token_path(void) {
         return;
     }
     mkdir(dir, 0700);
+    struct stat st;
+    if (lstat(dir, &st) != 0 || !S_ISDIR(st.st_mode)) return;
     int nt = snprintf(P.token_path, sizeof(P.token_path), "%s/portal-token", dir);
     if (nt <= 0 || (size_t)nt >= sizeof(P.token_path)) P.token_path[0] = '\0';
 }
@@ -353,12 +360,18 @@ static void find_token(void) {
 
 static void clear_pixels(void) {
     pthread_mutex_lock(&P.px_mu);
+    while (P.px_reading) pthread_cond_wait(&P.px_cond, &P.px_mu);
     free(P.px);
+    free(P.px_back);
     P.px = NULL;
+    P.px_back = NULL;
+    P.px_pending = 0;
     P.w = 0u;
     P.h = 0u;
     P.fmt = 0u;
     P.has_frame = 0;
+    atomic_store(&P.frame_seq, 0u);
+    atomic_store(&P.last_cap_seq, 0u);
     pthread_mutex_unlock(&P.px_mu);
     atomic_store(&P.now_w, 0u);
     atomic_store(&P.now_h, 0u);
@@ -379,17 +392,26 @@ static void on_format(void *arg, uint32_t id, const struct spa_pod *pod) {
 
     pthread_mutex_lock(&P.px_mu);
     if (w != P.w || h != P.h || info.format != P.fmt) {
-        uint8_t *nb = (uint8_t *)calloc((size_t)w * (size_t)h, 4u);
-        if (!nb) {
+        uint8_t *nb0 = (uint8_t *)calloc((size_t)w * (size_t)h, 4u);
+        uint8_t *nb1 = nb0 ? (uint8_t *)calloc((size_t)w * (size_t)h, 4u) : NULL;
+        if (!nb0 || !nb1) {
+            free(nb0);
+            free(nb1);
             pthread_mutex_unlock(&P.px_mu);
             return;
         }
+        while (P.px_reading) pthread_cond_wait(&P.px_cond, &P.px_mu);
         free(P.px);
-        P.px = nb;
+        free(P.px_back);
+        P.px = nb0;
+        P.px_back = nb1;
+        P.px_pending = 0;
         P.w = w;
         P.h = h;
         P.fmt = info.format;
         P.has_frame = 0;
+        atomic_store(&P.frame_seq, 0u);
+        atomic_store(&P.last_cap_seq, 0u);
     }
     pthread_mutex_unlock(&P.px_mu);
 
@@ -443,17 +465,32 @@ static void on_process(void *arg) {
     size_t src_stride = (size_t)(uint32_t)d->chunk->stride;
 
     pthread_mutex_lock(&P.px_mu);
-    if (P.px && P.w == cw && P.h == ch) {
-        size_t dst_stride = (size_t)P.w * 4u;
-        for (uint32_t y = 0; y < P.h; y++) {
-            memcpy(P.px + (size_t)y * dst_stride, from + (size_t)y * src_stride, dst_stride);
-        }
-        if (!P.has_frame) {
-            P.has_frame = 1;
-            pthread_cond_broadcast(&P.px_cond);
-        }
-    }
+    uint8_t *back = P.px_back;
+    uint32_t pw = P.w;
+    uint32_t ph = P.h;
     pthread_mutex_unlock(&P.px_mu);
+
+    if (back && pw == cw && ph == ch) {
+        size_t dst_stride = (size_t)pw * 4u;
+        for (uint32_t y = 0; y < ph; y++) {
+            memcpy(back + (size_t)y * dst_stride, from + (size_t)y * src_stride, dst_stride);
+        }
+        pthread_mutex_lock(&P.px_mu);
+        if (P.px_back == back && P.px && P.w == pw && P.h == ph) {
+            if (!P.px_reading) {
+                uint8_t *tmp = P.px;
+                P.px = P.px_back;
+                P.px_back = tmp;
+                P.px_pending = 0;
+                P.has_frame = 1;
+                atomic_fetch_add(&P.frame_seq, 1u);
+                pthread_cond_broadcast(&P.px_cond);
+            } else {
+                P.px_pending = 1;
+            }
+        }
+        pthread_mutex_unlock(&P.px_mu);
+    }
 
     p_pw_stream_queue_buffer(P.stream, best);
 }
@@ -1252,7 +1289,11 @@ int32_t bd_portal_screen_size(uint32_t *out_w, uint32_t *out_h) {
 int32_t bd_portal_capture_rgba(uint8_t *dst, size_t dst_cap, uint32_t *out_w, uint32_t *out_h) {
     if (!atomic_load(&P.active)) return -1;
 
+    uint64_t fseq = atomic_load(&P.frame_seq);
+    if (fseq != 0u && fseq == atomic_load(&P.last_cap_seq)) return 0;
+
     pthread_mutex_lock(&P.px_mu);
+    while (P.px_reading) pthread_cond_wait(&P.px_cond, &P.px_mu);
     if (!P.has_frame || !P.px || !P.w || !P.h) {
         struct timespec ts;
         clock_gettime(CLOCK_REALTIME, &ts);
@@ -1262,11 +1303,18 @@ int32_t bd_portal_capture_rgba(uint8_t *dst, size_t dst_cap, uint32_t *out_w, ui
             ts.tv_nsec -= 1000000000L;
         }
         pthread_cond_timedwait(&P.px_cond, &P.px_mu, &ts);
+        while (P.px_reading) pthread_cond_wait(&P.px_cond, &P.px_mu);
     }
 
     if (!P.has_frame || !P.px || !P.w || !P.h) {
         pthread_mutex_unlock(&P.px_mu);
         return -1;
+    }
+
+    fseq = atomic_load(&P.frame_seq);
+    if (fseq != 0u && fseq == atomic_load(&P.last_cap_seq)) {
+        pthread_mutex_unlock(&P.px_mu);
+        return 0;
     }
 
     uint32_t w = P.w;
@@ -1280,8 +1328,24 @@ int32_t bd_portal_capture_rgba(uint8_t *dst, size_t dst_cap, uint32_t *out_w, ui
         return -2;
     }
 
+    const uint8_t *src = P.px;
     int swap_rb = (P.fmt == SPA_VIDEO_FORMAT_BGRx || P.fmt == SPA_VIDEO_FORMAT_BGRA);
-    copy_to_rgba(P.px, dst, pixels, swap_rb);
+    P.px_reading = 1;
+    pthread_mutex_unlock(&P.px_mu);
+
+    copy_to_rgba(src, dst, pixels, swap_rb);
+
+    pthread_mutex_lock(&P.px_mu);
+    atomic_store(&P.last_cap_seq, fseq);
+    P.px_reading = 0;
+    if (P.px_pending && P.px && P.px_back) {
+        uint8_t *tmp = P.px;
+        P.px = P.px_back;
+        P.px_back = tmp;
+        P.px_pending = 0;
+        atomic_fetch_add(&P.frame_seq, 1u);
+    }
+    pthread_cond_broadcast(&P.px_cond);
     pthread_mutex_unlock(&P.px_mu);
     return (int32_t)need;
 }

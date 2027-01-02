@@ -1632,8 +1632,8 @@ typedef struct {
     char auth_err[192];
     uint64_t last_rx_us;
     uint32_t fb_w, fb_h;
-    uint8_t *bgra;
-    size_t bgra_cap;
+    uint8_t *bgra[2];
+    size_t bgra_cap[2];
     int fb_dirty;
     LvH264Dec dec;
     int dec_fail_count;
@@ -2260,15 +2260,19 @@ static void *lv_rx_thread(void *arg) {
                             if (dfw > 0 && dfh > 0 && (uint32_t)dfw <= 3840u && (uint32_t)dfh <= 2160u &&
                                 fr->data[0] && fr->data[1]) {
                                 uint32_t fw = (uint32_t)dfw, fh = (uint32_t)dfh;
-                                pthread_mutex_lock(&a->fb_mu);
                                 size_t need = (size_t)fw * (size_t)fh * 4u;
-                                if (a->bgra_cap < need) {
-                                    uint8_t *nb = (uint8_t *)realloc(a->bgra, need);
-                                    if (nb) { a->bgra = nb; a->bgra_cap = need; }
+                                // Convert YUV->BGRA into private back buffer (slot 0) without holding fb_mu.
+                                if (a->bgra_cap[0] < need) {
+                                    uint8_t *nb = (uint8_t *)realloc(a->bgra[0], need);
+                                    if (nb) { a->bgra[0] = nb; a->bgra_cap[0] = need; }
                                 }
-                                if (a->bgra && a->bgra_cap >= need) {
-                                    if (lv_yuv_to_bgra(fr, a->dec.fPixFmtName, a->bgra) == 0) {
+                                if (a->bgra[0] && a->bgra_cap[0] >= need) {
+                                    if (lv_yuv_to_bgra(fr, a->dec.fPixFmtName, a->bgra[0]) == 0) {
+                                        pthread_mutex_lock(&a->fb_mu);
+                                        uint8_t *tmp_p = a->bgra[1]; a->bgra[1] = a->bgra[0]; a->bgra[0] = tmp_p;
+                                        size_t tmp_c = a->bgra_cap[1]; a->bgra_cap[1] = a->bgra_cap[0]; a->bgra_cap[0] = tmp_c;
                                         a->fb_w = fw; a->fb_h = fh; a->fb_dirty = 1; a->frames++;
+                                        pthread_mutex_unlock(&a->fb_mu);
                                         a->dec_got_frame = 1;
                                         a->dec_fail_count = 0;
                                     } else if (a->dec.is_hw) {
@@ -2276,7 +2280,6 @@ static void *lv_rx_thread(void *arg) {
                                         if (a->dec_fail_count >= 3) hw_fallback = 1;
                                     }
                                 }
-                                pthread_mutex_unlock(&a->fb_mu);
                             } else if (a->dec.is_hw && dfw > 0 && dfh > 0) {
                                 a->dec_fail_count++;
                                 if (a->dec_fail_count >= 3) hw_fallback = 1;
@@ -2395,6 +2398,7 @@ int32_t bd_viewer_run(const uint8_t *target, size_t target_len, const uint8_t *p
     uint8_t held[256] = {0}; // keys the host still sees as pressed
     uint8_t held_btn[4] = {0}; // X11 buttons 1-3 whose press was sent to the host
     uint8_t *disp_buf = NULL;
+    size_t disp_cap = 0;
     uint32_t disp_w = 0, disp_h = 0;
     uint8_t *scaled_buf = NULL;
     size_t scaled_cap = 0;
@@ -2587,20 +2591,16 @@ int32_t bd_viewer_run(const uint8_t *target, size_t target_len, const uint8_t *p
             }
 
             pthread_mutex_lock(&app.fb_mu);
-            if (app.fb_dirty && app.bgra && app.fb_w > 0 && app.fb_h > 0) {
+            if (app.fb_dirty && app.bgra[1] && app.fb_w > 0 && app.fb_h > 0) {
                 uint32_t fw = app.fb_w, fh = app.fb_h;
+                uint8_t *tmp_p = disp_buf; disp_buf = app.bgra[1]; app.bgra[1] = tmp_p;
+                size_t tmp_c = disp_cap; disp_cap = app.bgra_cap[1]; app.bgra_cap[1] = tmp_c;
                 if (disp_w != fw || disp_h != fh) {
-                    uint8_t *nd = (uint8_t *)realloc(disp_buf, (size_t)fw * fh * 4u);
-                    if (nd) {
-                        disp_buf = nd; disp_w = fw; disp_h = fh;
-                        clear_bars = 1;
-                    }
+                    disp_w = fw; disp_h = fh;
+                    clear_bars = 1;
                 }
-                if (disp_buf && disp_w == fw && disp_h == fh) {
-                    memcpy(disp_buf, app.bgra, (size_t)fw * fh * 4u);
-                    need_scale = 1;
-                    need_redraw = 1;
-                }
+                need_scale = 1;
+                need_redraw = 1;
                 app.fb_dirty = 0;
             }
             pthread_mutex_unlock(&app.fb_mu);
@@ -2770,7 +2770,8 @@ int32_t bd_viewer_run(const uint8_t *target, size_t target_len, const uint8_t *p
     lv_audio_close(&app);
     lv_h264_close(&app.dec);
     free(disp_buf);
-    free(app.bgra);
+    free(app.bgra[0]);
+    free(app.bgra[1]);
     if (fFreeGC) fFreeGC(dpy, gc);
     fClose(dpy);
     pthread_mutex_destroy(&app.conn.ssl_mu);

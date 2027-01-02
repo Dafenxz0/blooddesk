@@ -287,6 +287,7 @@ priv struct PendingStandby {
     pub device_id: u32
     pub peer: BridgePeer
     pub created_ns: u64
+    pub peer_ip: u32
 }
 
 priv struct PendingCtrl {
@@ -390,7 +391,7 @@ priv fn pump_bridge_dir(
     }
     let moved: u64 = 0
     while src.ws_buf.len() >= src.ws_off + 2 {
-        let parsed = try blooddesk.web.ws_decode_frame(src.ws_buf.view_of()[src.ws_off..src.ws_buf.len()], MAX_RELAY_CTRL_PAYLOAD)
+        let parsed = try blooddesk.web.ws_decode_frame_masked(src.ws_buf.view_of()[src.ws_off..src.ws_buf.len()], MAX_RELAY_CTRL_PAYLOAD)
         match move parsed {
             .Ok(fr) => {
                 src.ws_off += fr.consumed
@@ -550,6 +551,22 @@ priv fn ip_count_u32(ips: Vec<u32>, peer_ip: u32) -> u64 {
     let n: u64 = 0
     for i in 0..ips.len() {
         if ips[i] == peer_ip { n += 1 }
+    }
+    n
+}
+
+priv fn standby_count_for_ip(standbys: Vec<PendingStandby>, peer_ip: u32) -> u64 {
+    let n: u64 = 0
+    for i in 0..standbys.len() {
+        if standbys[i].peer_ip == peer_ip { n += 1 }
+    }
+    n
+}
+
+priv fn takeover_count_for_ip(tcs: Vec<TakeoverCandidate>, peer_ip: u32) -> u64 {
+    let n: u64 = 0
+    for i in 0..tcs.len() {
+        if tcs[i].peer_ip == peer_ip { n += 1 }
     }
     n
 }
@@ -757,7 +774,7 @@ pub fn serve_rendezvous(
                         progressed = true
                         if ctrl_pending.len() >= MAX_RELAY_CTRL_PENDING || ctrl_count_for_ip(ctrl_pending, wp_ip) >= MAX_RELAY_CTRL_PER_IP {
                             wconn.close()
-                        } else if is_valid_ws_relay_upgrade(req_text) && ws_origin_allowed(req_text) {
+                        } else if is_valid_ws_relay_upgrade(req_text) && ws_origin_allowed(req_text, wconn.is_tls) {
                             match blooddesk.web.find_http_header(req_text, "sec-websocket-key") {
                                 .Some(ws_key) => {
                                     let upg = blooddesk.web.build_ws_upgrade_response(ws_key)
@@ -923,7 +940,7 @@ pub fn serve_rendezvous(
                 if pc.is_ws {
                     let ws_ok = true
                     while pc.ws_buf.len() >= pc.ws_off + 2 {
-                        let parsed = try blooddesk.web.ws_decode_frame(pc.ws_buf.view_of()[pc.ws_off..pc.ws_buf.len()], MAX_RELAY_CTRL_PAYLOAD)
+                        let parsed = try blooddesk.web.ws_decode_frame_masked(pc.ws_buf.view_of()[pc.ws_off..pc.ws_buf.len()], MAX_RELAY_CTRL_PAYLOAD)
                         match move parsed {
                             .Ok(fr) => {
                                 pc.ws_off += fr.consumed
@@ -1092,6 +1109,7 @@ pub fn serve_rendezvous(
                             blooddesk.proto.ProtoError.Truncated | blooddesk.proto.ProtoError.BadMagic | blooddesk.proto.ProtoError.UnknownKind { .. } | blooddesk.proto.ProtoError.PayloadTooLarge { .. } | blooddesk.proto.ProtoError.MalformedPayload => .AuthReject
                         }
                     }
+                    let pc_ip = pc.peer_ip
                     let cur_peer = match move pc.into_peer() {
                         .Some(p) => move p
                         .None => { handled += 1; continue }
@@ -1113,8 +1131,9 @@ pub fn serve_rendezvous(
                                     standbys.push(move st)
                                 }
                             }
-                            if standbys.len() < 64 {
-                                standbys.push(PendingStandby { device_id: reg_id, peer: move cur_peer, created_ns: now_ns })
+                            let st_cap: u64 = if pc_ip == 0 { 16 } else { 2 }
+                            if standbys.len() < 64 && standby_count_for_ip(standbys, pc_ip) < st_cap {
+                                standbys.push(PendingStandby { device_id: reg_id, peer: move cur_peer, created_ns: now_ns, peer_ip: pc_ip })
                             } else {
                                 cur_peer.close()
                             }
@@ -1522,6 +1541,10 @@ pub fn AuthGuardTable.is_locked(t: AuthGuardTable, ip: u32, now_ns: u64) -> bool
 pub fn AuthGuardTable.record_failure(mut t: AuthGuardTable, ip: u32, now_ns: u64) -> bool {
     for i in 0..t.entries.len() {
         if t.entries[i].ip == ip {
+            if now_ns > t.entries[i].last_seen_ns && (now_ns - t.entries[i].last_seen_ns) > 600_000_000_000 {
+                t.entries[i].fail_count = 0
+                t.entries[i].lockout_until_ns = 0
+            }
             t.entries[i].fail_count += 1
             t.entries[i].last_seen_ns = now_ns
             let fc = t.entries[i].fail_count
@@ -1730,7 +1753,7 @@ priv fn step_takeover_candidate(
         }
     }
     while tc.buf.len() >= tc.off + 2 {
-        let tp = try blooddesk.web.ws_decode_frame(tc.buf.view_of()[tc.off..tc.buf.len()], MAX_PREAUTH_WS_BUF)
+        let tp = try blooddesk.web.ws_decode_frame_masked(tc.buf.view_of()[tc.off..tc.buf.len()], MAX_PREAUTH_WS_BUF)
         match move tp {
             .Ok(tfr) => {
                 tc.off += tfr.consumed
@@ -2124,6 +2147,7 @@ pub fn run_host(cfg: HostConfig) needs {
     // Always keep the main listener non-blocking so idle/half-open TCP connections NEVER block real viewers!
     let _ = set_nb(listener, true)
     let pending_http: Vec<blooddesk.lan_tls.PendingConn> = []
+    let pending_http_ips: Vec<u32> = []
     defer {
         for pc in move pending_http {
             pc.abort()
@@ -2201,8 +2225,10 @@ pub fn run_host(cfg: HostConfig) needs {
                                         relay_standby = .None
                                         last_relay_arm_ns = 0
                                         relay_ka.backoff_ns = RELAY_BACKOFF_MIN_NS
+                                        let r_ip = std.os.peer_addr(rfd) catch { std.os.Errno { .. } => 0 }
                                         if pending_http.len() < 16 {
                                             pending_http.push(blooddesk.lan_tls.PendingConn.new(move rfd, now_ns + http_accept_ttl_ns))
+                                            pending_http_ips.push(r_ip)
                                             progressed = true
                                         } else {
                                             std.sys.Net.close_quiet(move rfd)
@@ -2243,8 +2269,11 @@ pub fn run_host(cfg: HostConfig) needs {
                 .Ok(fd) => {
                     acc_cnt += 1
                     progressed = true
-                    if set_nb(fd, true) && pending_http.len() < 16 {
+                    let peer_ip = std.os.peer_addr(fd) catch { std.os.Errno { .. } => 0 }
+                    let ip_cap: u64 = if peer_ip == 0 { 8 } else { 4 }
+                    if set_nb(fd, true) && pending_http.len() < 16 && ip_count_u32(pending_http_ips, peer_ip) < ip_cap {
                         pending_http.push(blooddesk.lan_tls.PendingConn.new(move fd, now_ns + http_accept_ttl_ns))
+                        pending_http_ips.push(peer_ip)
                     } else {
                         std.sys.Net.close_quiet(move fd)
                     }
@@ -2256,8 +2285,13 @@ pub fn run_host(cfg: HostConfig) needs {
         // 3. Step every pending HTTP/TLS connection incrementally; dispatch ready requests immediately!
         if pending_http.len() > 0 {
             let old_http = move pending_http
+            let old_http_ips = move pending_http_ips
             pending_http = []
+            pending_http_ips = []
+            let hi: u64 = 0
             for pconn in move old_http {
+                let p_ip = if hi < old_http_ips.len() { old_http_ips[hi] } else { 0 }
+                hi += 1
                 let step_res = match move tls_srv {
                     .Some(s) => {
                         let r = pconn.step_tls(s, now_ns, mut http_scratch)
@@ -2272,6 +2306,7 @@ pub fn run_host(cfg: HostConfig) needs {
                 match move step_res {
                     .Wait { pending: still_p } => {
                         pending_http.push(move still_p)
+                        pending_http_ips.push(p_ip)
                     }
                     .Closed => {
                         progressed = true
@@ -2279,10 +2314,11 @@ pub fn run_host(cfg: HostConfig) needs {
                     .Ready { conn: client, raw_req, req_text } => {
                         progressed = true
                         if is_valid_ws_upgrade(req_text) {
-                            if !ws_origin_allowed(req_text) {
+                            let ws_ip_cap: u64 = if p_ip == 0 { 3 } else { 2 }
+                            if !ws_origin_allowed(req_text, client.is_tls) {
                                 let _ = client.send_all(std.bytes.of_str(forbidden).view_of())
                                 client.close()
-                            } else if preauth_ws.len() >= 4 {
+                            } else if preauth_ws.len() >= 4 || takeover_count_for_ip(preauth_ws, p_ip) >= ws_ip_cap {
                                 let r503 = blooddesk.web.build_http_response("503 Service Unavailable", "text/plain", "Too many pending handshakes")
                                 let _ = client.send_all(std.bytes.of_str(r503).view_of())
                                 client.close()
@@ -3042,7 +3078,7 @@ priv fn handle_bloodhttp_request(
 
     if in_session {
         if is_valid_ws_upgrade(req_text) {
-            if !ws_origin_allowed(req_text) {
+            if !ws_origin_allowed(req_text, conn.is_tls) {
                 let r403 = blooddesk.web.build_http_response("403 Forbidden", "text/plain; charset=utf-8", "Forbidden Origin")
                 let _ = conn.send_all(std.bytes.of_str(r403).view_of())
                 return
@@ -3325,7 +3361,7 @@ priv fn is_valid_ws_upgrade(req_text: str) -> bool {
     ver.trim() == "13"
 }
 
-priv fn ws_origin_allowed(req_text: str) -> bool {
+priv fn ws_origin_allowed(req_text: str, is_tls: bool) -> bool {
     let orig_opt = blooddesk.web.find_http_header(req_text, "origin")
     let origin = match orig_opt {
         .Some(v) => v
@@ -3338,6 +3374,7 @@ priv fn ws_origin_allowed(req_text: str) -> bool {
     let ot = origin.trim()
     let origin_is_tls = ascii_starts_with_ignore_case(ot, "https://")
         || ascii_starts_with_ignore_case(ot, "wss://")
+    if is_tls && !origin_is_tls { return false }
     let clean_o = blooddesk.qr.clean_public_host(origin)
     let clean_h = host.trim()
     if clean_o.is_empty() || clean_h.is_empty() { return false }
@@ -3498,7 +3535,7 @@ priv fn poll_spectators(
             }
         }
         while sp_alive && sp.ws_buf.len() >= sp.ws_off + 2 {
-            let parsed = try blooddesk.web.ws_decode_frame(sp.ws_buf.view_of()[sp.ws_off..sp.ws_buf.len()], 65_536)
+            let parsed = try blooddesk.web.ws_decode_frame_masked(sp.ws_buf.view_of()[sp.ws_off..sp.ws_buf.len()], 65_536)
             match move parsed {
                 .Ok(fr) => {
                     sp.ws_off += fr.consumed
@@ -3753,7 +3790,7 @@ priv fn serve_ws_session(
     defer blooddesk.platform.DeskPlatform.audio_stop()
     defer blooddesk.platform.DeskPlatform.udp_close()
 
-    let gf = blooddesk.fec.Gf256.new()
+    let gf_opt: Option<blooddesk.fec.Gf256> = .None
     let rtc = blooddesk.webrtc.WebRtcSession.new_inactive()
     let rtc_hevc_ready = false
     let rtc_offer_ns: u64 = 0
@@ -3957,7 +3994,7 @@ priv fn serve_ws_session(
         if ws_buf.len() >= ws_off + 2 {
             while ws_buf.len() >= ws_off + 2 {
                 let max_frame_len: u64 = if sess.can_receive_frames() { blooddesk.proto.MAX_CLIPBOARD_IMAGE_BYTES + 4096 } else { MAX_PREAUTH_WS_BUF }
-                let parsed = try blooddesk.web.ws_decode_frame(ws_buf.view_of()[ws_off..ws_buf.len()], max_frame_len)
+                let parsed = try blooddesk.web.ws_decode_frame_masked(ws_buf.view_of()[ws_off..ws_buf.len()], max_frame_len)
                 match move parsed {
                     .Ok(frame) => {
                         last_rx_ns = std.perf.now_ns()
@@ -4690,7 +4727,7 @@ priv fn serve_ws_session(
                             if allow_takeover && is_home_get {
                                 let _ = hconn.send_all(std.bytes.of_str(sess_hctx.http_page).view_of())
                                 hconn.close()
-                            } else if is_valid_ws_upgrade(req_text) && ws_origin_allowed(req_text) {
+                            } else if is_valid_ws_upgrade(req_text) && ws_origin_allowed(req_text, hconn.is_tls) {
                                 let line_end_q = req_text.find("\r\n") catch { std.NotFound => req_text.len() }
                                 let req_line_q = req_text[0..line_end_q]
                                 let wants_view = extract_query_param(req_line_q, "view") == "1"
@@ -5162,7 +5199,7 @@ priv fn serve_ws_session(
         }
 
         // Feed WebRTC TWCC packet-loss telemetry into H.264/HEVC bitrate adaptation at 4 Hz.
-        if alive && rtc.ready && h264_active && now_loop >= last_br_adapt_ns + 250_000_000 {
+        if alive && rtc.ready && h264_active && rtc.stat_twcc_fb > 0 && now_loop >= last_br_adapt_ns + 250_000_000 {
             last_br_adapt_ns = now_loop
             let min_br: u32 = if quality == 2 { 1_000_000 } else { 2_500_000 }
             let max_br: u32 = if quality == 2 { 8_000_000 } else { 12_000_000 }
@@ -5276,7 +5313,7 @@ priv fn serve_ws_session(
                         tile_payload.push_bytes(jpeg_scratch.view_of()[0..nal_len])
                         if udp_active && udp_peer_port != 0 && (e2ee_ch is .Some(_)) {
                             sent_via_udp = send_udp_fec_video(
-                                gf,
+                                mut gf_opt,
                                 udp_peer_ip,
                                 udp_peer_port,
                                 udp_token,
@@ -5612,7 +5649,7 @@ priv fn is_key_held(held_keys: Vec<u16>, vk: u16) -> bool {
 }
 
 priv fn send_udp_fec_video(
-    gf: blooddesk.fec.Gf256,
+    mut gf_opt: Option<blooddesk.fec.Gf256>,
     peer_ip: u32,
     peer_port: u16,
     token: u32,
@@ -5664,7 +5701,12 @@ priv fn send_udp_fec_video(
     let m = blooddesk.fec.compute_fec_shards(k, loss_permille)
     if k == 0 || k > blooddesk.fec.UDP_MAX_DATA_SHARDS { return false }
 
+    let gf = match move gf_opt {
+        .Some(g) => move g
+        .None => blooddesk.fec.Gf256.new()
+    }
     gf.encode_parity(enc_tmp.view_of(), k, m, shard_len, mut fec_parity)
+    gf_opt = .Some(move gf)
 
     let raw = enc_tmp.view_of()
     // Send K systematic data shards (final shard zero-padded to exact shard_len so RS math aligns cleanly).
