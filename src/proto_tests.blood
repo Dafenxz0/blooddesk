@@ -118,6 +118,30 @@ test "MAC address parser and 102-byte Wake-on-LAN magic packet" {
     assert PacketKind.from_u8(PacketKind.MatchScreen.to_u8())? is .MatchScreen
 }
 
+test "ClipboardImage packet kind, PNG magic, and signed peer registration roundtrip" {
+    assert PacketKind.ClipboardImage.to_u8() == 39
+    assert PacketKind.from_u8(39)? is .ClipboardImage
+    let png_ok: [u8; 8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]
+    let png_bad: [u8; 8] = [0x89, 0x50, 0x4E, 0x47, 0x00, 0x0A, 0x1A, 0x0A]
+    assert is_valid_png_magic(png_ok)
+    assert !is_valid_png_magic(png_bad)
+    assert !is_valid_png_magic(png_ok[0..7])
+
+    let pk: [u8; 32] = [0x55; 32]
+    let sig: [u8; 64] = [0xAA; 64]
+    let msg = std.bytes.Bytes.with_capacity(96)
+    build_peer_reg_sign_msg(mut msg, 482_917_304, 21118, "10.0.0.1", pk, 123_456)?
+    assert msg.len() == 11 + 4 + 2 + 2 + 8 + 32 + 8
+
+    let buf = std.bytes.Bytes.with_capacity(192)
+    let reg = PeerRegistration { device_id: 482_917_304, port: 21118, host: "10.0.0.1", pubkey_hex: "0011" }
+    encode_signed_peer_reg(mut buf, reg, 123_456, sig)?
+    let dec = decode_signed_peer_reg(buf.view_of())?
+    assert dec.reg.device_id == 482_917_304 && dec.ts_ns == 123_456 && dec.sig[0] == 0xAA && dec.sig[63] == 0xAA
+    buf.push_byte(0)
+    assert (try decode_signed_peer_reg(buf.view_of())) is .Err(.MalformedPayload)
+}
+
 test "Approval and Shell packet kinds roundtrip wire framing" {
     let kinds: [PacketKind; 6] = [
         .ApprovalPending,

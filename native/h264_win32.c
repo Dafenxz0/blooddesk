@@ -83,6 +83,60 @@ static int                     g_stalled_mft_count = 0;
 static int                     g_last_enc_timed_out = 0;
 static int                     g_force_next_key = 0;
 
+// Rapid-motion settle detection: after sustained high-bitrate P-frames, emit one crisp IDR when motion calms.
+static int                     g_motion_high        = 0;
+static int                     g_motion_high_streak = 0;
+static int                     g_motion_calm_streak = 0;
+static ULONGLONG               g_last_active_ms     = 0;
+static ULONGLONG               g_last_settle_idr_ms = 0;
+
+static void motion_reset(void) {
+    g_motion_high = 0;
+    g_motion_high_streak = 0;
+    g_motion_calm_streak = 0;
+    g_last_active_ms = 0;
+}
+
+static void motion_note_encoded(int32_t bytes, uint32_t flags, ULONGLONG now_ms) {
+    if (bytes <= 0) return;
+    g_last_active_ms = now_ms;
+    if (flags & 1u) {
+        g_motion_high = 0;
+        g_motion_high_streak = 0;
+        g_motion_calm_streak = 0;
+        return;
+    }
+    uint32_t fps = g_enc_fps ? g_enc_fps : 60u;
+    uint32_t avg_frame = (g_enc_bitrate / 8u) / fps;
+    if (avg_frame < 4096u) avg_frame = 4096u;
+    if ((uint32_t)bytes >= (avg_frame * 3u) / 2u) {
+        g_motion_calm_streak = 0;
+        if (++g_motion_high_streak >= 2) g_motion_high = 1;
+    } else if (g_motion_high && (uint32_t)bytes <= (avg_frame / 2u)) {
+        g_motion_high_streak = 0;
+        if (++g_motion_calm_streak >= 2 && (now_ms - g_last_settle_idr_ms) >= 1500ULL) {
+            g_force_next_key = 1;
+            g_last_settle_idr_ms = now_ms;
+            g_motion_high = 0;
+            g_motion_calm_streak = 0;
+        }
+    } else {
+        g_motion_high_streak = 0;
+        g_motion_calm_streak = 0;
+    }
+}
+
+static int motion_settle_due_on_idle(ULONGLONG now_ms) {
+    if (!g_motion_high) return 0;
+    if (g_last_active_ms == 0 || (now_ms - g_last_active_ms) < 60ULL) return 0;
+    if ((now_ms - g_last_settle_idr_ms) < 1500ULL) return 0;
+    g_last_settle_idr_ms = now_ms;
+    g_motion_high = 0;
+    g_motion_high_streak = 0;
+    g_motion_calm_streak = 0;
+    return 1;
+}
+
 static int mft_is_stalled(const WCHAR *name) {
     if (!name || !name[0]) return 0;
     for (int i = 0; i < g_stalled_mft_count; i++) {
@@ -178,6 +232,8 @@ static void release_mft_only(void) {
     g_active_mft_name[0] = 0;
     g_last_enc_timed_out = 0;
     g_force_next_key = 0;
+    motion_reset();
+    g_last_settle_idr_ms = 0;
 }
 
 void bd_h264_close(void) {
@@ -315,12 +371,14 @@ static void rgba_to_nv12(
 
 static void capi_set_bitrate(ICodecAPI *capi, uint32_t bitrate_bps) {
     if (bitrate_bps > 0x7FFFFFFFu) bitrate_bps = 0x7FFFFFFFu;
+    uint64_t max_br = (uint64_t)bitrate_bps * 2u;
+    if (max_br > 0xFFFFFFFEu) max_br = 0xFFFFFFFEu;
     VARIANT v;
     v.vt = VT_UI4; v.ulVal = (ULONG)bitrate_bps;
     ICodecAPI_SetValue(capi, &CODECAPI_AVEncCommonMeanBitRate, &v);
-    v.ulVal = (ULONG)(bitrate_bps * 2u);
+    v.ulVal = (ULONG)max_br;
     ICodecAPI_SetValue(capi, &CODECAPI_AVEncCommonMaxBitRate, &v);
-    v.ulVal = (ULONG)(bitrate_bps >> 1);
+    v.ulVal = (ULONG)bitrate_bps; // 1s VBV headroom prevents aggressive QP spikes during window drags
     ICodecAPI_SetValue(capi, &CODECAPI_AVEncCommonBufferSize, &v);
 }
 
@@ -362,17 +420,23 @@ static int try_activate_mft(IMFActivate *act, int is_hw_cand, int is_hevc, int i
         VARIANT v;
         v.vt = VT_BOOL; v.boolVal = VARIANT_TRUE;
         ICodecAPI_SetValue(capi, &CODECAPI_AVLowLatencyMode, &v);
-        v.vt = VT_UI4; v.ulVal = 50;
+        v.vt = VT_UI4; v.ulVal = 75;
         ICodecAPI_SetValue(capi, &CODECAPI_AVEncCommonQualityVsSpeed, &v);
         v.vt = VT_UI4; v.ulVal = 1;
         ICodecAPI_SetValue(capi, &CODECAPI_AVEncVideoMaxNumRefFrame, &v);
         v.vt = VT_UI4; v.ulVal = 0;
         ICodecAPI_SetValue(capi, &CODECAPI_AVEncMPVDefaultBPictureCount, &v);
-        v.vt = VT_UI4; v.ulVal = eAVEncCommonRateControlMode_LowDelayVBR;
-        ICodecAPI_SetValue(capi, &CODECAPI_AVEncCommonRateControlMode, &v);
+        v.vt = VT_UI4; v.ulVal = eAVEncCommonRateControlMode_PeakConstrainedVBR;
+        if (FAILED(ICodecAPI_SetValue(capi, &CODECAPI_AVEncCommonRateControlMode, &v))) {
+            v.ulVal = eAVEncCommonRateControlMode_LowDelayVBR;
+            ICodecAPI_SetValue(capi, &CODECAPI_AVEncCommonRateControlMode, &v);
+        }
         capi_set_bitrate(capi, bitrate);
-        v.vt = VT_UI4; v.ulVal = (ULONG)(fps * 3u);
+        v.vt = VT_UI4; v.ulVal = (ULONG)(fps * 2u);
         ICodecAPI_SetValue(capi, &CODECAPI_AVEncMPVGOPSize, &v);
+        // Cap max QP where supported so rapid motion never degrades UI text into heavy macroblocks.
+        v.vt = VT_UI4; v.ulVal = 32;
+        ICodecAPI_SetValue(capi, &CODECAPI_AVEncVideoMaxQP, &v);
     }
 
     IMFMediaType *outType = NULL;
@@ -563,6 +627,7 @@ static int probe_async_mft(void) {
     if (ok) {
         g_has_prev = 0;
         g_force_next_key = 1;
+        motion_reset();
     }
     return ok;
 }
@@ -778,9 +843,11 @@ int32_t bd_h264_encode_rgba(
     if (out_flags) *out_flags = 0;
 
     // Ultra-fast idle skip when live DXGI capture confirms neither desktop pixels nor cursor changed!
+    ULONGLONG now_ms = GetTickCount64();
     if (!force_key && g_has_prev && g_bd_win_frame_gen != 0 && g_bd_win_frame_gen == g_last_win_gen
         && rgba == g_last_rgba_ptr && src_w == g_last_src_w && src_h == g_last_src_h) {
-        return 0;
+        if (!motion_settle_due_on_idle(now_ms)) return 0;
+        force_key = 1;
     }
 
     size_t nv12_sz = (size_t)g_enc_w * (size_t)g_enc_h * 3u / 2u;
@@ -801,7 +868,8 @@ int32_t bd_h264_encode_rgba(
         g_last_rgba_ptr = rgba;
         g_last_src_w = src_w;
         g_last_src_h = src_h;
-        return 0;
+        if (!motion_settle_due_on_idle(now_ms)) return 0;
+        force_key = 1;
     }
     memcpy(g_nv12_prev, g_nv12_cur, nv12_sz);
     g_has_prev = 1;
@@ -852,7 +920,10 @@ int32_t bd_h264_encode_rgba(
                     IMFSample_Release(ob.pSample);
                 }
                 if (ob.pEvents) IMFCollection_Release(ob.pEvents);
-                if (produced > 0) return produced;
+                if (produced > 0) {
+                    motion_note_encoded(produced, out_flags ? *out_flags : 0u, now_ms);
+                    return produced;
+                }
             }
         }
         if (!got_need) {
@@ -946,6 +1017,7 @@ int32_t bd_h264_encode_rgba(
         if (ob.pEvents) IMFCollection_Release(ob.pEvents);
     }
 
+    if (produced > 0) motion_note_encoded(produced, out_flags ? *out_flags : 0u, now_ms);
     return produced;
 }
 
@@ -1848,12 +1920,21 @@ int32_t bd_h264_capture_and_encode(
             if (init_video_mft(rhevc, rhdr, rw, rh, rfps, rbr) != 0) return -1;
         }
         if (g_gpu_enc_active) {
+            ULONGLONG now_ms = GetTickCount64();
+            int eff_key = force_key;
             GpuConvCtx gc = { NULL };
-            int32_t grc = bd_win_dxgi_read_gpu(on_dxgi_gpu_tex, &gc, force_key);
-            if (grc == 0) return 0; // Desktop + cursor idle -> 0.01 ms skip!
+            int32_t grc = bd_win_dxgi_read_gpu(on_dxgi_gpu_tex, &gc, eff_key);
+            if (grc == 0) {
+                if (!eff_key && motion_settle_due_on_idle(now_ms)) {
+                    eff_key = 1;
+                    grc = bd_win_dxgi_read_gpu(on_dxgi_gpu_tex, &gc, 1);
+                }
+                if (grc == 0) return 0; // Desktop + cursor idle -> 0.01 ms skip!
+            }
             if (grc > 0 && gc.mb) {
-                int32_t enc = encode_nv12_buffer(gc.mb, force_key, bitrate_bps, out_buf, out_cap, out_flags);
+                int32_t enc = encode_nv12_buffer(gc.mb, eff_key, bitrate_bps, out_buf, out_cap, out_flags);
                 if (enc >= 0) {
+                    if (enc > 0) motion_note_encoded(enc, out_flags ? *out_flags : 0u, now_ms);
                     if (out_flags) *out_flags |= 0x80u; // bit 7 = zero-copy VRAM GPU pipeline active
                     return enc;
                 }
@@ -1871,9 +1952,19 @@ int32_t bd_h264_capture_and_encode(
         }
     }
 
+    ULONGLONG now_ms = GetTickCount64();
+    int eff_key = force_key;
     BgraConvCtx ctx = { g_enc_w, g_enc_h, NULL };
-    int32_t rc = bd_win_dxgi_read_bgra(on_dxgi_bgra, &ctx, force_key);
-    if (rc == 0) return 0;      // Desktop + cursor completely idle -> 0.01 ms skip!
+    int32_t rc = bd_win_dxgi_read_bgra(on_dxgi_bgra, &ctx, eff_key);
+    if (rc == 0) {
+        if (!eff_key && motion_settle_due_on_idle(now_ms)) {
+            eff_key = 1;
+            rc = bd_win_dxgi_read_bgra(on_dxgi_bgra, &ctx, 1);
+        }
+        if (rc == 0) return 0; // Desktop + cursor completely idle -> 0.01 ms skip!
+    }
     if (rc < 0 || !ctx.mb) return -99; // DXGI unavailable -> fallback to GDI RGBA path
-    return encode_nv12_buffer(ctx.mb, force_key, bitrate_bps, out_buf, out_cap, out_flags);
+    int32_t enc = encode_nv12_buffer(ctx.mb, eff_key, bitrate_bps, out_buf, out_cap, out_flags);
+    if (enc > 0) motion_note_encoded(enc, out_flags ? *out_flags : 0u, now_ms);
+    return enc;
 }

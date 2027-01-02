@@ -95,11 +95,30 @@ pub fn handle_rendezvous_message(
     reply_payload.clear()
     match hdr.kind {
         .RendezvousRegister => {
-            let reg = blooddesk.proto.decode_peer_reg(payload)?
-            if !dir.register(reg.device_id, reg.host, reg.port, reg.pubkey_hex, now_ns) {
+            let sreg = blooddesk.proto.decode_signed_peer_reg(payload)?
+            let pk_bytes = match blooddesk.crypto.hex_to_32(sreg.reg.pubkey_hex) {
+                .Some(pk) => pk
+                .None => return .AuthReject
+            }
+            if blooddesk.crypto.device_id_from_pubkey(pk_bytes) != sreg.reg.device_id {
                 return .AuthReject
             }
-            reply_payload.push_u32_le(reg.device_id)
+            let sign_msg = std.bytes.Bytes.with_capacity(96 + sreg.reg.host.len())
+            blooddesk.proto.build_peer_reg_sign_msg(
+                mut sign_msg,
+                sreg.reg.device_id,
+                sreg.reg.port,
+                sreg.reg.host,
+                pk_bytes,
+                sreg.ts_ns,
+            )?
+            if !blooddesk.crypto.verify_peer_signature(pk_bytes, sign_msg.view_of(), sreg.sig) {
+                return .AuthReject
+            }
+            if !dir.register(sreg.reg.device_id, sreg.reg.host, sreg.reg.port, sreg.reg.pubkey_hex, now_ns) {
+                return .AuthReject
+            }
+            reply_payload.push_u32_le(sreg.reg.device_id)
             reply_payload.push_u32_le(dir.active_count().to_u32())
             .HelloAck
         }
@@ -218,24 +237,112 @@ priv fn bridge_relay_pair(
     total
 }
 
+priv struct BridgePeer {
+    pub conn: blooddesk.lan_tls.Conn
+    pub is_ws: bool
+    pub ws_buf: std.bytes.Bytes
+    pub ws_off: u64
+}
+
+priv fn BridgePeer.raw(move fd: std.os.Fd) -> BridgePeer {
+    BridgePeer {
+        conn: blooddesk.lan_tls.Conn.plain(move fd)
+        is_ws: false
+        ws_buf: std.bytes.Bytes.with_capacity(0)
+        ws_off: 0
+    }
+}
+
+priv fn BridgePeer.close(move p: BridgePeer) needs { std.sys.Net, std.sys.Clock } {
+    p.conn.close()
+}
+
+priv fn BridgePeer.send_data(mut p: BridgePeer, data: [u8], mut ws_tmp: std.bytes.Bytes) -> bool needs { std.sys.Net, std.sys.Clock } {
+    if p.is_ws {
+        ws_tmp.clear()
+        blooddesk.web.ws_encode_server_frame(mut ws_tmp, blooddesk.web.OP_BINARY, data)
+        p.conn.send_all(ws_tmp.view_of())
+    } else {
+        p.conn.send_all(data)
+    }
+}
+
+priv fn BridgePeer.send_bdk(
+    mut p: BridgePeer,
+    kind: blooddesk.proto.PacketKind,
+    flags: u8,
+    seq: u32,
+    payload: [u8],
+    mut bdk_tmp: std.bytes.Bytes,
+    mut ws_tmp: std.bytes.Bytes,
+) -> bool needs { std.sys.Net, std.sys.Clock } {
+    bdk_tmp.clear()
+    if (try blooddesk.proto.encode_frame_into(mut bdk_tmp, kind, flags, seq, payload)) is .Err(_) {
+        return false
+    }
+    p.send_data(bdk_tmp.view_of(), mut ws_tmp)
+}
+
 priv struct PendingRelay {
     pub token: u64
-    pub fd: std.os.Fd
+    pub peer: BridgePeer
     pub created_ns: u64
     pub extra: std.bytes.Bytes
 }
 
+priv struct PendingStandby {
+    pub device_id: u32
+    pub peer: BridgePeer
+    pub created_ns: u64
+}
+
 priv struct PendingCtrl {
-    pub fd: std.os.Fd
+    pub raw_fd: Option<std.os.Fd>
+    pub conn: Option<blooddesk.lan_tls.Conn>
     pub peer_ip: u32
     pub buf: std.bytes.Bytes
+    pub ws_buf: std.bytes.Bytes
+    pub ws_off: u64
+    pub is_ws: bool
     pub deadline_ns: u64
     pub authed: bool
 }
 
+priv fn PendingCtrl.close(move pc: PendingCtrl) needs { std.sys.Net, std.sys.Clock } {
+    match move pc.raw_fd {
+        .Some(fd) => std.sys.Net.close_quiet(move fd)
+        .None => {}
+    }
+    match move pc.conn {
+        .Some(c) => c.close()
+        .None => {}
+    }
+}
+
+priv fn PendingCtrl.into_peer(move pc: PendingCtrl) -> Option<BridgePeer> needs { std.sys.Net } {
+    let PendingCtrl { raw_fd, conn, is_ws, ws_buf, ws_off, .. } = move pc
+    let c_opt: Option<blooddesk.lan_tls.Conn> = match move conn {
+        .Some(ec) => {
+            match move raw_fd {
+                .Some(fd) => std.sys.Net.close_quiet(move fd)
+                .None => {}
+            }
+            .Some(move ec)
+        }
+        .None => match move raw_fd {
+            .Some(fd) => .Some(blooddesk.lan_tls.Conn.plain(move fd))
+            .None => .None
+        }
+    }
+    match move c_opt {
+        .Some(c) => .Some(BridgePeer { conn: move c, is_ws, ws_buf: move ws_buf, ws_off })
+        .None => .None
+    }
+}
+
 priv struct ActiveBridge {
-    pub a: std.os.Fd
-    pub b: std.os.Fd
+    pub a: BridgePeer
+    pub b: BridgePeer
     pub last_io_ns: u64
     pub bytes: u64
 }
@@ -243,8 +350,82 @@ priv struct ActiveBridge {
 priv struct PendingBridge {
     pub local_fd: std.os.Fd
     pub relay_fd: std.os.Fd
+    pub target_id: u32
+    pub stage: u8
     pub hdr: std.bytes.Bytes
     pub deadline_ns: u64
+}
+
+priv fn is_valid_ws_relay_upgrade(req_text: str) -> bool {
+    let line_end = req_text.find("\r\n") catch { std.NotFound => req_text.len() }
+    let req_line = req_text[0..line_end]
+    if !(req_line.starts_with("GET /relay ") || req_line.starts_with("GET /relay?")) {
+        return false
+    }
+    let upg = blooddesk.web.find_http_header(req_text, "upgrade") ?? ""
+    if !ascii_eq_ignore_case(upg.trim(), "websocket") { return false }
+    let ver = blooddesk.web.find_http_header(req_text, "sec-websocket-version") ?? ""
+    ver.trim() == "13"
+}
+
+priv fn pump_bridge_dir(
+    mut src: BridgePeer,
+    mut dst: BridgePeer,
+    mut rx_tmp: std.bytes.Bytes,
+    mut ws_tmp: std.bytes.Bytes,
+) -> (bool, u64) needs { std.sys.Net, std.sys.Clock } {
+    rx_tmp.clear()
+    let got: u64 = 0
+    match try src.conn.recv_upto(mut rx_tmp, 16_384) {
+        .Ok(n) => {
+            if n == 0 { return (false, 0) }
+            got = n
+        }
+        .Err(err) => {
+            if !(err.kind is .WouldBlock) { return (false, 0) }
+            if !src.is_ws || src.ws_buf.len() < src.ws_off + 2 { return (true, 0) }
+        }
+    }
+    if !src.is_ws {
+        if got == 0 { return (true, 0) }
+        if !dst.send_data(rx_tmp.view_of(), mut ws_tmp) { return (false, 0) }
+        return (true, got)
+    }
+    if got > 0 {
+        if src.ws_buf.len() - src.ws_off > MAX_RELAY_CTRL_PAYLOAD * 2 { return (false, 0) }
+        src.ws_buf.push_bytes(rx_tmp.view_of())
+    }
+    let moved: u64 = 0
+    while src.ws_buf.len() >= src.ws_off + 2 {
+        let parsed = try blooddesk.web.ws_decode_frame(src.ws_buf.view_of()[src.ws_off..src.ws_buf.len()], MAX_RELAY_CTRL_PAYLOAD)
+        match move parsed {
+            .Ok(fr) => {
+                src.ws_off += fr.consumed
+                if fr.opcode == blooddesk.web.OP_CLOSE {
+                    return (false, moved)
+                } else if fr.opcode == blooddesk.web.OP_PING {
+                    ws_tmp.clear()
+                    blooddesk.web.ws_encode_server_frame(mut ws_tmp, blooddesk.web.OP_PONG, fr.payload.view_of())
+                    if !src.conn.send_all(ws_tmp.view_of()) { return (false, moved) }
+                } else if fr.opcode == blooddesk.web.OP_BINARY && fr.payload.len() > 0 {
+                    if !dst.send_data(fr.payload.view_of(), mut ws_tmp) { return (false, moved) }
+                    moved += fr.payload.len()
+                }
+            }
+            .Err(blooddesk.web.WebError.Truncated) => { break }
+            .Err(_) => { return (false, moved) }
+        }
+    }
+    if src.ws_off >= src.ws_buf.len() {
+        src.ws_buf.clear()
+        src.ws_off = 0
+    } else if src.ws_off > 32_768 {
+        let rest = std.bytes.Bytes.with_capacity(src.ws_buf.len() - src.ws_off)
+        rest.push_bytes(src.ws_buf.view_of()[src.ws_off..src.ws_buf.len()])
+        src.ws_buf = move rest
+        src.ws_off = 0
+    }
+    (true, moved)
 }
 
 /// True when a 24-byte buffer is a complete BDK1 `RelayData` rendezvous-ready header (16B header + 8B token).
@@ -430,33 +611,65 @@ pub fn serve_rendezvous(
     }
 
     let dir = blooddesk.session.RendezvousDirectory.new()
+    let san_ips = collect_local_ipv4s()
+    let tls_srv_fp = blooddesk.lan_tls.create_lan_tls_server_multi_fp(san_ips)
+    let (tls_srv, tls_fp): (Option<tls.TlsServer>, str) = match move tls_srv_fp {
+        .Some((s, fp)) => (.Some(move s), fp)
+        .None => (.None, "")
+    }
+    defer {
+        match move tls_srv {
+            .Some(s) => tls.TlsServer.close(move s)
+            .None => {}
+        }
+    }
     let auth_tag = if relay_key.is_empty() { "open" } else { "key-required" }
-    std.sys.Stdio.write_out(std.bytes.of_str("[blooddesk-server] Unified Rendezvous+Relay (multi-session, auth=$auth_tag, udp_punch=$udp_punch_ok) listening on 0.0.0.0:$port\n").view_of())?
+    let tls_tag = if tls_srv is .Some(_) { "wss+ws+tcp" } else { "ws+tcp" }
+    std.sys.Stdio.write_out(std.bytes.of_str("[blooddesk-server] Unified Rendezvous+Relay (multi-session, auth=$auth_tag, mode=$tls_tag, udp_punch=$udp_punch_ok) listening on 0.0.0.0:$port\n").view_of())?
+    if !tls_fp.is_empty() {
+        std.sys.Stdio.write_out(std.bytes.of_str("[blooddesk-server] TLS SHA-256 fingerprint: $tls_fp\n").view_of())?
+    }
 
     let handled: u64 = 0
     let reply = std.bytes.Bytes.with_capacity(4096)
     let ctrl_tmp = std.bytes.Bytes.with_capacity(4096)
     let pump_buf = std.bytes.Bytes.with_capacity(16_384)
+    let bdk_tmp = std.bytes.Bytes.with_capacity(4096)
+    let ws_tmp = std.bytes.Bytes.with_capacity(4096)
     let udp_punch_rx: Vec<u8> = []
     let udp_punch_tx = std.bytes.Bytes.with_capacity(64)
     let udp_punch_seen: Map<u32, u64> = Map.new()
+    let ws_upgrade_pending: Vec<blooddesk.lan_tls.PendingConn> = []
     let ctrl_pending: Vec<PendingCtrl> = []
+    let standbys: Vec<PendingStandby> = []
     let pending: Vec<PendingRelay> = []
     let bridges: Vec<ActiveBridge> = []
 
     while max_requests == 0 || handled < max_requests || bridges.len() > 0 {
         let progressed = false
         let now_ns = std.sys.Clock.now()
+        let mono_ns = std.perf.now_ns()
 
-        // 0. Evict stale pending relay slots every tick (not only when a new RelayReady arrives).
+        // 0. Evict stale pending relay slots and dead authenticated host standbys every tick.
         if pending.len() > 0 {
             let old_p = move pending
             pending = []
             for pr in move old_p {
                 if now_ns > pr.created_ns && (now_ns - pr.created_ns) > RELAY_PENDING_TTL_NS {
-                    std.sys.Net.close_quiet(move pr.fd)
+                    pr.peer.close()
                 } else {
                     pending.push(move pr)
+                }
+            }
+        }
+        if standbys.len() > 0 {
+            let old_st = move standbys
+            standbys = []
+            for st in move old_st {
+                if now_ns > st.created_ns && (now_ns - st.created_ns) > blooddesk.session.PEER_TTL_NS {
+                    st.peer.close()
+                } else {
+                    standbys.push(move st)
                 }
             }
         }
@@ -502,13 +715,17 @@ pub fn serve_rendezvous(
                     progressed = true
                     let peer_ip = std.os.peer_addr(client) catch { std.os.Errno { .. } => 0 }
                     if set_nb(client, true)
-                        && ctrl_pending.len() < MAX_RELAY_CTRL_PENDING
+                        && ctrl_pending.len() + ws_upgrade_pending.len() < MAX_RELAY_CTRL_PENDING
                         && ctrl_count_for_ip(ctrl_pending, peer_ip) < MAX_RELAY_CTRL_PER_IP
                     {
                         ctrl_pending.push(PendingCtrl {
-                            fd: move client
+                            raw_fd: .Some(move client)
+                            conn: .None
                             peer_ip
                             buf: std.bytes.Bytes.with_capacity(128)
+                            ws_buf: std.bytes.Bytes.with_capacity(0)
+                            ws_off: 0
+                            is_ws: false
                             deadline_ns: now_ns + RELAY_CTRL_DEADLINE_NS
                             authed: relay_key.is_empty()
                         })
@@ -520,21 +737,109 @@ pub fn serve_rendezvous(
             }
         }
 
-        // 2. Advance every pending incoming control connection non-blockingly.
+        // 1b. Advance pending HTTP/TLS WebSocket `/relay` upgrades non-blockingly.
+        if ws_upgrade_pending.len() > 0 {
+            let old_ws = move ws_upgrade_pending
+            ws_upgrade_pending = []
+            for wp in move old_ws {
+                let sres = match move tls_srv {
+                    .Some(s) => {
+                        let r = wp.step_tls(s, mono_ns, mut ctrl_tmp)
+                        tls_srv = .Some(move s)
+                        move r
+                    }
+                    .None => {
+                        tls_srv = .None
+                        wp.step_plain(mono_ns, mut ctrl_tmp)
+                    }
+                }
+                match move sres {
+                    .Wait { pending: keep_wp } => { ws_upgrade_pending.push(move keep_wp) }
+                    .Closed => { progressed = true }
+                    .Ready { conn: wconn, raw_req, req_text } => {
+                        progressed = true
+                        if is_valid_ws_relay_upgrade(req_text) && ws_origin_allowed(req_text) {
+                            match blooddesk.web.find_http_header(req_text, "sec-websocket-key") {
+                                .Some(ws_key) => {
+                                    let upg = blooddesk.web.build_ws_upgrade_response(ws_key)
+                                    if wconn.send_all(std.bytes.of_str(upg).view_of()) {
+                                        let hdr_end = find_http_header_end(raw_req.view_of()) ?? raw_req.len()
+                                        let leftover = std.bytes.Bytes.with_capacity(256)
+                                        if hdr_end + 4 < raw_req.len() {
+                                            leftover.push_bytes(raw_req.view_of()[(hdr_end + 4)..raw_req.len()])
+                                        }
+                                        ctrl_pending.push(PendingCtrl {
+                                            raw_fd: .None
+                                            conn: .Some(move wconn)
+                                            peer_ip: 0
+                                            buf: std.bytes.Bytes.with_capacity(128)
+                                            ws_buf: move leftover
+                                            ws_off: 0
+                                            is_ws: true
+                                            deadline_ns: now_ns + RELAY_CTRL_DEADLINE_NS
+                                            authed: relay_key.is_empty()
+                                        })
+                                    } else {
+                                        wconn.close()
+                                    }
+                                }
+                                .None => { wconn.close() }
+                            }
+                        } else {
+                            let r404 = blooddesk.web.build_http_response("404 Not Found", "text/plain", "Use WebSocket /relay")
+                            let _ = wconn.send_all(std.bytes.of_str(r404).view_of())
+                            wconn.close()
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Advance every pending incoming control connection non-blockingly (raw BDK1 or WS/WSS /relay).
         if ctrl_pending.len() > 0 {
             let old_ctrl = move ctrl_pending
             ctrl_pending = []
             for pc in move old_ctrl {
                 if now_ns >= pc.deadline_ns {
-                    std.sys.Net.close_quiet(move pc.fd)
+                    pc.close()
                     continue
                 }
                 let ctrl_alive = true
                 ctrl_tmp.clear()
-                match try std.sys.Net.recv_upto(pc.fd, mut ctrl_tmp, 4096) {
+                let recv_r = match move pc.conn {
+                    .Some(c) => {
+                        let r = try c.recv_upto(mut ctrl_tmp, 4096)
+                        pc.conn = .Some(move c)
+                        move r
+                    }
+                    .None => {
+                        pc.conn = .None
+                        match move pc.raw_fd {
+                            .Some(fd) => {
+                                let r = try std.sys.Net.recv_upto(fd, mut ctrl_tmp, 4096)
+                                pc.raw_fd = .Some(move fd)
+                                move r
+                            }
+                            .None => {
+                                pc.raw_fd = .None
+                                let z: Result<u64, std.sys.IoError> = .Ok(0)
+                                z
+                            }
+                        }
+                    }
+                }
+                match recv_r {
                     .Ok(0) => { ctrl_alive = false }
                     .Ok(_) => {
-                        pc.buf.push_bytes(ctrl_tmp.view_of())
+                        if pc.is_ws {
+                            if pc.ws_buf.len() - pc.ws_off > MAX_RELAY_CTRL_PAYLOAD * 2 {
+                                ctrl_alive = false
+                            } else {
+                                pc.ws_buf.push_bytes(ctrl_tmp.view_of())
+                            }
+                        } else {
+                            pc.buf.push_bytes(ctrl_tmp.view_of())
+                        }
                         progressed = true
                     }
                     .Err(err) => {
@@ -542,8 +847,115 @@ pub fn serve_rendezvous(
                     }
                 }
                 if !ctrl_alive {
-                    std.sys.Net.close_quiet(move pc.fd)
+                    pc.close()
                     continue
+                }
+                // Auto-detect TLS ClientHello (0x16) or HTTP GET /relay upgrade on raw sockets.
+                if !pc.is_ws && pc.buf.len() > 0 {
+                    let b0 = pc.buf.byte(0)
+                    if b0 == 0x16 {
+                        let moved_to_tls = false
+                        match move pc.raw_fd {
+                            .Some(rfd) => {
+                                match move tls_srv {
+                                    .Some(s) => {
+                                        let rnd_s = std.sys.Random.bytes(32) catch { std.os.Errno { .. } => [] }
+                                        if rnd_s.len() == 32 {
+                                            let seed: [u8; 32] = [0; 32]
+                                            for si in 0..32 { seed[si] = rnd_s[si] }
+                                            let hs = s.handshake(seed)
+                                            let rx_raw = std.bytes.Bytes.with_capacity(pc.buf.len())
+                                            rx_raw.push_bytes(pc.buf.view_of())
+                                            ws_upgrade_pending.push(blooddesk.lan_tls.PendingConn.Tls {
+                                                fd: move rfd
+                                                hs: move hs
+                                                rx_raw: move rx_raw
+                                                tx_raw: std.bytes.Bytes.with_capacity(4096)
+                                                deadline_ns: mono_ns + RELAY_CTRL_DEADLINE_NS
+                                            })
+                                            moved_to_tls = true
+                                        } else {
+                                            std.sys.Net.close_quiet(move rfd)
+                                        }
+                                        tls_srv = .Some(move s)
+                                    }
+                                    .None => {
+                                        tls_srv = .None
+                                        std.sys.Net.close_quiet(move rfd)
+                                    }
+                                }
+                                pc.raw_fd = .None
+                            }
+                            .None => { pc.raw_fd = .None }
+                        }
+                        if moved_to_tls {
+                            pc.close()
+                            continue
+                        }
+                        pc.close()
+                        handled += 1
+                        continue
+                    } else if b0 == 'G' {
+                        match move pc.raw_fd {
+                            .Some(rfd) => {
+                                let req_b = std.bytes.Bytes.with_capacity(pc.buf.len())
+                                req_b.push_bytes(pc.buf.view_of())
+                                ws_upgrade_pending.push(blooddesk.lan_tls.PendingConn.Http {
+                                    conn: blooddesk.lan_tls.Conn.plain(move rfd)
+                                    req_buf: move req_b
+                                    deadline_ns: mono_ns + RELAY_CTRL_DEADLINE_NS
+                                })
+                                pc.raw_fd = .None
+                                pc.close()
+                                continue
+                            }
+                            .None => {
+                                pc.raw_fd = .None
+                                pc.close()
+                                handled += 1
+                                continue
+                            }
+                        }
+                    }
+                }
+                // Decode WebSocket binary frames into pc.buf when in WS/WSS `/relay` mode.
+                if pc.is_ws {
+                    let ws_ok = true
+                    while pc.ws_buf.len() >= pc.ws_off + 2 {
+                        let parsed = try blooddesk.web.ws_decode_frame(pc.ws_buf.view_of()[pc.ws_off..pc.ws_buf.len()], MAX_RELAY_CTRL_PAYLOAD)
+                        match move parsed {
+                            .Ok(fr) => {
+                                pc.ws_off += fr.consumed
+                                if fr.opcode == blooddesk.web.OP_CLOSE {
+                                    ws_ok = false
+                                    break
+                                } else if fr.opcode == blooddesk.web.OP_PING {
+                                    ws_tmp.clear()
+                                    blooddesk.web.ws_encode_server_frame(mut ws_tmp, blooddesk.web.OP_PONG, fr.payload.view_of())
+                                    match move pc.conn {
+                                        .Some(c) => {
+                                            if !c.send_all(ws_tmp.view_of()) { ws_ok = false }
+                                            pc.conn = .Some(move c)
+                                        }
+                                        .None => { pc.conn = .None; ws_ok = false }
+                                    }
+                                    if !ws_ok { break }
+                                } else if fr.opcode == blooddesk.web.OP_BINARY && fr.payload.len() > 0 {
+                                    pc.buf.push_bytes(fr.payload.view_of())
+                                }
+                            }
+                            .Err(blooddesk.web.WebError.Truncated) => { break }
+                            .Err(_) => { ws_ok = false; break }
+                        }
+                    }
+                    if !ws_ok {
+                        pc.close()
+                        continue
+                    }
+                    if pc.ws_off >= pc.ws_buf.len() {
+                        pc.ws_buf.clear()
+                        pc.ws_off = 0
+                    }
                 }
                 if pc.buf.len() < blooddesk.proto.HEADER_LEN {
                     ctrl_pending.push(move pc)
@@ -553,14 +965,14 @@ pub fn serve_rendezvous(
                 let hdr = match hdr_res {
                     .Ok(h) => h
                     .Err(_) => {
-                        std.sys.Net.close_quiet(move pc.fd)
+                        pc.close()
                         handled += 1
                         continue
                     }
                 }
                 let plen = hdr.payload_len.to_u64()
                 if plen > MAX_RELAY_CTRL_PAYLOAD {
-                    std.sys.Net.close_quiet(move pc.fd)
+                    pc.close()
                     handled += 1
                     continue
                 }
@@ -573,7 +985,9 @@ pub fn serve_rendezvous(
                 // Complete BDK1 packet received! Enforce optional --relay-key before dispatching.
                 progressed = true
                 let _ = dir.evict_stale(now_ns)
-                let pl = pc.buf.view_of()[blooddesk.proto.HEADER_LEN..need_total]
+                let pl_buf = std.bytes.Bytes.with_capacity(need_total - blooddesk.proto.HEADER_LEN)
+                pl_buf.push_bytes(pc.buf.view_of()[blooddesk.proto.HEADER_LEN..need_total])
+                let pl = pl_buf.view_of()
                 if !pc.authed {
                     if hdr.kind is .AuthProof && relay_auth_allowed(relay_key, hdr.kind, pl) {
                         pc.authed = true
@@ -585,8 +999,13 @@ pub fn serve_rendezvous(
                         ctrl_pending.push(move pc)
                         continue
                     } else if !(hdr.kind is .Ping) {
-                        let _ = send_bdk_quiet(pc.fd, .AuthReject, 0, hdr.seq, [])
-                        std.sys.Net.close_quiet(move pc.fd)
+                        match move pc.into_peer() {
+                            .Some(tmp_p) => {
+                                let _ = tmp_p.send_bdk(.AuthReject, 0, hdr.seq, [], mut bdk_tmp, mut ws_tmp)
+                                tmp_p.close()
+                            }
+                            .None => {}
+                        }
                         handled += 1
                         continue
                     }
@@ -600,24 +1019,28 @@ pub fn serve_rendezvous(
                         extra = std.bytes.Bytes.with_capacity(pc.buf.len() - need_total)
                         extra.push_bytes(pc.buf.view_of()[need_total..pc.buf.len()])
                     }
+                    let cur_peer = match move pc.into_peer() {
+                        .Some(p) => move p
+                        .None => { handled += 1; continue }
+                    }
                     if tok == 0 {
-                        let _ = send_bdk_quiet(pc.fd, .AuthReject, 0, hdr.seq, [])
-                        std.sys.Net.close_quiet(move pc.fd)
+                        let _ = cur_peer.send_bdk(.AuthReject, 0, hdr.seq, [], mut bdk_tmp, mut ws_tmp)
+                        cur_peer.close()
                     } else {
                         let old_pending = move pending
                         pending = []
-                        let matched: Option<(std.os.Fd, std.bytes.Bytes)> = .None
+                        let matched: Option<(BridgePeer, std.bytes.Bytes)> = .None
                         for pr in move old_pending {
                             if pr.token == tok {
                                 match move matched {
-                                    .None => { matched = .Some((move pr.fd, move pr.extra)) }
+                                    .None => { matched = .Some((move pr.peer, move pr.extra)) }
                                     .Some(prev) => {
                                         matched = .Some(move prev)
                                         pending.push(move pr)
                                     }
                                 }
                             } else if now_ns > pr.created_ns && (now_ns - pr.created_ns) > RELAY_PENDING_TTL_NS {
-                                std.sys.Net.close_quiet(move pr.fd)
+                                pr.peer.close()
                             } else {
                                 pending.push(move pr)
                             }
@@ -625,31 +1048,77 @@ pub fn serve_rendezvous(
                         match move matched {
                             .Some((peer_a, peer_a_extra)) => {
                                 if bridges.len() < MAX_RELAY_BRIDGES {
-                                    let ok_a = send_bdk_quiet(peer_a, .RelayData, 0, hdr.seq, pl)
-                                    let ok_b = send_bdk_quiet(pc.fd, .RelayData, 0, hdr.seq, pl)
-                                    let ok_ea = peer_a_extra.len() == 0 || send_bytes_quiet(pc.fd, peer_a_extra.view_of())
-                                    let ok_eb = extra.len() == 0 || send_bytes_quiet(peer_a, extra.view_of())
-                                    let nb_a = set_nb(peer_a, true)
-                                    let nb_b = set_nb(pc.fd, true)
+                                    let ok_a = peer_a.send_bdk(.RelayData, 0, hdr.seq, pl, mut bdk_tmp, mut ws_tmp)
+                                    let ok_b = cur_peer.send_bdk(.RelayData, 0, hdr.seq, pl, mut bdk_tmp, mut ws_tmp)
+                                    let ok_ea = peer_a_extra.len() == 0 || cur_peer.send_data(peer_a_extra.view_of(), mut ws_tmp)
+                                    let ok_eb = extra.len() == 0 || peer_a.send_data(extra.view_of(), mut ws_tmp)
+                                    let nb_a = set_nb(peer_a.conn.fd, true)
+                                    let nb_b = set_nb(cur_peer.conn.fd, true)
                                     if ok_a && ok_b && ok_ea && ok_eb && nb_a && nb_b {
-                                        bridges.push(ActiveBridge { a: move peer_a, b: move pc.fd, last_io_ns: now_ns, bytes: peer_a_extra.len() + extra.len() })
+                                        bridges.push(ActiveBridge { a: move peer_a, b: move cur_peer, last_io_ns: now_ns, bytes: peer_a_extra.len() + extra.len() })
                                     } else {
-                                        std.sys.Net.close_quiet(move peer_a)
-                                        std.sys.Net.close_quiet(move pc.fd)
+                                        peer_a.close()
+                                        cur_peer.close()
                                     }
                                 } else {
-                                    let _ = send_bdk_quiet(peer_a, .AuthReject, 0, hdr.seq, [])
-                                    let _ = send_bdk_quiet(pc.fd, .AuthReject, 0, hdr.seq, [])
-                                    std.sys.Net.close_quiet(move peer_a)
-                                    std.sys.Net.close_quiet(move pc.fd)
+                                    let _ = peer_a.send_bdk(.AuthReject, 0, hdr.seq, [], mut bdk_tmp, mut ws_tmp)
+                                    let _ = cur_peer.send_bdk(.AuthReject, 0, hdr.seq, [], mut bdk_tmp, mut ws_tmp)
+                                    peer_a.close()
+                                    cur_peer.close()
                                 }
                             }
                             .None => {
-                                let _ = dir.claim_relay(tok, now_ns)
-                                if pending.len() < 32 {
-                                    pending.push(PendingRelay { token: tok, fd: move pc.fd, created_ns: now_ns, extra: move extra })
-                                } else {
-                                    std.sys.Net.close_quiet(move pc.fd)
+                                // Strict ticket-only relay: reject any token not issued by RelayBind (never raw device_id!).
+                                match dir.claim_relay(tok, now_ns) {
+                                    .Some(ticket) => {
+                                        let host_peer: Option<BridgePeer> = .None
+                                        let old_st = move standbys
+                                        standbys = []
+                                        for st in move old_st {
+                                            if st.device_id == ticket.host_id {
+                                                match move host_peer {
+                                                    .None => { host_peer = .Some(move st.peer) }
+                                                    .Some(existing) => {
+                                                        host_peer = .Some(move existing)
+                                                        standbys.push(move st)
+                                                    }
+                                                }
+                                            } else {
+                                                standbys.push(move st)
+                                            }
+                                        }
+                                        match move host_peer {
+                                            .Some(hp) => {
+                                                if bridges.len() < MAX_RELAY_BRIDGES {
+                                                    let ok_a = hp.send_bdk(.RelayData, 0, hdr.seq, pl, mut bdk_tmp, mut ws_tmp)
+                                                    let ok_b = cur_peer.send_bdk(.RelayData, 0, hdr.seq, pl, mut bdk_tmp, mut ws_tmp)
+                                                    let ok_eb = extra.len() == 0 || hp.send_data(extra.view_of(), mut ws_tmp)
+                                                    if ok_a && ok_b && ok_eb {
+                                                        bridges.push(ActiveBridge { a: move hp, b: move cur_peer, last_io_ns: now_ns, bytes: extra.len() })
+                                                    } else {
+                                                        hp.close()
+                                                        cur_peer.close()
+                                                    }
+                                                } else {
+                                                    let _ = hp.send_bdk(.AuthReject, 0, hdr.seq, [], mut bdk_tmp, mut ws_tmp)
+                                                    let _ = cur_peer.send_bdk(.AuthReject, 0, hdr.seq, [], mut bdk_tmp, mut ws_tmp)
+                                                    hp.close()
+                                                    cur_peer.close()
+                                                }
+                                            }
+                                            .None => {
+                                                if pending.len() < 32 {
+                                                    pending.push(PendingRelay { token: tok, peer: move cur_peer, created_ns: now_ns, extra: move extra })
+                                                } else {
+                                                    cur_peer.close()
+                                                }
+                                            }
+                                        }
+                                    }
+                                    .None => {
+                                        let _ = cur_peer.send_bdk(.AuthReject, 0, hdr.seq, [], mut bdk_tmp, mut ws_tmp)
+                                        cur_peer.close()
+                                    }
                                 }
                             }
                         }
@@ -668,8 +1137,37 @@ pub fn serve_rendezvous(
                             blooddesk.proto.ProtoError.Truncated | blooddesk.proto.ProtoError.BadMagic | blooddesk.proto.ProtoError.UnknownKind { .. } | blooddesk.proto.ProtoError.PayloadTooLarge { .. } | blooddesk.proto.ProtoError.MalformedPayload => .AuthReject
                         }
                     }
-                    let _ = send_bdk_quiet(pc.fd, rkind, 0, hdr.seq, reply.view_of())
-                    std.sys.Net.close_quiet(move pc.fd)
+                    let cur_peer = match move pc.into_peer() {
+                        .Some(p) => move p
+                        .None => { handled += 1; continue }
+                    }
+                    let sent_ok = cur_peer.send_bdk(rkind, 0, hdr.seq, reply.view_of(), mut bdk_tmp, mut ws_tmp)
+                    // Ed25519-authenticated host standby: RendezvousRegister with flags == 1 stays open.
+                    if sent_ok && (hdr.kind is .RendezvousRegister) && hdr.flags == 1 && (rkind is .HelloAck) && reply.len() >= 4 {
+                        let reg_id = blooddesk.proto.read_u32_le(reply.view_of(), 0) catch {
+                            blooddesk.proto.ProtoError.Truncated | blooddesk.proto.ProtoError.BadMagic | blooddesk.proto.ProtoError.UnknownKind { .. } | blooddesk.proto.ProtoError.PayloadTooLarge { .. } | blooddesk.proto.ProtoError.MalformedPayload => 0
+                        }
+                        if reg_id != 0 {
+                            let old_st = move standbys
+                            standbys = []
+                            for st in move old_st {
+                                if st.device_id == reg_id {
+                                    st.peer.close()
+                                } else {
+                                    standbys.push(move st)
+                                }
+                            }
+                            if standbys.len() < 64 {
+                                standbys.push(PendingStandby { device_id: reg_id, peer: move cur_peer, created_ns: now_ns })
+                            } else {
+                                cur_peer.close()
+                            }
+                        } else {
+                            cur_peer.close()
+                        }
+                    } else {
+                        cur_peer.close()
+                    }
                 }
                 handled += 1
             }
@@ -680,41 +1178,13 @@ pub fn serve_rendezvous(
             let old_bridges = move bridges
             bridges = []
             for br in move old_bridges {
-                let br_alive = true
-                let moved: u64 = 0
-                pump_buf.clear()
-                let na_r = try std.sys.Net.recv_upto(br.a, mut pump_buf, 16_384)
-                match na_r {
-                    .Ok(na) => {
-                        if na == 0 {
-                            br_alive = false
-                        } else if !send_bytes_quiet(br.b, pump_buf.view_of()) {
-                            br_alive = false
-                        } else {
-                            moved += na
-                        }
-                    }
-                    .Err(err) => {
-                        if !(err.kind is .WouldBlock) { br_alive = false }
-                    }
-                }
+                let (alive_a, moved_a) = pump_bridge_dir(mut br.a, mut br.b, mut pump_buf, mut ws_tmp)
+                let moved = moved_a
+                let br_alive = alive_a
                 if br_alive {
-                    pump_buf.clear()
-                    let nb_r = try std.sys.Net.recv_upto(br.b, mut pump_buf, 16_384)
-                    match nb_r {
-                        .Ok(nb) => {
-                            if nb == 0 {
-                                br_alive = false
-                            } else if !send_bytes_quiet(br.a, pump_buf.view_of()) {
-                                br_alive = false
-                            } else {
-                                moved += nb
-                            }
-                        }
-                        .Err(err) => {
-                            if !(err.kind is .WouldBlock) { br_alive = false }
-                        }
-                    }
+                    let (alive_b, moved_b) = pump_bridge_dir(mut br.b, mut br.a, mut pump_buf, mut ws_tmp)
+                    br_alive = alive_b
+                    moved += moved_b
                 }
                 let new_bytes = br.bytes + moved
                 let new_io = if moved > 0 { now_ns } else { br.last_io_ns }
@@ -726,8 +1196,8 @@ pub fn serve_rendezvous(
                 if br_alive {
                     bridges.push(ActiveBridge { a: move br.a, b: move br.b, last_io_ns: new_io, bytes: new_bytes })
                 } else {
-                    std.sys.Net.close_quiet(move br.a)
-                    std.sys.Net.close_quiet(move br.b)
+                    br.a.close()
+                    br.b.close()
                     let _log: bool = try {
                         std.sys.Stdio.write_out(std.bytes.of_str("[blooddesk-server] Relay session finished ($new_bytes bytes bridged)\n").view_of())?
                         true
@@ -743,15 +1213,21 @@ pub fn serve_rendezvous(
         }
     }
 
+    for wp in move ws_upgrade_pending {
+        wp.abort()
+    }
     for pc in move ctrl_pending {
-        std.sys.Net.close_quiet(move pc.fd)
+        pc.close()
+    }
+    for st in move standbys {
+        st.peer.close()
     }
     for pr in move pending {
-        std.sys.Net.close_quiet(move pr.fd)
+        pr.peer.close()
     }
     for br in move bridges {
-        std.sys.Net.close_quiet(move br.a)
-        std.sys.Net.close_quiet(move br.b)
+        br.a.close()
+        br.b.close()
     }
 }
 
@@ -840,12 +1316,12 @@ pub fn relay_bridge(
     let banner = "[blooddesk] Relay tunnel ready for $id_fmt via $server_addr -> http://127.0.0.1:$local_port/ (or: blooddesk view 127.0.0.1:$local_port)\n"
     std.sys.Stdio.write_out(std.bytes.of_str(banner).view_of())?
 
-    let tok_pl = std.bytes.Bytes.with_capacity(8)
-    tok_pl.push_u64_le(target_device_id.to_u64())
     let tmp = std.bytes.Bytes.with_capacity(24)
     let pump_buf = std.bytes.Bytes.with_capacity(16_384)
+    let ws_tmp = std.bytes.Bytes.with_capacity(0)
     let pending: Vec<PendingBridge> = []
     let bridges: Vec<ActiveBridge> = []
+    let next_client_id: u32 = 1
 
     while true {
         let progressed = false
@@ -861,17 +1337,52 @@ pub fn relay_bridge(
                         std.sys.Net.close_quiet(move lfd)
                         continue
                     }
+                    // Step 1: request a one-time CSPRNG relay ticket via RelayBind (never raw device_id!).
+                    let ticket_opt: Option<u64> = .None
+                    let bind_r = try std.sys.Net.connect(relay_sa, .Some(std.os.Timespec { sec: RELAY_CONNECT_TIMEOUT_SEC, nsec: RELAY_CONNECT_TIMEOUT_NSEC }))
+                    match move bind_r {
+                        .Ok(bfd) => {
+                            let bind_pl = std.bytes.Bytes.with_capacity(8)
+                            bind_pl.push_u32_le(target_device_id)
+                            bind_pl.push_u32_le(next_client_id)
+                            next_client_id = next_client_id + 1
+                            if send_relay_auth(bfd, relay_key) && send_bdk_quiet(bfd, .RelayBind, 0, 1, bind_pl.view_of()) {
+                                let brx = std.bytes.Bytes.with_capacity(32)
+                                let brep: Option<Option<blooddesk.proto.FrameHeader>> = try recv_bdk_packet(bfd, mut brx)
+                                if brep is .Some(.Some(bhdr)) && bhdr.kind is .RelayReady && brx.len() >= 8 {
+                                    let tok_r = try blooddesk.proto.read_u64_le(brx.view_of(), 0)
+                                    if tok_r is .Ok(t) && t != 0 {
+                                        ticket_opt = .Some(t)
+                                    }
+                                }
+                            }
+                            std.sys.Net.close_quiet(move bfd)
+                        }
+                        .Err(_) => {}
+                    }
+                    let ticket = match ticket_opt {
+                        .Some(t) => t
+                        .None => {
+                            std.sys.Net.close_quiet(move lfd)
+                            continue
+                        }
+                    }
+                    // Step 2: bind data socket using the issued CSPRNG ticket.
                     let r_res = try std.sys.Net.connect(relay_sa, .Some(std.os.Timespec { sec: RELAY_CONNECT_TIMEOUT_SEC, nsec: RELAY_CONNECT_TIMEOUT_NSEC }))
                     match move r_res {
                         .Ok(rfd) => {
+                            let tok_pl = std.bytes.Bytes.with_capacity(8)
+                            tok_pl.push_u64_le(ticket)
                             let ok = send_relay_auth(rfd, relay_key)
-                                && send_bdk_quiet(rfd, .RelayReady, 0, 1, tok_pl.view_of())
+                                && send_bdk_quiet(rfd, .RelayReady, 0, 2, tok_pl.view_of())
                                 && set_nb(rfd, true)
                                 && set_nb(lfd, true)
                             if ok {
                                 pending.push(PendingBridge {
                                     local_fd: move lfd
                                     relay_fd: move rfd
+                                    target_id: target_device_id
+                                    stage: 0
                                     hdr: std.bytes.Bytes.with_capacity(24)
                                     deadline_ns: now_ns + 5_000_000_000
                                 })
@@ -916,7 +1427,7 @@ pub fn relay_bridge(
                     std.sys.Net.close_quiet(move pb.relay_fd)
                 } else if pb.hdr.len() == 24 {
                     if is_relay_data_ack(pb.hdr.view_of()) && bridges.len() < MAX_RELAY_BRIDGES {
-                        bridges.push(ActiveBridge { a: move pb.local_fd, b: move pb.relay_fd, last_io_ns: now_ns, bytes: 0 })
+                        bridges.push(ActiveBridge { a: BridgePeer.raw(move pb.local_fd), b: BridgePeer.raw(move pb.relay_fd), last_io_ns: now_ns, bytes: 0 })
                     } else {
                         std.sys.Net.close_quiet(move pb.local_fd)
                         std.sys.Net.close_quiet(move pb.relay_fd)
@@ -931,29 +1442,13 @@ pub fn relay_bridge(
             let old_b = move bridges
             bridges = []
             for br in move old_b {
-                let br_alive = true
-                let moved: u64 = 0
-                pump_buf.clear()
-                match try std.sys.Net.recv_upto(br.a, mut pump_buf, 16_384) {
-                    .Ok(na) => {
-                        if na == 0 || !send_bytes_quiet(br.b, pump_buf.view_of()) { br_alive = false }
-                        else { moved += na }
-                    }
-                    .Err(err) => {
-                        if !(err.kind is .WouldBlock) { br_alive = false }
-                    }
-                }
+                let (alive_a, moved_a) = pump_bridge_dir(mut br.a, mut br.b, mut pump_buf, mut ws_tmp)
+                let br_alive = alive_a
+                let moved = moved_a
                 if br_alive {
-                    pump_buf.clear()
-                    match try std.sys.Net.recv_upto(br.b, mut pump_buf, 16_384) {
-                        .Ok(nb) => {
-                            if nb == 0 || !send_bytes_quiet(br.a, pump_buf.view_of()) { br_alive = false }
-                            else { moved += nb }
-                        }
-                        .Err(err) => {
-                            if !(err.kind is .WouldBlock) { br_alive = false }
-                        }
-                    }
+                    let (alive_b, moved_b) = pump_bridge_dir(mut br.b, mut br.a, mut pump_buf, mut ws_tmp)
+                    br_alive = alive_b
+                    moved += moved_b
                 }
                 let new_io = if moved > 0 { now_ns } else { br.last_io_ns }
                 if moved > 0 {
@@ -964,8 +1459,8 @@ pub fn relay_bridge(
                 if br_alive {
                     bridges.push(ActiveBridge { a: move br.a, b: move br.b, last_io_ns: new_io, bytes: br.bytes + moved })
                 } else {
-                    std.sys.Net.close_quiet(move br.a)
-                    std.sys.Net.close_quiet(move br.b)
+                    br.a.close()
+                    br.b.close()
                 }
             }
         }
@@ -979,17 +1474,99 @@ pub fn relay_bridge(
         std.sys.Net.close_quiet(move pb.relay_fd)
     }
     for br in move bridges {
-        std.sys.Net.close_quiet(move br.a)
-        std.sys.Net.close_quiet(move br.b)
+        br.a.close()
+        br.b.close()
     }
     0
 }
 
-/// Global cross-connection brute-force guard (survives TCP reconnects!).
+/// Bounded per-IP brute-force guard (max 256 IP keys; LRU/expired eviction).
+/// Locking out one attacking IP never locks out the legitimate owner on another IP.
+priv const MAX_AUTH_GUARD_IPS: u64 = 256
+
 @derive(Copy)
-priv struct AuthGuard {
+priv struct AuthGuardEntry {
+    pub ip: u32
     pub fail_count: u32
     pub lockout_until_ns: u64
+    pub last_seen_ns: u64
+}
+
+pub struct AuthGuardTable {
+    priv entries: Vec<AuthGuardEntry>
+}
+
+pub fn AuthGuardTable.new() -> AuthGuardTable {
+    AuthGuardTable { entries: [] }
+}
+
+pub fn AuthGuardTable.is_locked(t: AuthGuardTable, ip: u32, now_ns: u64) -> bool {
+    for i in 0..t.entries.len() {
+        let e = t.entries[i]
+        if e.ip == ip {
+            return e.lockout_until_ns > 0 && now_ns < e.lockout_until_ns
+        }
+    }
+    false
+}
+
+pub fn AuthGuardTable.record_failure(mut t: AuthGuardTable, ip: u32, now_ns: u64) -> bool {
+    for i in 0..t.entries.len() {
+        if t.entries[i].ip == ip {
+            t.entries[i].fail_count += 1
+            t.entries[i].last_seen_ns = now_ns
+            let fc = t.entries[i].fail_count
+            let locked = fc >= 3
+            if locked {
+                let mult: u64 = if fc >= 6 { 10 } else if fc >= 4 { 2 } else { 1 }
+                t.entries[i].lockout_until_ns = now_ns + (60_000_000_000 * mult)
+            }
+            return locked
+        }
+    }
+    // Evict expired lockouts first, then oldest seen entry if full.
+    if t.entries.len() >= MAX_AUTH_GUARD_IPS {
+        let kept: Vec<AuthGuardEntry> = []
+        for i in 0..t.entries.len() {
+            let e = t.entries[i]
+            let expired = e.lockout_until_ns > 0 && now_ns >= e.lockout_until_ns
+            if !expired { kept.push(e) }
+        }
+        t.entries = move kept
+    }
+    if t.entries.len() >= MAX_AUTH_GUARD_IPS {
+        let oldest_i: u64 = 0
+        let oldest_ts = t.entries[0].last_seen_ns
+        for i in 1..t.entries.len() {
+            if t.entries[i].last_seen_ns < oldest_ts {
+                oldest_ts = t.entries[i].last_seen_ns
+                oldest_i = i
+            }
+        }
+        let last = t.entries.len() - 1
+        t.entries[oldest_i] = t.entries[last]
+        let _ = t.entries.pop() catch { std.NotFound => AuthGuardEntry { ip: 0, fail_count: 0, lockout_until_ns: 0, last_seen_ns: 0 } }
+    }
+    t.entries.push(AuthGuardEntry {
+        ip
+        fail_count: 1
+        lockout_until_ns: 0
+        last_seen_ns: now_ns
+    })
+    false
+}
+
+pub fn AuthGuardTable.record_success(mut t: AuthGuardTable, ip: u32) {
+    let i: u64 = 0
+    while i < t.entries.len() {
+        if t.entries[i].ip == ip {
+            let last = t.entries.len() - 1
+            t.entries[i] = t.entries[last]
+            let _ = t.entries.pop() catch { std.NotFound => AuthGuardEntry { ip: 0, fail_count: 0, lockout_until_ns: 0, last_seen_ns: 0 } }
+            return
+        }
+        i += 1
+    }
 }
 
 /// Configuration for `run_host` (replaces boolean flags and adjacent string parameters).
@@ -1001,6 +1578,7 @@ pub struct HostConfig {
     pub device_id: u32
     pub device_id_label: str
     pub pubkey_hex: str
+    pub identity: blooddesk.crypto.PeerIdentity
     pub public_host: str
     pub relay_addr: str
     pub relay_key: str
@@ -1042,6 +1620,7 @@ priv struct RelayKeepalive {
     pub idx: u64
     pub device_id: u32
     pub pubkey_hex: str
+    pub identity: blooddesk.crypto.PeerIdentity
     pub relay_key: str
     pub next_reg_ns: u64
     pub backoff_ns: u64
@@ -1055,7 +1634,7 @@ priv fn tick_relay_keepalive(
 ) needs { std.sys.Net, std.sys.Clock } {
     if ka.addrs.len() == 0 || now_ns < ka.next_reg_ns { return }
     let rsa = ka.addrs[ka.idx % ka.addrs.len()]
-    if register_with_relay(rsa, ka.device_id, lan_host, port, ka.pubkey_hex, ka.relay_key) {
+    if register_with_relay(rsa, ka.device_id, lan_host, port, ka.pubkey_hex, ka.identity, ka.relay_key) {
         ka.backoff_ns = RELAY_BACKOFF_MIN_NS
         ka.next_reg_ns = now_ns + RELAY_REREG_INTERVAL_NS
     } else {
@@ -1065,17 +1644,21 @@ priv fn tick_relay_keepalive(
 }
 
 priv struct PreauthInfo {
-    pub want_e2ee: bool
     pub host_sk: [u8; 32]
+    pub host_pk: [u8; 32]
     pub host_nonce: [u8; 32]
     pub cli_pk: [u8; 32]
     pub matched_proof: [u8; 32]
+    pub peer_ip: u32
 }
 
 priv struct TakeoverCandidate {
     pub conn: blooddesk.lan_tls.Conn
+    pub peer_ip: u32
     pub nonce: [u8; 32]
     pub host_sk: [u8; 32]
+    pub host_pk: [u8; 32]
+    pub is_spectator: bool
     pub buf: Vec<u8>
     pub off: u64
     pub deadline_ns: u64
@@ -1087,18 +1670,8 @@ priv fn TakeoverCandidate.close(move tc: TakeoverCandidate) needs { std.sys.Net,
 
 priv enum TakeoverStep {
     Keep { tc: TakeoverCandidate }
-    Handoff { conn: blooddesk.lan_tls.Conn, pa: PreauthInfo }
+    Handoff { conn: blooddesk.lan_tls.Conn, pa: PreauthInfo, is_spectator: bool }
     Closed
-}
-
-priv fn record_auth_failure(mut guard: AuthGuard, now_ns: u64) -> bool {
-    guard.fail_count += 1
-    let locked = guard.fail_count >= 3
-    if locked {
-        let mult: u64 = if guard.fail_count >= 6 { 10 } else if guard.fail_count >= 4 { 2 } else { 1 }
-        guard.lockout_until_ns = now_ns + (30_000_000_000 * mult)
-    }
-    locked
 }
 
 priv fn generate_http_token() -> Option<str> needs { std.sys.Random } {
@@ -1111,7 +1684,7 @@ priv fn step_takeover_candidate(
     move tc: TakeoverCandidate,
     pin: str,
     pass_hash_hex: str,
-    mut guard: AuthGuard,
+    mut guard: AuthGuardTable,
     mut rx_chunk: std.bytes.Bytes,
     mut bdk_frame: std.bytes.Bytes,
     mut ws_out: std.bytes.Bytes,
@@ -1153,23 +1726,29 @@ priv fn step_takeover_candidate(
                 if tfr.opcode == blooddesk.web.OP_BINARY {
                     let tf = try blooddesk.proto.decode_frame_view(tfr.payload.view_of())
                     if tf is .Ok((thdr, tpl)) && thdr.kind is .AuthProof {
-                        if guard.lockout_until_ns > 0 && now_tc < guard.lockout_until_ns {
+                        if guard.is_locked(tc.peer_ip, now_tc) {
                             let _ = send_ws_bdk_checked(mut tc.conn, .AuthReject, 0, 2, std.bytes.of_str("locked").view_of(), mut bdk_frame, mut ws_out)
                             tc.conn.close()
                             return .Closed
                         }
-                        let (t_ok, t_e2ee, t_cpk, t_mp) = verify_auth_proof(thdr.flags, tpl, tc.nonce, pin, pass_hash_hex)
+                        let (t_ok, upgrade_req, t_cpk, t_mp) = verify_auth_proof(thdr.flags, tpl, tc.nonce, tc.host_pk, pin, pass_hash_hex)
                         if t_ok {
                             let pa = PreauthInfo {
-                                want_e2ee: t_e2ee
                                 host_sk: tc.host_sk
+                                host_pk: tc.host_pk
                                 host_nonce: tc.nonce
                                 cli_pk: t_cpk
                                 matched_proof: t_mp
+                                peer_ip: tc.peer_ip
                             }
-                            return .Handoff { conn: move tc.conn, pa: move pa }
+                            return .Handoff { conn: move tc.conn, pa: move pa, is_spectator: tc.is_spectator }
                         }
-                        let locked = record_auth_failure(mut guard, now_tc)
+                        if upgrade_req {
+                            let _ = send_ws_bdk_checked(mut tc.conn, .AuthReject, 0, 2, std.bytes.of_str("upgrade_required").view_of(), mut bdk_frame, mut ws_out)
+                            tc.conn.close()
+                            return .Closed
+                        }
+                        let locked = guard.record_failure(tc.peer_ip, now_tc)
                         let rmsg = if locked { "locked" } else { "invalid" }
                         let _ = send_ws_bdk_checked(mut tc.conn, .AuthReject, 0, 2, std.bytes.of_str(rmsg).view_of(), mut bdk_frame, mut ws_out)
                         tc.conn.close()
@@ -1193,14 +1772,16 @@ priv fn try_start_takeover(
     req_text: str,
     hctx: HostRuntimeCtx,
     pass_salt: str,
-    guard: AuthGuard,
+    guard: AuthGuardTable,
+    is_spectator: bool,
     mut bdk_frame: std.bytes.Bytes,
     mut ws_out: std.bytes.Bytes,
-) -> Option<TakeoverCandidate> needs { std.sys.Net, std.sys.Clock, std.sys.Random, blooddesk.platform.DeskPlatform } {
+) -> Option<TakeoverCandidate> needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.os.Libc, blooddesk.platform.DeskPlatform } {
     match blooddesk.web.find_http_header(req_text, "sec-websocket-key") {
         .Some(ws_key) => {
             let now_to = std.perf.now_ns()
-            if guard.lockout_until_ns > 0 && now_to < guard.lockout_until_ns {
+            let peer_ip = std.os.peer_addr(hconn.fd) catch { std.os.Errno { .. } => 0 }
+            if guard.is_locked(peer_ip, now_to) {
                 let upg_l = blooddesk.web.build_ws_upgrade_response(ws_key)
                 if hconn.send_all(std.bytes.of_str(upg_l).view_of()) {
                     let _ = send_ws_bdk_checked(mut hconn, .AuthReject, 0, 1, std.bytes.of_str("locked").view_of(), mut bdk_frame, mut ws_out)
@@ -1233,11 +1814,14 @@ priv fn try_start_takeover(
                 let _ = set_nb(hconn.fd, true)
                 return .Some(TakeoverCandidate {
                     conn: move hconn
+                    peer_ip
                     nonce: tc_nonce
                     host_sk: tc_sk
+                    host_pk: tc_pk
+                    is_spectator
                     buf: []
                     off: 0
-                    deadline_ns: now_to + 5_000_000_000
+                    deadline_ns: now_to + PREAUTH_DEADLINE_NS
                 })
             }
             hconn.close()
@@ -1257,6 +1841,7 @@ pub fn run_host(cfg: HostConfig) needs {
     std.sys.Clock,
     std.sys.Stdio,
     std.sys.Random,
+    std.os.Libc,
     blooddesk.platform.DeskPlatform,
 } fails {
     std.sys.IoError,
@@ -1321,7 +1906,11 @@ pub fn run_host(cfg: HostConfig) needs {
     let has_wan = !clean_pub.is_empty()
 
     let san_ips = collect_local_ipv4s()
-    let tls_srv = blooddesk.lan_tls.create_lan_tls_server_multi(san_ips)
+    let tls_srv_fp = blooddesk.lan_tls.create_lan_tls_server_multi_fp(san_ips)
+    let (tls_srv, tls_fp): (Option<tls.TlsServer>, str) = match move tls_srv_fp {
+        .Some((s, fp)) => (.Some(move s), fp)
+        .None => (.None, "")
+    }
     defer {
         match move tls_srv {
             .Some(s) => tls.TlsServer.close(move s)
@@ -1419,6 +2008,9 @@ pub fn run_host(cfg: HostConfig) needs {
         if !unatt_line.is_empty() { out.push_str(unatt_line) }
         if has_tls {
             blooddesk.term.push_kv(mut out, ansi, "Web Viewer  : ", "https://$lan_text:$port (TLS 1.3) · http://$lan_text:$port", blooddesk.term.C_LIVE)
+            if !tls_fp.is_empty() {
+                blooddesk.term.push_kv(mut out, ansi, "TLS SHA-256 : ", tls_fp, blooddesk.term.C_MUTED)
+            }
         } else {
             blooddesk.term.push_kv(mut out, ansi, "Web Viewer  : ", "http://$lan_text:$port", blooddesk.term.C_LIVE)
         }
@@ -1439,7 +2031,16 @@ pub fn run_host(cfg: HostConfig) needs {
     let not_found = blooddesk.web.build_http_response("404 Not Found", "text/plain", "Not Found")
 
     let forbidden = blooddesk.web.build_http_response("403 Forbidden", "text/plain", "Forbidden Origin")
-    let guard = AuthGuard { fail_count: 0, lockout_until_ns: 0 }
+    let guard = AuthGuardTable.new()
+    let host_pass_salt = blooddesk.crypto.extract_password_salt(unattended_hash)
+    let host_pass_hash = blooddesk.crypto.extract_password_hash(unattended_hash)
+    let preauth_ws: Vec<TakeoverCandidate> = []
+    defer {
+        for pw in move preauth_ws { pw.close() }
+    }
+    let preauth_rx = std.bytes.Bytes.with_capacity(4096)
+    let preauth_bdk = std.bytes.Bytes.with_capacity(256)
+    let preauth_ws_out = std.bytes.Bytes.with_capacity(256)
 
     let hctx = HostRuntimeCtx {
         pin: pin.clone()
@@ -1478,6 +2079,7 @@ pub fn run_host(cfg: HostConfig) needs {
         idx: 0
         device_id
         pubkey_hex: pubkey_hex.clone()
+        identity: cfg.identity
         relay_key: relay_key.clone()
         next_reg_ns: 0
         backoff_ns: RELAY_BACKOFF_MIN_NS
@@ -1521,7 +2123,7 @@ pub fn run_host(cfg: HostConfig) needs {
                     if last_relay_arm_ns == 0 || (now_ns > last_relay_arm_ns && (now_ns - last_relay_arm_ns) >= relay_ka.backoff_ns) {
                         last_relay_arm_ns = now_ns
                         let rsa = relay_ka.addrs[relay_ka.idx % relay_ka.addrs.len()]
-                        let reg_ok = register_with_relay(rsa, relay_ka.device_id, lan_text, port, relay_ka.pubkey_hex, relay_ka.relay_key)
+                        let reg_ok = register_with_relay(rsa, relay_ka.device_id, lan_text, port, relay_ka.pubkey_hex, relay_ka.identity, relay_ka.relay_key)
                         if !reg_ok {
                             relay_ka.backoff_ns = next_relay_backoff(relay_ka.backoff_ns)
                             if relay_ka.addrs.len() > 1 {
@@ -1529,7 +2131,7 @@ pub fn run_host(cfg: HostConfig) needs {
                             }
                             .None
                         } else {
-                            let armed = arm_relay_standby(rsa, relay_ka.device_id, relay_ka.relay_key)
+                            let armed = arm_relay_standby(rsa, relay_ka.device_id, lan_text, port, relay_ka.pubkey_hex, relay_ka.identity, relay_ka.relay_key)
                             if armed is .None {
                                 relay_ka.backoff_ns = next_relay_backoff(relay_ka.backoff_ns)
                                 if relay_ka.addrs.len() > 1 {
@@ -1650,46 +2252,72 @@ pub fn run_host(cfg: HostConfig) needs {
                         if is_valid_ws_upgrade(req_text) {
                             if !ws_origin_allowed(req_text) {
                                 let _ = client.send_all(std.bytes.of_str(forbidden).view_of())
+                                client.close()
+                            } else if preauth_ws.len() >= 4 {
+                                let r503 = blooddesk.web.build_http_response("503 Service Unavailable", "text/plain", "Too many pending handshakes")
+                                let _ = client.send_all(std.bytes.of_str(r503).view_of())
+                                client.close()
                             } else {
-                                match blooddesk.web.find_http_header(req_text, "sec-websocket-key") {
-                                    .Some(ws_key) => {
-                                        let upgrade = blooddesk.web.build_ws_upgrade_response(ws_key)
-                                        if client.send_all(std.bytes.of_str(upgrade).view_of()) {
-                                            let cur_preauth: Option<PreauthInfo> = .None
-                                            let keep_sess = true
-                                            while keep_sess {
-                                                let next_ho = serve_ws_session(mut client, listener, mut tls_srv, hctx, sz.width, sz.height, mut guard, mut relay_ka, move cur_preauth)
-                                                let _ = set_nb(listener, true)
-                                                match move next_ho {
-                                                    .Some((next_conn, next_pa)) => {
-                                                        client.close()
-                                                        client = move next_conn
-                                                        cur_preauth = .Some(move next_pa)
-                                                    }
-                                                    .None => {
-                                                        cur_preauth = .None
-                                                        keep_sess = false
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                    .None => {
-                                        let _ = client.send_all(std.bytes.of_str(not_found).view_of())
-                                    }
+                                match try_start_takeover(move client, raw_req.view_of(), req_text, hctx, host_pass_salt, guard, false, mut preauth_bdk, mut preauth_ws_out) {
+                                    .Some(tc) => { preauth_ws.push(move tc) }
+                                    .None => {}
                                 }
                             }
                         } else if req_text.starts_with("POST /api/upload") || req_text.starts_with("GET /api/download") || req_text.starts_with("GET /api/files") || req_text.starts_with("GET /api/status") {
                             handle_bloodhttp_request(mut client, raw_req.view_of(), req_text, hctx, false)
+                            client.close()
                         } else if req_text.starts_with("GET /manifest.webmanifest") {
                             let _ = client.send_all(std.bytes.of_str(manifest_page).view_of())
+                            client.close()
                         } else if req_text.starts_with("GET / ") || req_text.starts_with("GET /?") || req_text.starts_with("GET /index.html") {
                             let _ = client.send_all(std.bytes.of_str(http_page).view_of())
+                            client.close()
                         } else if req_text.starts_with("HEAD / ") || req_text.starts_with("HEAD /?") {
                             let head_ok = "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: 0\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\nContent-Security-Policy: default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' data:; connect-src 'self' ws: wss:; frame-ancestors 'none'\r\nConnection: close\r\n\r\n"
                             let _ = client.send_all(std.bytes.of_str(head_ok).view_of())
+                            client.close()
                         } else {
                             let _ = client.send_all(std.bytes.of_str(not_found).view_of())
+                            client.close()
+                        }
+                    }
+                }
+            }
+        }
+
+        // 4. Advance up to 4 concurrent unauthenticated /ws handshakes non-blockingly (anti-DoS!).
+        if preauth_ws.len() > 0 {
+            let old_pw = move preauth_ws
+            preauth_ws = []
+            let started_session = false
+            for tc in move old_pw {
+                if started_session {
+                    preauth_ws.push(move tc)
+                    continue
+                }
+                match step_takeover_candidate(move tc, pin, host_pass_hash, mut guard, mut preauth_rx, mut preauth_bdk, mut preauth_ws_out) {
+                    .Keep { tc: keep_tc } => { preauth_ws.push(move keep_tc) }
+                    .Closed => { progressed = true }
+                    .Handoff { conn: authed_conn, pa: authed_pa, .. } => {
+                        progressed = true
+                        started_session = true
+                        let client = move authed_conn
+                        let cur_preauth: Option<PreauthInfo> = .Some(move authed_pa)
+                        let keep_sess = true
+                        while keep_sess {
+                            let next_ho = serve_ws_session(mut client, listener, mut tls_srv, hctx, sz.width, sz.height, mut guard, mut relay_ka, move cur_preauth)
+                            let _ = set_nb(listener, true)
+                            match move next_ho {
+                                .Some((next_conn, next_pa)) => {
+                                    client.close()
+                                    client = move next_conn
+                                    cur_preauth = .Some(move next_pa)
+                                }
+                                .None => {
+                                    cur_preauth = .None
+                                    keep_sess = false
+                                }
+                            }
                         }
                         client.close()
                     }
@@ -1698,10 +2326,33 @@ pub fn run_host(cfg: HostConfig) needs {
         }
 
         if !progressed {
-            let sleep_ns: i64 = if pending_http.len() > 0 { 2_000_000 } else { 10_000_000 }
+            let sleep_ns: i64 = if pending_http.len() > 0 || preauth_ws.len() > 0 { 2_000_000 } else { 10_000_000 }
             std.sys.Clock.sleep(std.time.Duration { ns: sleep_ns })
         }
     }
+}
+
+priv fn encode_signed_reg_payload(
+    mut out: std.bytes.Bytes,
+    device_id: u32,
+    lan_host: str,
+    port: u16,
+    pubkey_hex: str,
+    identity: blooddesk.crypto.PeerIdentity,
+) -> bool needs { std.sys.Clock } {
+    let ts_ns = std.sys.Clock.now()
+    let sign_msg = std.bytes.Bytes.with_capacity(96 + lan_host.len())
+    if (try blooddesk.proto.build_peer_reg_sign_msg(mut sign_msg, device_id, port, lan_host, identity.pubkey, ts_ns)) is .Err(_) {
+        return false
+    }
+    let sig = identity.sign(sign_msg.view_of())
+    out.clear()
+    (try blooddesk.proto.encode_signed_peer_reg(mut out, blooddesk.proto.PeerRegistration {
+        device_id
+        port
+        host: lan_host.clone()
+        pubkey_hex: pubkey_hex.clone()
+    }, ts_ns, sig)) is .Ok(_)
 }
 
 priv fn register_with_relay(
@@ -1710,6 +2361,7 @@ priv fn register_with_relay(
     lan_host: str,
     port: u16,
     pubkey_hex: str,
+    identity: blooddesk.crypto.PeerIdentity,
     relay_key: str,
 ) -> bool needs { std.sys.Net, std.sys.Clock } {
     let fd_r = try std.sys.Net.connect(relay_sa, .Some(std.os.Timespec { sec: RELAY_CONNECT_TIMEOUT_SEC, nsec: RELAY_CONNECT_TIMEOUT_NSEC }))
@@ -1719,13 +2371,8 @@ priv fn register_with_relay(
                 std.sys.Net.close_quiet(move fd)
                 return false
             }
-            let reg_pl = std.bytes.Bytes.with_capacity(96)
-            if (try blooddesk.proto.encode_peer_reg(mut reg_pl, blooddesk.proto.PeerRegistration {
-                device_id
-                port
-                host: lan_host.clone()
-                pubkey_hex: pubkey_hex.clone()
-            })) is .Err(_) {
+            let reg_pl = std.bytes.Bytes.with_capacity(224)
+            if !encode_signed_reg_payload(mut reg_pl, device_id, lan_host, port, pubkey_hex, identity) {
                 std.sys.Net.close_quiet(move fd)
                 return false
             }
@@ -1771,6 +2418,10 @@ priv fn register_with_relay(
 priv fn arm_relay_standby(
     relay_sa: std.sys.SocketAddr,
     device_id: u32,
+    lan_host: str,
+    port: u16,
+    pubkey_hex: str,
+    identity: blooddesk.crypto.PeerIdentity,
     relay_key: str,
 ) -> Option<std.os.Fd> needs { std.sys.Net, std.sys.Clock } {
     let fd_r = try std.sys.Net.connect(relay_sa, .Some(std.os.Timespec { sec: RELAY_CONNECT_TIMEOUT_SEC, nsec: RELAY_CONNECT_TIMEOUT_NSEC }))
@@ -1780,14 +2431,50 @@ priv fn arm_relay_standby(
                 std.sys.Net.close_quiet(move fd)
                 return .None
             }
-            let tok_pl = std.bytes.Bytes.with_capacity(8)
-            tok_pl.push_u64_le(device_id.to_u64())
-            if !send_bdk_quiet(fd, .RelayReady, 0, 1, tok_pl.view_of()) {
+            // flags == 1 registers this socket as an Ed25519-authenticated host standby (never raw device_id!).
+            let reg_pl = std.bytes.Bytes.with_capacity(224)
+            if !encode_signed_reg_payload(mut reg_pl, device_id, lan_host, port, pubkey_hex, identity) {
+                std.sys.Net.close_quiet(move fd)
+                return .None
+            }
+            if !send_bdk_quiet(fd, .RendezvousRegister, 1, 1, reg_pl.view_of()) {
                 std.sys.Net.close_quiet(move fd)
                 return .None
             }
             let nb_ok = try { std.sys.Net.set_nonblocking(fd, true)?; true } catch { std.sys.IoError { .. } => false }
             if !nb_ok {
+                std.sys.Net.close_quiet(move fd)
+                return .None
+            }
+            // Consume the 24-byte HelloAck (16B header + 8B body) so relay_rx only sees the later RelayData header.
+            let ack_rx = std.bytes.Bytes.with_capacity(24)
+            let tmp = std.bytes.Bytes.with_capacity(24)
+            let got_ack = false
+            for _i in 0..50 {
+                let need = 24 - ack_rx.len()
+                tmp.clear()
+                match try std.sys.Net.recv_upto(fd, mut tmp, need) {
+                    .Ok(0) => { break }
+                    .Ok(_) => {
+                        ack_rx.push_bytes(tmp.view_of())
+                        if ack_rx.len() == 24 {
+                            let hr = try blooddesk.proto.decode_header(ack_rx.view_of()[0..16])
+                            if hr is .Ok(h) && h.kind is .HelloAck {
+                                got_ack = true
+                            }
+                            break
+                        }
+                    }
+                    .Err(err) => {
+                        if err.kind is .WouldBlock {
+                            std.sys.Clock.sleep(std.time.Duration { ns: 10_000_000 })
+                        } else {
+                            break
+                        }
+                    }
+                }
+            }
+            if !got_ack {
                 std.sys.Net.close_quiet(move fd)
                 return .None
             }
@@ -2638,41 +3325,205 @@ priv fn inject_input_packet(
     false
 }
 
+priv const MAX_SPECTATORS: u64 = 4
+priv const MAX_SPECTATOR_STALLS: u32 = 8
+
+priv struct Spectator {
+    pub conn: blooddesk.lan_tls.Conn
+    pub e2ee_ch: blooddesk.crypto.AesGcmChannel
+    pub ctrl_seq: u32
+    pub ws_buf: Vec<u8>
+    pub ws_off: u64
+    pub last_rx_ns: u64
+    pub stall_count: u32
+}
+
+priv fn Spectator.close(move sp: Spectator) needs { std.sys.Net, std.sys.Clock } {
+    blooddesk.lan_tls.Conn.close(move sp.conn)
+}
+
+priv fn send_spectator_pkt(
+    mut sp: Spectator,
+    aad: [u8],
+    kind: blooddesk.proto.PacketKind,
+    flags: u8,
+    seq: u32,
+    payload: [u8],
+    mut bdk_frame: std.bytes.Bytes,
+    mut enc_tmp: std.bytes.Bytes,
+    mut ws_out: std.bytes.Bytes,
+) -> bool needs { std.sys.Net, std.sys.Clock } {
+    bdk_frame.clear()
+    if (try blooddesk.proto.encode_frame_into(mut bdk_frame, kind, flags, seq, payload)) is .Err(_) {
+        return false
+    }
+    enc_tmp.clear()
+    let sr = try sp.e2ee_ch.seal(aad, bdk_frame.view_of(), mut enc_tmp)
+    match sr {
+        .Ok(aead_seq) => {
+            send_ws_bdk_checked(mut sp.conn, .EncryptedFrame, blooddesk.proto.FLAG_ENCRYPTED, aead_seq.to_u32(), enc_tmp.view_of(), mut bdk_frame, mut ws_out)
+        }
+        .Err(_) => false
+    }
+}
+
+priv fn broadcast_spectators(
+    move spectators: Vec<Spectator>,
+    aad: [u8],
+    kind: blooddesk.proto.PacketKind,
+    flags: u8,
+    seq: u32,
+    payload: [u8],
+    mut bdk_frame: std.bytes.Bytes,
+    mut enc_tmp: std.bytes.Bytes,
+    mut ws_out: std.bytes.Bytes,
+) -> Vec<Spectator> needs { std.sys.Net, std.sys.Clock } {
+    if spectators.len() == 0 { return move spectators }
+    let out: Vec<Spectator> = []
+    for sp in move spectators {
+        let ok = send_spectator_pkt(mut sp, aad, kind, flags, seq, payload, mut bdk_frame, mut enc_tmp, mut ws_out)
+        if ok {
+            sp.stall_count = 0
+            out.push(move sp)
+        } else {
+            sp.stall_count += 1
+            if sp.stall_count >= MAX_SPECTATOR_STALLS {
+                sp.close()
+            } else {
+                out.push(move sp)
+            }
+        }
+    }
+    move out
+}
+
+priv fn poll_spectators(
+    move spectators: Vec<Spectator>,
+    aad: [u8],
+    now_ns: u64,
+    mut rx_chunk: std.bytes.Bytes,
+    mut dec_tmp: std.bytes.Bytes,
+    mut bdk_frame: std.bytes.Bytes,
+    mut enc_tmp: std.bytes.Bytes,
+    mut ws_out: std.bytes.Bytes,
+) -> (Vec<Spectator>, bool) needs { std.sys.Net, std.sys.Clock } {
+    if spectators.len() == 0 { return (move spectators, false) }
+    let out: Vec<Spectator> = []
+    let want_key = false
+    for sp in move spectators {
+        let sp_alive = true
+        if now_ns > sp.last_rx_ns && (now_ns - sp.last_rx_ns) > 15_000_000_000 {
+            sp.close()
+            continue
+        }
+        rx_chunk.clear()
+        match try sp.conn.recv_upto(mut rx_chunk, 4096) {
+            .Ok(0) => { sp_alive = false }
+            .Ok(_) => {
+                let buffered = sp.ws_buf.len() - sp.ws_off
+                if rx_chunk.len() > MAX_AUTH_WS_BUF || buffered > MAX_AUTH_WS_BUF - rx_chunk.len() {
+                    sp_alive = false
+                } else {
+                    sp.ws_buf.push_bytes(rx_chunk.view_of())
+                }
+            }
+            .Err(err) => {
+                if !(err.kind is .WouldBlock) { sp_alive = false }
+            }
+        }
+        while sp_alive && sp.ws_buf.len() >= sp.ws_off + 2 {
+            let parsed = try blooddesk.web.ws_decode_frame(sp.ws_buf.view_of()[sp.ws_off..sp.ws_buf.len()], 65_536)
+            match move parsed {
+                .Ok(fr) => {
+                    sp.last_rx_ns = now_ns
+                    sp.ws_off += fr.consumed
+                    if fr.opcode == blooddesk.web.OP_CLOSE {
+                        sp_alive = false
+                        break
+                    } else if fr.opcode == blooddesk.web.OP_PING {
+                        ws_out.clear()
+                        blooddesk.web.ws_encode_server_frame(mut ws_out, blooddesk.web.OP_PONG, fr.payload.view_of())
+                        if !sp.conn.send_all(ws_out.view_of()) { sp_alive = false; break }
+                    } else if fr.opcode == blooddesk.web.OP_BINARY {
+                        if (try blooddesk.proto.decode_frame_view(fr.payload.view_of())) is .Ok((ohdr, opl)) {
+                            if ohdr.kind is .EncryptedFrame {
+                                dec_tmp.clear()
+                                if (try sp.e2ee_ch.open(ohdr.seq.to_u64(), aad, opl, mut dec_tmp)) is .Ok(_) {
+                                    if (try blooddesk.proto.decode_frame_view(dec_tmp.view_of())) is .Ok((ihdr, ipl)) {
+                                        if ihdr.kind is .Ping {
+                                            if !send_spectator_pkt(mut sp, aad, .Pong, 0, sp.ctrl_seq, ipl, mut bdk_frame, mut enc_tmp, mut ws_out) {
+                                                sp_alive = false
+                                                break
+                                            }
+                                            sp.ctrl_seq += 1
+                                        } else if ihdr.kind is .KeyReq {
+                                            want_key = true
+                                        }
+                                        // Spectators are strictly ViewOnly: ignore all input, clipboard, file, shell, quality, monitor packets!
+                                    }
+                                } else {
+                                    sp_alive = false
+                                    break
+                                }
+                            }
+                        }
+                    }
+                }
+                .Err(blooddesk.web.WebError.Truncated) => { break }
+                .Err(_) => { sp_alive = false; break }
+            }
+        }
+        if sp.ws_off >= sp.ws_buf.len() {
+            sp.ws_buf.clear()
+            sp.ws_off = 0
+        } else if sp.ws_off > 32_768 {
+            let rest = sp.ws_buf.slice(sp.ws_off, sp.ws_buf.len())
+            sp.ws_buf = move rest
+            sp.ws_off = 0
+        }
+        if sp_alive {
+            out.push(move sp)
+        } else {
+            sp.close()
+        }
+    }
+    (move out, want_key)
+}
+
+/// Verifies a v4 bound AuthProof (`flags == 2`, 96 bytes `[cli_pk(32)][pin_proof(32)][pass_proof(32)]`).
+/// Returns `(authed, upgrade_required, cli_pk, matched_proof)`. Legacy `flags == 1` is strictly rejected.
 priv fn verify_auth_proof(
     flags: u8,
     pl: [u8],
     host_nonce: [u8; 32],
+    host_pk: [u8; 32],
     pin: str,
     pass_hash_hex: str,
 ) -> (bool, bool, [u8; 32], [u8; 32]) {
-    let expected_pin_proof = blooddesk.crypto.compute_auth_challenge_proof(host_nonce, std.bytes.of_str(pin).view_of())
+    let cli_pk: [u8; 32] = [0; 32]
+    let matched_proof: [u8; 32] = [0; 32]
+    if flags != 2 || pl.len != 96 {
+        let upgrade_req = flags == 1 && pl.len == 64
+        return (false, upgrade_req, cli_pk, matched_proof)
+    }
+    for k in 0..32 { cli_pk[k] = pl[k] }
+    let expected_pin_proof = blooddesk.crypto.compute_auth_challenge_proof_v4(2, host_nonce, host_pk, cli_pk, std.bytes.of_str(pin).view_of())
     let expected_pass_proof = if !pass_hash_hex.is_empty() {
-        blooddesk.crypto.compute_auth_challenge_proof(host_nonce, std.bytes.of_str(pass_hash_hex).view_of())
+        blooddesk.crypto.compute_auth_challenge_proof_v4(2, host_nonce, host_pk, cli_pk, std.bytes.of_str(pass_hash_hex).view_of())
     } else {
         [0u8; 32]
     }
-    let want_e2ee = flags == 2 && pl.len == 96
-    let want_cr = flags == 1 && pl.len == 64
+    let pin_ok = blooddesk.crypto.ct_eq_bytes(pl[32..64], expected_pin_proof)
+    let pass_ok = !pass_hash_hex.is_empty() && blooddesk.crypto.ct_eq_bytes(pl[64..96], expected_pass_proof)
     let authed = false
-    let cli_pk: [u8; 32] = [0; 32]
-    let matched_proof: [u8; 32] = [0; 32]
-    if want_e2ee {
-        for k in 0..32 { cli_pk[k] = pl[k] }
-        let pin_ok = blooddesk.crypto.ct_eq_bytes(pl[32..64], expected_pin_proof)
-        let pass_ok = !pass_hash_hex.is_empty() && blooddesk.crypto.ct_eq_bytes(pl[64..96], expected_pass_proof)
-        if pin_ok {
-            authed = true
-            for k in 0..32 { matched_proof[k] = expected_pin_proof[k] }
-        } else if pass_ok {
-            authed = true
-            for k in 0..32 { matched_proof[k] = expected_pass_proof[k] }
-        }
-    } else if want_cr {
-        let pin_ok = blooddesk.crypto.ct_eq_bytes(pl[0..32], expected_pin_proof)
-        let pass_ok = !pass_hash_hex.is_empty() && blooddesk.crypto.ct_eq_bytes(pl[32..64], expected_pass_proof)
-        authed = pin_ok || pass_ok
+    if pin_ok {
+        authed = true
+        for k in 0..32 { matched_proof[k] = expected_pin_proof[k] }
+    } else if pass_ok {
+        authed = true
+        for k in 0..32 { matched_proof[k] = expected_pass_proof[k] }
     }
-    (authed, want_e2ee, cli_pk, matched_proof)
+    (authed, false, cli_pk, matched_proof)
 }
 
 priv fn serve_ws_session(
@@ -2682,7 +3533,7 @@ priv fn serve_ws_session(
     hctx: HostRuntimeCtx,
     init_w: u32,
     init_h: u32,
-    mut guard: AuthGuard,
+    mut guard: AuthGuardTable,
     mut relay_ka: RelayKeepalive,
     move preauth: Option<PreauthInfo>,
 ) -> Option<(blooddesk.lan_tls.Conn, PreauthInfo)> needs {
@@ -2690,6 +3541,7 @@ priv fn serve_ws_session(
     std.sys.Clock,
     std.sys.Stdio,
     std.sys.Random,
+    std.os.Libc,
     blooddesk.platform.DeskPlatform,
 } {
     let pin = hctx.pin
@@ -2752,6 +3604,13 @@ priv fn serve_ws_session(
             .None => {}
         }
     }
+    let spectators: Vec<Spectator> = []
+    defer {
+        for sp in move spectators {
+            sp.close()
+        }
+    }
+    let client_ip = std.os.peer_addr(client.fd) catch { std.os.Errno { .. } => 0 }
     let active_dl: Option<ActiveDownload> = .None
     defer {
         match move active_dl {
@@ -2789,6 +3648,7 @@ priv fn serve_ws_session(
     let pass_hash_hex = blooddesk.crypto.extract_password_hash(unattended_hash)
     let host_nonce: [u8; 32] = [0; 32]
     let host_sk: [u8; 32] = [0; 32]
+    let host_pk: [u8; 32] = [0; 32]
 
     let sess = blooddesk.session.SessionState.new()
     sess = sess.step(.ClientHello) ?? sess
@@ -2830,10 +3690,13 @@ priv fn serve_ws_session(
         .Some(pa) => {
             host_nonce = pa.host_nonce
             host_sk = pa.host_sk
+            host_pk = pa.host_pk
+            client_ip = pa.peer_ip
             let next_sess = match try sess.step(.SubmitValidAuth { full_control: !hctx.view_only }) {
                 .Ok(ns) => ns
                 .Err(_) => return .None
             }
+            guard.record_success(client_ip)
             let new_tok = match generate_http_token() {
                 .Some(t) => t
                 .None => {
@@ -2843,31 +3706,24 @@ priv fn serve_ws_session(
             }
             sess_hctx.http_token = new_tok.clone()
             let e2ee_flag: u8 = 0
-            if pa.want_e2ee {
-                let ss_r = try std.crypto.x25519_shared(host_sk, pa.cli_pk)
-                if ss_r is .Ok(shared) {
-                    let ks_r = try blooddesk.crypto.derive_e2ee_v2_keys(shared, host_nonce, pa.matched_proof)
-                    if ks_r is .Ok(ks) {
-                        let ch_r = try blooddesk.crypto.AesGcmChannel.from_keys(ks, true)
-                        if ch_r is .Ok(ch) {
-                            e2ee_flag = 1
-                            if !send_ws_bdk_checked(mut client, .AuthOk, e2ee_flag, ctrl_seq, std.bytes.of_str(sess_hctx.http_token).view_of(), mut bdk_frame, mut ws_out) {
-                                return .None
-                            }
-                            ctrl_seq += 1
-                            e2ee_ch = .Some(move ch)
+            let ss_r = try std.crypto.x25519_shared(host_sk, pa.cli_pk)
+            if ss_r is .Ok(shared) {
+                let ks_r = try blooddesk.crypto.derive_e2ee_v2_keys_v4(shared, host_nonce, pa.matched_proof, host_pk, pa.cli_pk)
+                if ks_r is .Ok(ks) {
+                    let ch_r = try blooddesk.crypto.AesGcmChannel.from_keys(ks, true)
+                    if ch_r is .Ok(ch) {
+                        e2ee_flag = 1
+                        if !send_ws_bdk_checked(mut client, .AuthOk, e2ee_flag, ctrl_seq, std.bytes.of_str(sess_hctx.http_token).view_of(), mut bdk_frame, mut ws_out) {
+                            return .None
                         }
+                        ctrl_seq += 1
+                        e2ee_ch = .Some(move ch)
                     }
                 }
-                if e2ee_flag == 0 {
-                    let _ = send_ws_bdk_checked(mut client, .AuthReject, 0, ctrl_seq, std.bytes.of_str("invalid").view_of(), mut bdk_frame, mut ws_out)
-                    return .None
-                }
-            } else {
-                if !send_ws_bdk_checked(mut client, .AuthOk, 0, ctrl_seq, std.bytes.of_str(sess_hctx.http_token).view_of(), mut bdk_frame, mut ws_out) {
-                    return .None
-                }
-                ctrl_seq += 1
+            }
+            if e2ee_flag == 0 {
+                let _ = send_ws_bdk_checked(mut client, .AuthReject, 0, ctrl_seq, std.bytes.of_str("invalid").view_of(), mut bdk_frame, mut ws_out)
+                return .None
             }
             sess = next_sess
             if quality != 0 && !h264_active {
@@ -2878,34 +3734,40 @@ priv fn serve_ws_session(
                 return .None
             }
             ctrl_seq += 1
-            if e2ee_flag == 1 {
-                let uport = blooddesk.platform.DeskPlatform.udp_open(0)
-                if uport > 0 && uport <= 65_535 {
-                    let trnd = std.sys.Random.bytes(4) catch { std.os.Errno { .. } => [] }
-                    if trnd.len() == 4 {
-                        udp_token = trnd[0].to_u32() | (trnd[1].to_u32() << 8) | (trnd[2].to_u32() << 16) | (trnd[3].to_u32() << 24)
-                        if udp_token == 0 { udp_token = 0x51a7b3d1 }
-                        let uinfo = std.bytes.Bytes.with_capacity(6)
-                        uinfo.push_u16_le(uport.to_u16())
-                        uinfo.push_u32_le(udp_token)
-                        if !send_ws_session_pkt(mut client, mut e2ee_ch, e2ee_aad.view_of(), .UdpInfo, 0, ctrl_seq, uinfo.view_of(), mut bdk_frame, mut enc_tmp, mut ws_out) {
-                            return .None
-                        }
-                        ctrl_seq += 1
+            let uport = blooddesk.platform.DeskPlatform.udp_open(0)
+            if uport > 0 && uport <= 65_535 {
+                let trnd = std.sys.Random.bytes(4) catch { std.os.Errno { .. } => [] }
+                if trnd.len() == 4 {
+                    udp_token = trnd[0].to_u32() | (trnd[1].to_u32() << 8) | (trnd[2].to_u32() << 16) | (trnd[3].to_u32() << 24)
+                    if udp_token == 0 { udp_token = 0x51a7b3d1 }
+                    let uinfo = std.bytes.Bytes.with_capacity(6)
+                    uinfo.push_u16_le(uport.to_u16())
+                    uinfo.push_u32_le(udp_token)
+                    if !send_ws_session_pkt(mut client, mut e2ee_ch, e2ee_aad.view_of(), .UdpInfo, 0, ctrl_seq, uinfo.view_of(), mut bdk_frame, mut enc_tmp, mut ws_out) {
+                        return .None
                     }
+                    ctrl_seq += 1
                 }
             }
+            let auth_mode_ho = format_auth_mode(AuthModeFlags {
+                view_only: hctx.view_only
+                allow_kbd: allow_keyboard
+                allow_clip: allow_clipboard
+                allow_files
+                allow_shell
+                allow_takeover
+            })
             let _tlog: bool = try {
-                std.sys.Stdio.write_out(std.bytes.of_str("[blooddesk] Viewer took over session (h264=$h264_active, e2ee=${e2ee_flag == 1}, tls=${client.is_tls})\n").view_of())?
+                std.sys.Stdio.write_out(std.bytes.of_str("[blooddesk] Viewer connected ($auth_mode_ho, h264=$h264_active, e2ee=true, tls=${client.is_tls})\n").view_of())?
                 true
             } catch {
                 std.sys.IoError { .. } => false
             }
         }
         .None => {
-            // Global lockout check survives TCP reconnects (blocks PIN brute force!).
+            // Per-IP lockout check survives TCP reconnects (blocks PIN brute force!).
             let now_start = std.perf.now_ns()
-            if guard.lockout_until_ns > 0 && now_start < guard.lockout_until_ns {
+            if guard.is_locked(client_ip, now_start) {
                 let _ = send_ws_bdk_checked(mut client, .AuthReject, 0, ctrl_seq, std.bytes.of_str("locked").view_of(), mut bdk_frame, mut ws_out)
                 return .None
             }
@@ -2918,7 +3780,7 @@ priv fn serve_ws_session(
                 host_nonce[i] = rnd[i]
                 host_sk[i] = rnd[32 + i]
             }
-            let host_pk = std.crypto.x25519_public(host_sk)
+            host_pk = std.crypto.x25519_public(host_sk)
             let salt_b = std.bytes.of_str(pass_salt)
             let chal = std.bytes.Bytes.with_capacity(65 + salt_b.len())
             chal.push_bytes(host_nonce)
@@ -2943,6 +3805,7 @@ priv fn serve_ws_session(
 
     // Auto-clipboard watcher & throttled BloodHTTP accept timers
     let last_clip_seq: u32 = blooddesk.platform.DeskPlatform.clipboard_seq()
+    let last_clip_png_hash: [u8; 32] = [0; 32]
     let last_clip_poll_ns: u64 = std.perf.now_ns()
     let last_http_poll_ns: u64 = last_clip_poll_ns
 
@@ -3011,7 +3874,7 @@ priv fn serve_ws_session(
         if !alive { break }
         if ws_buf.len() >= ws_off + 2 {
             while ws_buf.len() >= ws_off + 2 {
-                let max_frame_len: u64 = if sess.can_receive_frames() { blooddesk.platform.CLIPBOARD_MAX_BYTES + 4096 } else { MAX_PREAUTH_WS_BUF }
+                let max_frame_len: u64 = if sess.can_receive_frames() { blooddesk.proto.MAX_CLIPBOARD_IMAGE_BYTES + 4096 } else { MAX_PREAUTH_WS_BUF }
                 let parsed = try blooddesk.web.ws_decode_frame(ws_buf.view_of()[ws_off..ws_buf.len()], max_frame_len)
                 match move parsed {
                     .Ok(frame) => {
@@ -3076,12 +3939,17 @@ priv fn serve_ws_session(
                                             break
                                         }
                                         let now_auth = std.perf.now_ns()
-                                        if guard.lockout_until_ns > 0 && now_auth < guard.lockout_until_ns {
+                                        if guard.is_locked(client_ip, now_auth) {
                                             let _ = send_ws_bdk_checked(mut client, .AuthReject, 0, ctrl_seq, std.bytes.of_str("locked").view_of(), mut bdk_frame, mut ws_out)
                                             alive = false
                                             break
                                         }
-                                        let (authed, want_e2ee, cli_pk, matched_proof) = verify_auth_proof(inner_hdr.flags, pl, host_nonce, pin, pass_hash_hex)
+                                        let (authed, upgrade_req, cli_pk, matched_proof) = verify_auth_proof(inner_hdr.flags, pl, host_nonce, host_pk, pin, pass_hash_hex)
+                                        if upgrade_req {
+                                            let _ = send_ws_bdk_checked(mut client, .AuthReject, 0, ctrl_seq, std.bytes.of_str("upgrade_required").view_of(), mut bdk_frame, mut ws_out)
+                                            alive = false
+                                            break
+                                        }
 
                                         if authed {
                                             if hctx.ask_approval {
@@ -3126,8 +3994,7 @@ priv fn serve_ws_session(
                                                     break
                                                 }
                                             }
-                                            guard.fail_count = 0
-                                            guard.lockout_until_ns = 0
+                                            guard.record_success(client_ip)
                                             min_rtt_us = 0
                                             ewma_ack_us = 0
                                             min_rtt_ms = 0
@@ -3143,35 +4010,27 @@ priv fn serve_ws_session(
                                             }
                                             sess_hctx.http_token = new_tok.clone()
                                             let e2ee_flag: u8 = 0
-                                            if want_e2ee {
-                                                let ss_r = try std.crypto.x25519_shared(host_sk, cli_pk)
-                                                if ss_r is .Ok(shared) {
-                                                    let ks_r = try blooddesk.crypto.derive_e2ee_v2_keys(shared, host_nonce, matched_proof)
-                                                    if ks_r is .Ok(ks) {
-                                                        let ch_r = try blooddesk.crypto.AesGcmChannel.from_keys(ks, true)
-                                                        if ch_r is .Ok(ch) {
-                                                            // Send AuthOk(flags=1, payload=http_token) BEFORE turning on encryption so client activates E2EE in lockstep!
-                                                            e2ee_flag = 1
-                                                            if !send_ws_bdk_checked(mut client, .AuthOk, e2ee_flag, ctrl_seq, std.bytes.of_str(sess_hctx.http_token).view_of(), mut bdk_frame, mut ws_out) {
-                                                                alive = false
-                                                                break
-                                                            }
-                                                            ctrl_seq += 1
-                                                            e2ee_ch = .Some(move ch)
+                                            let ss_r = try std.crypto.x25519_shared(host_sk, cli_pk)
+                                            if ss_r is .Ok(shared) {
+                                                let ks_r = try blooddesk.crypto.derive_e2ee_v2_keys_v4(shared, host_nonce, matched_proof, host_pk, cli_pk)
+                                                if ks_r is .Ok(ks) {
+                                                    let ch_r = try blooddesk.crypto.AesGcmChannel.from_keys(ks, true)
+                                                    if ch_r is .Ok(ch) {
+                                                        // Send AuthOk(flags=1, payload=http_token) BEFORE turning on encryption so client activates E2EE in lockstep!
+                                                        e2ee_flag = 1
+                                                        if !send_ws_bdk_checked(mut client, .AuthOk, e2ee_flag, ctrl_seq, std.bytes.of_str(sess_hctx.http_token).view_of(), mut bdk_frame, mut ws_out) {
+                                                            alive = false
+                                                            break
                                                         }
+                                                        ctrl_seq += 1
+                                                        e2ee_ch = .Some(move ch)
                                                     }
                                                 }
-                                                if e2ee_flag == 0 {
-                                                    let _ = send_ws_bdk_checked(mut client, .AuthReject, 0, ctrl_seq, std.bytes.of_str("invalid").view_of(), mut bdk_frame, mut ws_out)
-                                                    alive = false
-                                                    break
-                                                }
-                                            } else {
-                                                if !send_ws_bdk_checked(mut client, .AuthOk, 0, ctrl_seq, std.bytes.of_str(sess_hctx.http_token).view_of(), mut bdk_frame, mut ws_out) {
-                                                    alive = false
-                                                    break
-                                                }
-                                                ctrl_seq += 1
+                                            }
+                                            if e2ee_flag == 0 {
+                                                let _ = send_ws_bdk_checked(mut client, .AuthReject, 0, ctrl_seq, std.bytes.of_str("invalid").view_of(), mut bdk_frame, mut ws_out)
+                                                alive = false
+                                                break
                                             }
                                             sess = next_sess
                                             if quality != 0 && !h264_active {
@@ -3212,7 +4071,14 @@ priv fn serve_ws_session(
                                             h264_since_key = 0
                                             force_keyframe_opt(mut enc_opt)
                                             force_keyframe_opt(mut enc_half_opt)
-                                            let auth_mode = format_auth_mode(hctx.view_only, allow_keyboard, allow_clipboard, allow_files, allow_shell, allow_takeover)
+                                            let auth_mode = format_auth_mode(AuthModeFlags {
+                                                view_only: hctx.view_only
+                                                allow_kbd: allow_keyboard
+                                                allow_clip: allow_clipboard
+                                                allow_files
+                                                allow_shell
+                                                allow_takeover
+                                            })
                                             let _logged: bool = try {
                                                 std.sys.Stdio.write_out(std.bytes.of_str("[blooddesk] Viewer authenticated ($auth_mode, h264=$h264_active, e2ee=${e2ee_flag == 1}, tls=${client.is_tls})\n").view_of())?
                                                 true
@@ -3227,7 +4093,7 @@ priv fn serve_ws_session(
                                                 }
                                                 .Err(_) => true
                                             }
-                                            let guard_locked = record_auth_failure(mut guard, std.perf.now_ns())
+                                            let guard_locked = guard.record_failure(client_ip, std.perf.now_ns())
                                             let locked = guard_locked || sess_locked
                                             let reject_msg = if locked {
                                                 std.bytes.of_str("locked")
@@ -3305,6 +4171,19 @@ priv fn serve_ws_session(
                                                 .Err(_) => {
                                                     std.sys.Stdio.eprintln("[blooddesk] ignored invalid UTF-8 clipboard payload (${pl.len} bytes)")
                                                 }
+                                            }
+                                        }
+                                    }
+                                    .ClipboardImage => {
+                                        if sess.can_inject_input()
+                                            && allow_clipboard
+                                            && pl.len >= 8
+                                            && pl.len <= blooddesk.proto.MAX_CLIPBOARD_IMAGE_BYTES
+                                            && blooddesk.proto.is_valid_png_magic(pl)
+                                        {
+                                            if blooddesk.platform.DeskPlatform.clipboard_set_png(pl) {
+                                                last_clip_seq = blooddesk.platform.DeskPlatform.clipboard_seq()
+                                                last_clip_png_hash = std.crypto.sha256(pl)
                                             }
                                         }
                                     }
@@ -3397,6 +4276,7 @@ priv fn serve_ws_session(
                                                 break
                                             }
                                             ctrl_seq += 1
+                                            spectators = broadcast_spectators(move spectators, e2ee_aad.view_of(), .MonitorInfo, 0, ctrl_seq, minfo2, mut bdk_frame, mut enc_tmp, mut ws_out)
                                         }
                                     }
                                     .SetAudio => {
@@ -3565,7 +4445,17 @@ priv fn serve_ws_session(
                                             let _ = blooddesk.platform.DeskPlatform.shell_write(pl)
                                         }
                                     }
-                                    .ShellResize => {}
+                                    .ShellResize => {
+                                        if sess.can_inject_input() && allow_shell && shell_open && pl.len >= 4 {
+                                            let cr = try blooddesk.proto.read_u16_le(pl, 0)
+                                            let rr = try blooddesk.proto.read_u16_le(pl, 2)
+                                            if cr is .Ok(raw_c) && rr is .Ok(raw_r) {
+                                                let cols: u16 = if raw_c < 20 { 20 } else if raw_c > 500 { 500 } else { raw_c }
+                                                let rows: u16 = if raw_r < 5 { 5 } else if raw_r > 200 { 200 } else { raw_r }
+                                                let _ = blooddesk.platform.DeskPlatform.shell_resize(cols, rows)
+                                            }
+                                        }
+                                    }
                                     .ShellClose => {
                                         if shell_open {
                                             blooddesk.platform.DeskPlatform.shell_close()
@@ -3697,15 +4587,30 @@ priv fn serve_ws_session(
                             if allow_takeover && is_home_get {
                                 let _ = hconn.send_all(std.bytes.of_str(sess_hctx.http_page).view_of())
                                 hconn.close()
-                            } else if allow_takeover && is_valid_ws_upgrade(req_text) && ws_origin_allowed(req_text) {
-                                takeover = match move takeover {
-                                    .Some(existing_tc) => {
-                                        handle_bloodhttp_request(mut hconn, raw_req.view_of(), req_text, sess_hctx, true)
-                                        hconn.close()
-                                        .Some(move existing_tc)
-                                    }
-                                    .None => {
-                                        try_start_takeover(move hconn, raw_req.view_of(), req_text, sess_hctx, pass_salt, guard, mut bdk_frame, mut ws_out)
+                            } else if is_valid_ws_upgrade(req_text) && ws_origin_allowed(req_text) {
+                                let line_end_q = req_text.find("\r\n") catch { std.NotFound => req_text.len() }
+                                let req_line_q = req_text[0..line_end_q]
+                                let wants_view = extract_query_param(req_line_q, "view") == "1"
+                                let wants_takeover = extract_query_param(req_line_q, "takeover") == "1"
+                                let admit_spectator = wants_view || (!wants_takeover && spectators.len() < MAX_SPECTATORS)
+                                let can_accept = if admit_spectator {
+                                    spectators.len() < MAX_SPECTATORS
+                                } else {
+                                    allow_takeover
+                                }
+                                if !can_accept {
+                                    handle_bloodhttp_request(mut hconn, raw_req.view_of(), req_text, sess_hctx, true)
+                                    hconn.close()
+                                } else {
+                                    takeover = match move takeover {
+                                        .Some(existing_tc) => {
+                                            handle_bloodhttp_request(mut hconn, raw_req.view_of(), req_text, sess_hctx, true)
+                                            hconn.close()
+                                            .Some(move existing_tc)
+                                        }
+                                        .None => {
+                                            try_start_takeover(move hconn, raw_req.view_of(), req_text, sess_hctx, pass_salt, guard, admit_spectator, mut bdk_frame, mut ws_out)
+                                        }
                                     }
                                 }
                             } else if req_text.starts_with("POST /api/upload") {
@@ -3742,13 +4647,79 @@ priv fn serve_ws_session(
                 }
             }
 
-            // 1a-2. Step an in-flight authenticated takeover candidate without disturbing the active viewer.
+            // 1a-2. Step an in-flight authenticated takeover or spectator candidate without disturbing the active viewer.
             match move takeover {
                 .Some(tc) => {
                     match step_takeover_candidate(move tc, pin, pass_hash_hex, mut guard, mut rx_chunk, mut bdk_frame, mut ws_out) {
                         .Keep { tc: keep_tc } => { takeover = .Some(move keep_tc) }
                         .Closed => { takeover = .None }
-                        .Handoff { conn: new_conn, pa: new_pa } => {
+                        .Handoff { conn: new_conn, pa: new_pa, is_spectator } => {
+                            if is_spectator {
+                                if spectators.len() < MAX_SPECTATORS {
+                                    let ss_sp = try std.crypto.x25519_shared(new_pa.host_sk, new_pa.cli_pk)
+                                    let ch_opt: Option<blooddesk.crypto.AesGcmChannel> = match ss_sp {
+                                        .Ok(shared_sp) => {
+                                            let ks_sp = try blooddesk.crypto.derive_e2ee_v2_keys_v4(shared_sp, new_pa.host_nonce, new_pa.matched_proof, new_pa.host_pk, new_pa.cli_pk)
+                                            match ks_sp {
+                                                .Ok(ks_v) => {
+                                                    let ch_sp = try blooddesk.crypto.AesGcmChannel.from_keys(ks_v, true)
+                                                    match move ch_sp {
+                                                        .Ok(ch_v) => .Some(move ch_v)
+                                                        .Err(_) => .None
+                                                    }
+                                                }
+                                                .Err(_) => .None
+                                            }
+                                        }
+                                        .Err(_) => .None
+                                    }
+                                    match move ch_opt {
+                                        .Some(ch_v) => {
+                                            // Spectators receive empty HTTP token (no BloodHTTP upload/download privilege).
+                                            if send_ws_bdk_checked(mut new_conn, .AuthOk, 1, 2, [], mut bdk_frame, mut ws_out) {
+                                                guard.record_success(new_pa.peer_ip)
+                                                let sp = Spectator {
+                                                    conn: move new_conn
+                                                    e2ee_ch: move ch_v
+                                                    ctrl_seq: 1
+                                                    ws_buf: []
+                                                    ws_off: 0
+                                                    last_rx_ns: std.perf.now_ns()
+                                                    stall_count: 0
+                                                }
+                                                let minfo_sp: [u8; 2] = [mon_count, active_mon]
+                                                if send_spectator_pkt(mut sp, e2ee_aad.view_of(), .MonitorInfo, 0, sp.ctrl_seq, minfo_sp, mut bdk_frame, mut enc_tmp, mut ws_out) {
+                                                    sp.ctrl_seq += 1
+                                                    spectators.push(move sp)
+                                                    force_h264_key = true
+                                                    h264_since_key = 0
+                                                    force_keyframe_opt(mut enc_opt)
+                                                    force_keyframe_opt(mut enc_half_opt)
+                                                    let _slog: bool = try {
+                                                        std.sys.Stdio.write_out(std.bytes.of_str("[blooddesk] View-only spectator joined (${spectators.len()}/$MAX_SPECTATORS)\n").view_of())?
+                                                        true
+                                                    } catch {
+                                                        std.sys.IoError { .. } => false
+                                                    }
+                                                } else {
+                                                    sp.close()
+                                                }
+                                            } else {
+                                                let _ = send_ws_bdk_checked(mut new_conn, .AuthReject, 0, 2, std.bytes.of_str("invalid").view_of(), mut bdk_frame, mut ws_out)
+                                                new_conn.close()
+                                            }
+                                        }
+                                        .None => {
+                                            let _ = send_ws_bdk_checked(mut new_conn, .AuthReject, 0, 2, std.bytes.of_str("invalid").view_of(), mut bdk_frame, mut ws_out)
+                                            new_conn.close()
+                                        }
+                                    }
+                                } else {
+                                    let _ = send_ws_bdk_checked(mut new_conn, .AuthReject, 0, 2, std.bytes.of_str("busy").view_of(), mut bdk_frame, mut ws_out)
+                                    new_conn.close()
+                                }
+                                takeover = .None
+                            } else {
                             let to_ask_deadline_ns = std.perf.now_ns() + 45_000_000_000
                             let answer = if hctx.ask_approval {
                                 blooddesk.platform.DeskPlatform.ask_approval("BloodDesk takeover viewer")
@@ -3781,8 +4752,7 @@ priv fn serve_ws_session(
                                 new_conn.close()
                                 takeover = .None
                             } else {
-                            guard.fail_count = 0
-                            guard.lockout_until_ns = 0
+                            guard.record_success(new_pa.peer_ip)
                             sess_hctx.http_token = ""
                             let _ = send_ws_session_pkt(mut client, mut e2ee_ch, e2ee_aad.view_of(), .AuthReject, 0, ctrl_seq, std.bytes.of_str("taken_over").view_of(), mut bdk_frame, mut enc_tmp, mut ws_out)
                             ctrl_seq += 1
@@ -3800,6 +4770,7 @@ priv fn serve_ws_session(
                             alive = false
                             takeover = .None
                             break
+                            }
                             }
                         }
                     }
@@ -3922,8 +4893,8 @@ priv fn serve_ws_session(
                                     let queue_ms: u64 = if ewma_ack_us > min_rtt_us { (ewma_ack_us - min_rtt_us) / 1_000 } else { 0 }
                                     if h264_active && now_ack >= last_br_adapt_ns + 250_000_000 {
                                         last_br_adapt_ns = now_ack
-                                        let min_br: u32 = if quality == 2 { 1_000_000 } else { 2_000_000 }
-                                        let max_br: u32 = if quality == 2 { 6_000_000 } else { 8_000_000 }
+                                        let min_br: u32 = if quality == 2 { 1_000_000 } else { 2_500_000 }
+                                        let max_br: u32 = if quality == 2 { 8_000_000 } else { 12_000_000 }
                                         h264_bitrate = adapt_h264_bitrate_with_loss(h264_bitrate, queue_ms, udp_loss_permille, min_br, max_br)
                                     }
                                 }
@@ -3984,7 +4955,14 @@ priv fn serve_ws_session(
             tick_relay_keepalive(mut relay_ka, lan_ip_str, hctx.port, now_loop)
         }
 
-        // Automatic PC -> Client clipboard sync (every 500ms, skips password-manager entries & disabled in --view-only / --no-clipboard!).
+        // Poll view-only spectators non-blockingly (Ping/Pong, KeyReq, disconnect/idle cleanup).
+        if alive && spectators.len() > 0 {
+            let (next_sp, sp_want_key) = poll_spectators(move spectators, e2ee_aad.view_of(), now_loop, mut rx_chunk, mut dec_tmp, mut bdk_frame, mut enc_tmp, mut ws_out)
+            spectators = move next_sp
+            if sp_want_key { force_h264_key = true }
+        }
+
+        // Automatic PC -> Client clipboard sync (text or PNG image, every 500ms, lazy PNG alloc only when text is empty).
         if alive && sess.can_inject_input() && allow_clipboard && now_loop >= last_clip_poll_ns && (now_loop - last_clip_poll_ns) >= 500_000_000 {
             last_clip_poll_ns = now_loop
             let cseq = blooddesk.platform.DeskPlatform.clipboard_seq()
@@ -3995,7 +4973,33 @@ priv fn serve_ws_session(
                     if !send_clipboard_checked(mut client, mut e2ee_ch, e2ee_aad.view_of(), host_clip, ctrl_seq, mut bdk_frame, mut enc_tmp, mut ws_out) {
                         alive = false
                     }
+                    if spectators.len() > 0 {
+                        let cb_sp = std.bytes.of_str(host_clip)
+                        let take_sp = if cb_sp.len() > blooddesk.platform.CLIPBOARD_MAX_BYTES {
+                            blooddesk.platform.trim_utf8_boundary(cb_sp.view_of()[0..blooddesk.platform.CLIPBOARD_MAX_BYTES])
+                        } else {
+                            cb_sp.len()
+                        }
+                        spectators = broadcast_spectators(move spectators, e2ee_aad.view_of(), .Clipboard, 0, ctrl_seq, cb_sp.view_of()[0..take_sp], mut bdk_frame, mut enc_tmp, mut ws_out)
+                    }
                     ctrl_seq += 1
+                } else {
+                    let png_buf: Vec<u8> = []
+                    let pn = blooddesk.platform.DeskPlatform.clipboard_get_png(mut png_buf)
+                    if pn >= 8 && pn.to_u64() <= blooddesk.proto.MAX_CLIPBOARD_IMAGE_BYTES {
+                        let pv = png_buf.view_of()[0..pn.to_u64()]
+                        if blooddesk.proto.is_valid_png_magic(pv) {
+                            let phash = std.crypto.sha256(pv)
+                            if !blooddesk.crypto.ct_eq_bytes(phash, last_clip_png_hash) {
+                                last_clip_png_hash = phash
+                                if !send_ws_session_pkt(mut client, mut e2ee_ch, e2ee_aad.view_of(), .ClipboardImage, 0, ctrl_seq, pv, mut bdk_frame, mut enc_tmp, mut ws_out) {
+                                    alive = false
+                                }
+                                spectators = broadcast_spectators(move spectators, e2ee_aad.view_of(), .ClipboardImage, 0, ctrl_seq, pv, mut bdk_frame, mut enc_tmp, mut ws_out)
+                                ctrl_seq += 1
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -4013,8 +5017,8 @@ priv fn serve_ws_session(
         // Feed WebRTC TWCC packet-loss telemetry into H.264/HEVC bitrate adaptation at 4 Hz.
         if alive && rtc.ready && h264_active && now_loop >= last_br_adapt_ns + 250_000_000 {
             last_br_adapt_ns = now_loop
-            let min_br: u32 = if quality == 2 { 1_000_000 } else { 2_000_000 }
-            let max_br: u32 = if quality == 2 { 6_000_000 } else { 8_000_000 }
+            let min_br: u32 = if quality == 2 { 1_000_000 } else { 2_500_000 }
+            let max_br: u32 = if quality == 2 { 8_000_000 } else { 12_000_000 }
             h264_bitrate = adapt_h264_bitrate_with_loss(h264_bitrate, 0, rtc.twcc_loss_permille, min_br, max_br)
         }
 
@@ -4040,9 +5044,11 @@ priv fn serve_ws_session(
         if alive && sess.can_receive_frames() && audio_active {
             let an = blooddesk.platform.DeskPlatform.audio_read_adpcm(mut audio_buf)
             if an > 4 {
-                if !send_ws_session_pkt(mut client, mut e2ee_ch, e2ee_aad.view_of(), .AudioFrame, 0, ctrl_seq, audio_buf.view_of()[0..an.to_u64()], mut bdk_frame, mut enc_tmp, mut ws_out) {
+                let ap = audio_buf.view_of()[0..an.to_u64()]
+                if !send_ws_session_pkt(mut client, mut e2ee_ch, e2ee_aad.view_of(), .AudioFrame, 0, ctrl_seq, ap, mut bdk_frame, mut enc_tmp, mut ws_out) {
                     alive = false
                 }
+                spectators = broadcast_spectators(move spectators, e2ee_aad.view_of(), .AudioFrame, 0, ctrl_seq, ap, mut bdk_frame, mut enc_tmp, mut ws_out)
                 ctrl_seq += 1
             }
         }
@@ -4103,6 +5109,16 @@ priv fn serve_ws_session(
                     if rtc.ready {
                         rtc.send_h264_frame(jpeg_scratch.view_of()[0..nal_len], (hflags & 1) != 0)
                         sent_via_udp = true
+                        if spectators.len() > 0 {
+                            tile_payload.clear()
+                            tile_payload.push_u16_le(h264_w.to_u16())
+                            tile_payload.push_u16_le(h264_h.to_u16())
+                            tile_payload.push_byte(hflags & 0x7f)
+                            tile_payload.push_byte(0)
+                            tile_payload.push_u32_le(nal_len.to_u32())
+                            tile_payload.push_bytes(jpeg_scratch.view_of()[0..nal_len])
+                            spectators = broadcast_spectators(move spectators, e2ee_aad.view_of(), .H264Frame, hflags, vid_seq, tile_payload.view_of(), mut bdk_frame, mut enc_tmp, mut ws_out)
+                        }
                     } else {
                         tile_payload.clear()
                         tile_payload.push_u16_le(h264_w.to_u16())
@@ -4129,6 +5145,9 @@ priv fn serve_ws_session(
                                 mut udp_pad,
                                 mut udp_pkt,
                             )
+                        }
+                        if spectators.len() > 0 {
+                            spectators = broadcast_spectators(move spectators, e2ee_aad.view_of(), .H264Frame, hflags, vid_seq, tile_payload.view_of(), mut bdk_frame, mut enc_tmp, mut ws_out)
                         }
                     }
                     if !sent_via_udp {
@@ -4186,6 +5205,7 @@ priv fn serve_ws_session(
                             let vid_seq = sent_video_id + 1
                             let ok = send_ws_session_pkt(mut client, mut e2ee_ch, e2ee_aad.view_of(), kind, 0, vid_seq, tile_payload.view_of(), mut bdk_frame, mut enc_tmp, mut ws_out)
                             if !ok { alive = false }
+                            spectators = broadcast_spectators(move spectators, e2ee_aad.view_of(), kind, 0, vid_seq, tile_payload.view_of(), mut bdk_frame, mut enc_tmp, mut ws_out)
                             sent_video_id = vid_seq
                             let after_ns = std.perf.now_ns()
                             last_video_send_ns = after_ns
@@ -4233,6 +5253,7 @@ priv fn serve_ws_session(
                             let vid_seq = sent_video_id + 1
                             let ok = send_ws_session_pkt(mut client, mut e2ee_ch, e2ee_aad.view_of(), .JpegFrame, 0, vid_seq, tile_payload.view_of(), mut bdk_frame, mut enc_tmp, mut ws_out)
                             if !ok { alive = false }
+                            spectators = broadcast_spectators(move spectators, e2ee_aad.view_of(), .JpegFrame, 0, vid_seq, tile_payload.view_of(), mut bdk_frame, mut enc_tmp, mut ws_out)
                             sent_video_id = vid_seq
                             let after_ns = std.perf.now_ns()
                             last_video_send_ns = after_ns
@@ -4350,7 +5371,7 @@ pub fn adapt_h264_bitrate(cur_br: u32, queue_ms: u64, min_br: u32, max_br: u32) 
         let next = (cur_br * 3) / 4
         if next < min_br { min_br } else { next }
     } else if queue_ms < 20 {
-        let next = cur_br + 250_000
+        let next = cur_br + 500_000
         if next > max_br { max_br } else { next }
     } else {
         cur_br
@@ -4792,7 +5813,43 @@ priv fn resolve_shell_target(raw_target: str, pin_in: str) -> Option<(str, str)>
     .Some((addr, pin_in.clone()))
 }
 
-/// Minimal headless interactive remote shell client over plain WS (`/ws`) using BDK1 challenge-response auth.
+priv fn send_ws_client_session_pkt(
+    fd: std.os.Fd,
+    mut e2ee_ch: Option<blooddesk.crypto.AesGcmChannel>,
+    aad: [u8],
+    kind: blooddesk.proto.PacketKind,
+    flags: u8,
+    seq: u32,
+    payload: [u8],
+    mut bdk: std.bytes.Bytes,
+    mut enc_tmp: std.bytes.Bytes,
+    mut ws: std.bytes.Bytes,
+) -> bool needs { std.sys.Net, std.sys.Clock, std.sys.Random } {
+    match move e2ee_ch {
+        .Some(ch) => {
+            bdk.clear()
+            if (try blooddesk.proto.encode_frame_into(mut bdk, kind, flags, seq, payload)) is .Err(_) {
+                e2ee_ch = .Some(move ch)
+                return false
+            }
+            enc_tmp.clear()
+            let sr = try ch.seal(aad, bdk.view_of(), mut enc_tmp)
+            e2ee_ch = .Some(move ch)
+            match sr {
+                .Ok(aead_seq) => {
+                    send_ws_client_bdk(fd, .EncryptedFrame, blooddesk.proto.FLAG_ENCRYPTED, aead_seq.to_u32(), enc_tmp.view_of(), mut bdk, mut ws)
+                }
+                .Err(_) => false
+            }
+        }
+        .None => {
+            e2ee_ch = .None
+            send_ws_client_bdk(fd, kind, flags, seq, payload, mut bdk, mut ws)
+        }
+    }
+}
+
+/// Headless interactive remote shell client over WS (`/ws`) with mandatory E2EE v4 (`flags=2`, AES-256-GCM).
 pub fn run_shell_client(
     target: str,
     pin: str,
@@ -4811,7 +5868,7 @@ pub fn run_shell_client(
         }
     }
     if !is_loopback_host(addr_str) {
-        std.sys.Stdio.eprintln("[blooddesk] warning: connecting to non-loopback host '$addr_str' over plain ws:// — PIN proof and shell traffic are unencrypted on the network")
+        std.sys.Stdio.eprintln("[blooddesk] note: shell traffic is E2EE v4 (AES-256-GCM) over plain ws:// (host cert not verified without TLS)")
     }
     let sa = match resolve_socket_addr(addr_str) {
         .Some(s) => s
@@ -4888,7 +5945,19 @@ pub fn run_shell_client(
     }
 
     let bdk = std.bytes.Bytes.with_capacity(512)
+    let enc_tmp = std.bytes.Bytes.with_capacity(512)
+    let dec_tmp = std.bytes.Bytes.with_capacity(4096)
     let ws = std.bytes.Bytes.with_capacity(512)
+    let e2ee_aad = std.bytes.of_str("BDK2")
+    let e2ee_ch: Option<blooddesk.crypto.AesGcmChannel> = .None
+    let alt_ch: Option<blooddesk.crypto.AesGcmChannel> = .None
+    let cli_sk: [u8; 32] = [0; 32]
+    let cli_pk: [u8; 32] = [0; 32]
+    let host_pk: [u8; 32] = [0; 32]
+    let chal_nonce: [u8; 32] = [0; 32]
+    let pin_proof: [u8; 32] = [0; 32]
+    let pw_proof: [u8; 32] = [0; 32]
+    let has_pw_salt = false
     let ws_off: u64 = 0
     let authed = false
     let shell_ready = false
@@ -4896,7 +5965,7 @@ pub fn run_shell_client(
     let seq: u32 = 1
     let deadline_ns = std.perf.now_ns() + 60_000_000_000
 
-    // Phase 1: authenticate and open remote shell.
+    // Phase 1: E2EE v4 handshake (`flags=2`, X25519 + bound proof) and open remote shell.
     while !shell_ready && !closed && std.perf.now_ns() < deadline_ns {
         tmp.clear()
         match try std.sys.Net.recv_upto(fd, mut tmp, 4096) {
@@ -4925,29 +5994,104 @@ pub fn run_shell_client(
                     ws_off += fr.consumed
                     if fr.opcode == blooddesk.web.OP_CLOSE { closed = true; break }
                     if fr.opcode == blooddesk.web.OP_BINARY {
-                        if (try blooddesk.proto.decode_frame_view(fr.payload.view_of())) is .Ok((hdr, pl)) {
+                        if (try blooddesk.proto.decode_frame_view(fr.payload.view_of())) is .Ok((ohdr, opl)) {
+                            let pkt_ok = true
+                            let hdr = ohdr
+                            dec_tmp.clear()
+                            if ohdr.kind is .EncryptedFrame {
+                                match move e2ee_ch {
+                                    .Some(ch) => {
+                                        let r1 = try ch.open(ohdr.seq.to_u64(), e2ee_aad.view_of(), opl, mut dec_tmp)
+                                        if r1 is .Ok(_) {
+                                            e2ee_ch = .Some(move ch)
+                                        } else {
+                                            // If password auth was used instead of PIN, switch to alt_ch on first frame.
+                                            e2ee_ch = .Some(move ch)
+                                            let switched = false
+                                            match move alt_ch {
+                                                .Some(ach) => {
+                                                    dec_tmp.clear()
+                                                    let r2 = try ach.open(ohdr.seq.to_u64(), e2ee_aad.view_of(), opl, mut dec_tmp)
+                                                    if r2 is .Ok(_) {
+                                                        e2ee_ch = .Some(move ach)
+                                                        alt_ch = .None
+                                                        switched = true
+                                                    } else {
+                                                        alt_ch = .Some(move ach)
+                                                    }
+                                                }
+                                                .None => { alt_ch = .None }
+                                            }
+                                            if !switched {
+                                                pkt_ok = false
+                                                closed = true
+                                            }
+                                        }
+                                    }
+                                    .None => {
+                                        e2ee_ch = .None
+                                        pkt_ok = false
+                                        closed = true
+                                    }
+                                }
+                                if pkt_ok {
+                                    if (try blooddesk.proto.decode_frame_view(dec_tmp.view_of())) is .Ok((ih, _)) {
+                                        hdr = ih
+                                    } else {
+                                        pkt_ok = false
+                                    }
+                                }
+                            } else if authed {
+                                // Strictly reject unencrypted frames once E2EE session is established!
+                                pkt_ok = false
+                                closed = true
+                            }
+                            if !pkt_ok { break }
+                            let pl: [u8] = if ohdr.kind is .EncryptedFrame {
+                                if dec_tmp.len() >= blooddesk.proto.HEADER_LEN {
+                                    dec_tmp.view_of()[blooddesk.proto.HEADER_LEN..dec_tmp.len()]
+                                } else {
+                                    []
+                                }
+                            } else {
+                                opl
+                            }
                             match hdr.kind {
                                 .AuthChallenge => {
                                     if pl.len >= 65 {
-                                        let nonce: [u8; 32] = [0; 32]
-                                        for k in 0..32 { nonce[k] = pl[k] }
+                                        let sk_rnd = std.sys.Random.bytes(32) catch {
+                                            std.os.Errno { .. } => {
+                                                std.sys.Stdio.eprintln("[blooddesk] OS CSPRNG failed during X25519 keygen")
+                                                closed = true
+                                                break
+                                            }
+                                        }
+                                        if sk_rnd.len() != 32 { closed = true; break }
+                                        for k in 0..32 {
+                                            chal_nonce[k] = pl[k]
+                                            host_pk[k] = pl[32 + k]
+                                            cli_sk[k] = sk_rnd[k]
+                                        }
+                                        cli_pk = std.crypto.x25519_public(cli_sk)
                                         let slen = pl[64].to_u64()
                                         let salt = if slen > 0 && 65 + slen <= pl.len {
                                             std.text.from_utf8_slice(pl[65..(65 + slen)]) ?? ""
                                         } else {
                                             ""
                                         }
-                                        let pin_p = blooddesk.crypto.compute_auth_challenge_proof(nonce, std.bytes.of_str(eff_pin).view_of())
-                                        let pw_p = if !salt.is_empty() {
-                                            let h = blooddesk.crypto.extract_password_hash(blooddesk.crypto.hash_salted_password(salt, eff_pin))
-                                            blooddesk.crypto.compute_auth_challenge_proof(nonce, std.bytes.of_str(h).view_of())
+                                        has_pw_salt = !salt.is_empty()
+                                        pin_proof = blooddesk.crypto.compute_auth_challenge_proof_v4(2, chal_nonce, host_pk, cli_pk, std.bytes.of_str(eff_pin).view_of())
+                                        pw_proof = if has_pw_salt {
+                                            let h = blooddesk.crypto.hash_password_for_salt_spec(salt, eff_pin)
+                                            blooddesk.crypto.compute_auth_challenge_proof_v4(2, chal_nonce, host_pk, cli_pk, std.bytes.of_str(h).view_of())
                                         } else {
                                             [0u8; 32]
                                         }
-                                        let proof = std.bytes.Bytes.with_capacity(64)
-                                        proof.push_bytes(pin_p)
-                                        proof.push_bytes(pw_p)
-                                        if !send_ws_client_bdk(fd, .AuthProof, 1, seq, proof.view_of(), mut bdk, mut ws) {
+                                        let proof = std.bytes.Bytes.with_capacity(96)
+                                        proof.push_bytes(cli_pk)
+                                        proof.push_bytes(pin_proof)
+                                        proof.push_bytes(pw_proof)
+                                        if !send_ws_client_bdk(fd, .AuthProof, 2, seq, proof.view_of(), mut bdk, mut ws) {
                                             closed = true
                                             break
                                         }
@@ -4959,9 +6103,41 @@ pub fn run_shell_client(
                                     deadline_ns = std.perf.now_ns() + 60_000_000_000
                                 }
                                 .AuthOk => {
+                                    if hdr.flags != 1 {
+                                        std.sys.Stdio.eprintln("[blooddesk] Host did not enable E2EE v4 (refusing plaintext session)")
+                                        return 1
+                                    }
+                                    let shared = match try std.crypto.x25519_shared(cli_sk, host_pk) {
+                                        .Ok(ss) => ss
+                                        .Err(_) => {
+                                            std.sys.Stdio.eprintln("[blooddesk] X25519 key exchange failed")
+                                            return 1
+                                        }
+                                    }
+                                    let ks1 = match try blooddesk.crypto.derive_e2ee_v2_keys_v4(shared, chal_nonce, pin_proof, host_pk, cli_pk) {
+                                        .Ok(k) => k
+                                        .Err(_) => {
+                                            std.sys.Stdio.eprintln("[blooddesk] E2EE key derivation failed")
+                                            return 1
+                                        }
+                                    }
+                                    e2ee_ch = match try blooddesk.crypto.AesGcmChannel.from_keys(ks1, false) {
+                                        .Ok(c) => .Some(move c)
+                                        .Err(_) => {
+                                            std.sys.Stdio.eprintln("[blooddesk] AES-256-GCM init failed")
+                                            return 1
+                                        }
+                                    }
+                                    if has_pw_salt {
+                                        if (try blooddesk.crypto.derive_e2ee_v2_keys_v4(shared, chal_nonce, pw_proof, host_pk, cli_pk)) is .Ok(ks2) {
+                                            if (try blooddesk.crypto.AesGcmChannel.from_keys(ks2, false)) is .Ok(c2) {
+                                                alt_ch = .Some(move c2)
+                                            }
+                                        }
+                                    }
                                     authed = true
                                     let dims: [u8; 4] = [80, 0, 24, 0]
-                                    if !send_ws_client_bdk(fd, .ShellOpen, 0, seq, dims, mut bdk, mut ws) {
+                                    if !send_ws_client_session_pkt(fd, mut e2ee_ch, e2ee_aad.view_of(), .ShellOpen, 0, seq, dims, mut bdk, mut enc_tmp, mut ws) {
                                         closed = true
                                         break
                                     }
@@ -4973,6 +6149,7 @@ pub fn run_shell_client(
                                     return 1
                                 }
                                 .ShellOpen => {
+                                    alt_ch = .None
                                     if pl.len >= 1 && pl[0] != 0 {
                                         shell_ready = true
                                     } else {
@@ -4981,6 +6158,7 @@ pub fn run_shell_client(
                                     }
                                 }
                                 .ShellData => {
+                                    alt_ch = .None
                                     let _w: bool = try { std.sys.Stdio.write_out(pl)?; true } catch { std.sys.IoError { .. } => false }
                                 }
                                 _ => {}
@@ -4999,7 +6177,7 @@ pub fn run_shell_client(
         return 1
     }
 
-    // Poll socket and stdin concurrently so slow commands stay alive and piped stdin drains output after EOF.
+    // Poll socket and stdin concurrently; ALL shell traffic is AES-256-GCM encrypted in EncryptedFrame.
     let in_buf: Vec<u8> = []
     let stdin_eof = false
     let next_ping_ns = std.perf.now_ns() + 5_000_000_000
@@ -5033,18 +6211,37 @@ pub fn run_shell_client(
                     ws_off += fr.consumed
                     if fr.opcode == blooddesk.web.OP_CLOSE { closed = true; break }
                     if fr.opcode == blooddesk.web.OP_BINARY {
-                        if (try blooddesk.proto.decode_frame_view(fr.payload.view_of())) is .Ok((hdr, pl)) {
-                            if hdr.kind is .ShellData {
-                                let _w: bool = try { std.sys.Stdio.write_out(pl)?; true } catch { std.sys.IoError { .. } => false }
-                            } else if hdr.kind is .ShellClose {
+                        if (try blooddesk.proto.decode_frame_view(fr.payload.view_of())) is .Ok((ohdr, opl)) {
+                            if !(ohdr.kind is .EncryptedFrame) {
                                 closed = true
                                 break
-                            } else if hdr.kind is .Ping {
-                                if !send_ws_client_bdk(fd, .Pong, 0, seq, pl, mut bdk, mut ws) {
+                            }
+                            dec_tmp.clear()
+                            let opened_ok = match move e2ee_ch {
+                                .Some(ch) => {
+                                    let r = try ch.open(ohdr.seq.to_u64(), e2ee_aad.view_of(), opl, mut dec_tmp)
+                                    e2ee_ch = .Some(move ch)
+                                    r is .Ok(_)
+                                }
+                                .None => {
+                                    e2ee_ch = .None
+                                    false
+                                }
+                            }
+                            if !opened_ok { closed = true; break }
+                            if (try blooddesk.proto.decode_frame_view(dec_tmp.view_of())) is .Ok((hdr, pl)) {
+                                if hdr.kind is .ShellData {
+                                    let _w: bool = try { std.sys.Stdio.write_out(pl)?; true } catch { std.sys.IoError { .. } => false }
+                                } else if hdr.kind is .ShellClose {
                                     closed = true
                                     break
+                                } else if hdr.kind is .Ping {
+                                    if !send_ws_client_session_pkt(fd, mut e2ee_ch, e2ee_aad.view_of(), .Pong, 0, seq, pl, mut bdk, mut enc_tmp, mut ws) {
+                                        closed = true
+                                        break
+                                    }
+                                    seq += 1
                                 }
-                                seq += 1
                             }
                         }
                     }
@@ -5065,7 +6262,7 @@ pub fn run_shell_client(
         // Keep the host's 15 s idle watchdog satisfied while waiting on silent/long-running commands.
         let now_sh = std.perf.now_ns()
         if now_sh >= next_ping_ns {
-            if !send_ws_client_bdk(fd, .Ping, 0, seq, [], mut bdk, mut ws) {
+            if !send_ws_client_session_pkt(fd, mut e2ee_ch, e2ee_aad.view_of(), .Ping, 0, seq, [], mut bdk, mut enc_tmp, mut ws) {
                 closed = true
                 break
             }
@@ -5075,7 +6272,7 @@ pub fn run_shell_client(
         if !stdin_eof {
             let sn = blooddesk.platform.DeskPlatform.stdin_poll_read(mut in_buf, 50)
             if sn > 0 {
-                if !send_ws_client_bdk(fd, .ShellData, 0, seq, in_buf.view_of()[0..sn.to_u64()], mut bdk, mut ws) {
+                if !send_ws_client_session_pkt(fd, mut e2ee_ch, e2ee_aad.view_of(), .ShellData, 0, seq, in_buf.view_of()[0..sn.to_u64()], mut bdk, mut enc_tmp, mut ws) {
                     closed = true
                     break
                 }
@@ -5091,20 +6288,24 @@ pub fn run_shell_client(
     0
 }
 
-pub fn format_auth_mode(
-    view_only: bool,
-    allow_kbd: bool,
-    allow_clip: bool,
-    allow_files: bool,
-    allow_shell: bool,
-    allow_takeover: bool,
-) -> str {
-    if view_only {
+/// Capability flags summarized in the host authentication log line.
+@derive(Copy, Eq, Show)
+pub struct AuthModeFlags {
+    pub view_only: bool
+    pub allow_kbd: bool
+    pub allow_clip: bool
+    pub allow_files: bool
+    pub allow_shell: bool
+    pub allow_takeover: bool
+}
+
+pub fn format_auth_mode(f: AuthModeFlags) -> str {
+    if f.view_only {
         "view-only"
-    } else if allow_kbd && allow_clip && allow_files && allow_shell && allow_takeover {
+    } else if f.allow_kbd && f.allow_clip && f.allow_files && f.allow_shell && f.allow_takeover {
         "full control"
     } else {
-        "restricted: kbd=$allow_kbd clip=$allow_clip files=$allow_files shell=$allow_shell takeover=$allow_takeover"
+        "restricted: kbd=${f.allow_kbd} clip=${f.allow_clip} files=${f.allow_files} shell=${f.allow_shell} takeover=${f.allow_takeover}"
     }
 }
 

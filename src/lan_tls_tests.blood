@@ -2,11 +2,11 @@ namespace blooddesk.lan_tls
 
 test "ephemeral lan tls 1.3 server builds cleanly with multiple ip sans" {
     provide { std.sys.Host } {
-        let srv_opt = create_lan_tls_server_multi(["192.168.1.42", "100.64.0.9"])
+        let srv_opt = create_lan_tls_server_multi_fp(["192.168.1.42", "100.64.0.9"])
         let built = false
         match move srv_opt {
-            .Some(srv) => {
-                built = true
+            .Some((srv, fp)) => {
+                built = fp.len() == 64
                 tls.TlsServer.close(move srv)
             }
             .None => {}
@@ -74,4 +74,27 @@ test "der_push_len rejects >= 65536 and extract_ca_subject_and_ski rejects trunc
         0xa3, 0x04, 0x30, 0x02, 0x30, 0x7f, 0x06,
     ]
     assert extract_ca_subject_and_ski(bad) is .None
+}
+
+test "cert_fingerprint_hex produces 64-char lowercase sha256 hex digest" {
+    provide { std.sys.Host } {
+        let srv_opt = create_lan_tls_server_multi_fp(["192.168.1.42", "100.64.0.9"])
+        let ok = false
+        match move srv_opt {
+            .Some((srv, fp)) => {
+                assert fp.len() == 64
+                for i in 0..fp.len() {
+                    let c = fp.byte(i)
+                    assert (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')
+                }
+                ok = true
+                tls.TlsServer.close(move srv)
+            }
+            .None => {}
+        }
+        assert ok
+    }
+    // Known SHA-256 of empty slice.
+    let empty_fp = cert_fingerprint_hex([])
+    assert empty_fp == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
 }

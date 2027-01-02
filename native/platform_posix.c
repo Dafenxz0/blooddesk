@@ -20,9 +20,11 @@
 #include <fcntl.h>
 #include <unistd.h>
 #include <sys/stat.h>
+#include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/select.h>
 #include <sys/wait.h>
+#include <termios.h>
 #include <signal.h>
 #include <netinet/in.h>
 #include <netdb.h>
@@ -1705,6 +1707,143 @@ int32_t bd_win_clipboard_set(const uint8_t *src, size_t len) {
     return n == len ? 0 : -2;
 }
 
+#define BD_CLIP_PNG_MAX (4u * 1024u * 1024u)
+
+static int posix_is_png_magic(const uint8_t *p, size_t n) {
+    static const uint8_t magic[8] = { 0x89u, 0x50u, 0x4Eu, 0x47u, 0x0Du, 0x0Au, 0x1Au, 0x0Au };
+    return p && n >= 8u && memcmp(p, magic, 8u) == 0;
+}
+
+// Runs argv with stdout redirected to a pipe; returns bytes read, 0 if empty/oversized, -1 on exec/error.
+static int32_t posix_clip_exec_read(char *const argv[], uint8_t *dst, size_t dst_cap, size_t max_bytes, int check_oversize) {
+    int pfd[2];
+    if (pipe(pfd) != 0) return -1;
+    pid_t pid = fork();
+    if (pid < 0) { close(pfd[0]); close(pfd[1]); return -1; }
+    if (pid == 0) {
+        dup2(pfd[1], STDOUT_FILENO);
+        int dn = open("/dev/null", O_WRONLY);
+        if (dn >= 0) { dup2(dn, STDERR_FILENO); close(dn); }
+        close(pfd[0]); close(pfd[1]);
+        execvp(argv[0], argv);
+        _exit(127);
+    }
+    close(pfd[1]);
+    size_t got = 0;
+    int overflow = 0;
+    uint8_t sink[4096];
+    for (;;) {
+        if (got < max_bytes && got < dst_cap) {
+            size_t want = dst_cap - got;
+            if (want > max_bytes - got) want = max_bytes - got;
+            ssize_t r = read(pfd[0], dst + got, want);
+            if (r > 0) { got += (size_t)r; continue; }
+            if (r < 0 && errno == EINTR) continue;
+            break;
+        }
+        if (check_oversize) {
+            ssize_t r = read(pfd[0], sink, sizeof(sink));
+            if (r > 0) { overflow = 1; break; }
+            if (r < 0 && errno == EINTR) continue;
+        }
+        break;
+    }
+    close(pfd[0]);
+    if (overflow) kill(pid, SIGTERM);
+    int st = 0;
+    while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+    if (overflow || !WIFEXITED(st) || WEXITSTATUS(st) != 0) return overflow ? 0 : -1;
+    return got <= (size_t)INT32_MAX ? (int32_t)got : 0;
+}
+
+static int32_t posix_clip_exec_write(char *const argv[], const uint8_t *src, size_t len) {
+    int pfd[2];
+    if (pipe(pfd) != 0) return -1;
+    pid_t pid = fork();
+    if (pid < 0) { close(pfd[0]); close(pfd[1]); return -1; }
+    if (pid == 0) {
+        dup2(pfd[0], STDIN_FILENO);
+        int dn = open("/dev/null", O_WRONLY);
+        if (dn >= 0) { dup2(dn, STDOUT_FILENO); dup2(dn, STDERR_FILENO); close(dn); }
+        close(pfd[0]); close(pfd[1]);
+        execvp(argv[0], argv);
+        _exit(127);
+    }
+    close(pfd[0]);
+    int fl = fcntl(pfd[1], F_GETFL, 0);
+    if (fl >= 0) (void)fcntl(pfd[1], F_SETFL, fl | O_NONBLOCK);
+    struct timespec now, dl;
+    clock_gettime(CLOCK_MONOTONIC, &dl);
+    dl.tv_sec += 2;
+    size_t sent = 0;
+    int err = 0;
+    while (sent < len) {
+        ssize_t w = write(pfd[1], src + sent, len - sent);
+        if (w > 0) { sent += (size_t)w; continue; }
+        if (w < 0 && errno == EINTR) continue;
+        if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            clock_gettime(CLOCK_MONOTONIC, &now);
+            long rem_ms = (long)(dl.tv_sec - now.tv_sec) * 1000L + (dl.tv_nsec - now.tv_nsec) / 1000000L;
+            if (rem_ms <= 0) { err = 1; break; }
+            struct pollfd pf = { pfd[1], POLLOUT, 0 };
+            int pr = poll(&pf, 1, (int)rem_ms);
+            if (pr <= 0 || (pf.revents & (POLLERR | POLLHUP | POLLNVAL))) { err = 1; break; }
+            continue;
+        }
+        err = 1;
+        break;
+    }
+    close(pfd[1]);
+    int st = 0;
+    int reaped = 0;
+    for (int i = 0; i < 40; i++) {
+        pid_t wr = waitpid(pid, &st, WNOHANG);
+        if (wr == pid) { reaped = 1; break; }
+        if (wr < 0 && errno != EINTR) break;
+        usleep(25000u);
+    }
+    if (!reaped) {
+        kill(pid, SIGTERM);
+        (void)waitpid(pid, &st, 0);
+        return -2;
+    }
+    if (err || sent != len || !WIFEXITED(st) || WEXITSTATUS(st) != 0) return -2;
+    return 0;
+}
+
+int32_t bd_win_clipboard_get_png(uint8_t *dst, size_t dst_cap) {
+    if (!dst || dst_cap < 8u) return -1;
+    const char *wl = getenv("WAYLAND_DISPLAY");
+    int is_wl = (wl && wl[0]);
+    uint8_t types[8192];
+    char *const list_wl[] = { (char *)"wl-paste", (char *)"--list-types", NULL };
+    char *const list_x11[] = { (char *)"xclip", (char *)"-o", (char *)"-selection", (char *)"clipboard", (char *)"-t", (char *)"TARGETS", NULL };
+    int32_t tn = posix_clip_exec_read(is_wl ? list_wl : list_x11, types, sizeof(types) - 1u, sizeof(types) - 1u, 0);
+    if (tn <= 0) return 0; // fail closed when target listing fails
+    types[tn] = '\0';
+    if (strcasestr((const char *)types, "passwordManagerHint") != NULL) return 0;
+    if (strstr((const char *)types, "image/png") == NULL) return 0;
+
+    char *const get_wl[] = { (char *)"wl-paste", (char *)"--type", (char *)"image/png", NULL };
+    char *const get_x11[] = { (char *)"xclip", (char *)"-selection", (char *)"clipboard", (char *)"-t", (char *)"image/png", (char *)"-o", NULL };
+    size_t cap = dst_cap > BD_CLIP_PNG_MAX ? BD_CLIP_PNG_MAX : dst_cap;
+    int32_t n = posix_clip_exec_read(is_wl ? get_wl : get_x11, dst, cap, BD_CLIP_PNG_MAX, 1);
+    if (n < 0) return n;
+    if (n < 8 || !posix_is_png_magic(dst, (size_t)n)) return 0;
+    return n;
+}
+
+int32_t bd_win_clipboard_set_png(const uint8_t *src, size_t len) {
+    if (!src || len < 8u || len > BD_CLIP_PNG_MAX || !posix_is_png_magic(src, len)) return -1;
+    const char *wl = getenv("WAYLAND_DISPLAY");
+    int is_wl = (wl && wl[0]);
+    char *const set_wl[] = { (char *)"wl-copy", (char *)"--type", (char *)"image/png", NULL };
+    char *const set_x11[] = { (char *)"xclip", (char *)"-selection", (char *)"clipboard", (char *)"-t", (char *)"image/png", (char *)"-i", NULL };
+    int32_t rc = posix_clip_exec_write(is_wl ? set_wl : set_x11, src, len);
+    if (rc == 0 && g_xfixes_avail) g_clip_self_ignore++;
+    return rc;
+}
+
 // ---- Linux Hardware VA-API / NVENC / x264 zero-header pipe encoder ----
 static pid_t    g_ff_pid           = 0;
 static int      g_ff_in            = -1;
@@ -2018,36 +2157,45 @@ static int start_linux_video_pipe(int is_hevc, int is_hdr10, uint32_t w, uint32_
         if (dn >= 0) { dup2(dn, STDERR_FILENO); close(dn); }
         close(in_p[0]); close(in_p[1]); close(out_p[0]); close(out_p[1]);
 
-        char sz[32], fr[16], br[24], cmd[640];
+        char sz[32], fr[16], br[24], mr[24], bs[24], cmd[768];
+        uint32_t br_k = eff_br / 1000u;
+        uint32_t max_k = br_k * 2u;
+        uint32_t gop = eff_fps * 2u;
         snprintf(sz, sizeof(sz), "%ux%u", w, h);
         snprintf(fr, sizeof(fr), "%u", eff_fps);
-        snprintf(br, sizeof(br), "%uk", eff_br / 1000u);
+        snprintf(br, sizeof(br), "%uk", br_k);
+        snprintf(mr, sizeof(mr), "%uk", max_k);
+        snprintf(bs, sizeof(bs), "%uk", br_k);
 
         if (is_hevc && has_vaapi) {
             const char *vf = is_hdr10 ? "format=p010,hwupload" : "format=nv12,hwupload";
             snprintf(cmd, sizeof(cmd),
                 "exec ffmpeg -loglevel quiet -f rawvideo -pix_fmt rgba -s %s -r %s -i pipe:0 "
-                "-vaapi_device /dev/dri/renderD128 -vf '%s' -c:v hevc_vaapi -b:v %s -bf 0 -g %u "
+                "-vaapi_device /dev/dri/renderD128 -vf '%s' -c:v hevc_vaapi -rc_mode VBR "
+                "-b:v %s -maxrate %s -bufsize %s -bf 0 -g %u "
                 "-bsf:v hevc_metadata=aud=insert -f hevc pipe:1",
-                sz, fr, vf, br, eff_fps * 2u);
+                sz, fr, vf, br, mr, bs, gop);
         } else if (has_vaapi && !is_hevc) {
             snprintf(cmd, sizeof(cmd),
                 "exec ffmpeg -loglevel quiet -f rawvideo -pix_fmt rgba -s %s -r %s -i pipe:0 "
-                "-vaapi_device /dev/dri/renderD128 -vf 'format=nv12,hwupload' -c:v h264_vaapi -b:v %s -bf 0 -g %u "
+                "-vaapi_device /dev/dri/renderD128 -vf 'format=nv12,hwupload' -c:v h264_vaapi -rc_mode VBR "
+                "-b:v %s -maxrate %s -bufsize %s -bf 0 -g %u "
                 "-bsf:v h264_metadata=aud=insert -f h264 pipe:1",
-                sz, fr, br, eff_fps * 2u);
+                sz, fr, br, mr, bs, gop);
         } else if (is_hevc) {
             snprintf(cmd, sizeof(cmd),
                 "exec ffmpeg -loglevel quiet -f rawvideo -pix_fmt rgba -s %s -r %s -i pipe:0 "
-                "-c:v libx265 -preset ultrafast -tune zerolatency -pix_fmt %s -b:v %s "
-                "-x265-params aud=1:keyint=60:min-keyint=15:scenecut=0 -f hevc pipe:1",
-                sz, fr, is_hdr10 ? "yuv420p10le" : "yuv420p", br);
+                "-c:v libx265 -preset ultrafast -tune zerolatency -pix_fmt %s "
+                "-b:v %s -maxrate %s -bufsize %s "
+                "-x265-params aud=1:keyint=%u:min-keyint=15:scenecut=0:qpmax=32 -f hevc pipe:1",
+                sz, fr, is_hdr10 ? "yuv420p10le" : "yuv420p", br, mr, bs, gop);
         } else {
             snprintf(cmd, sizeof(cmd),
                 "exec ffmpeg -loglevel quiet -f rawvideo -pix_fmt rgba -s %s -r %s -i pipe:0 "
-                "-c:v libx264 -preset ultrafast -tune zerolatency -pix_fmt yuv420p -b:v %s -bf 0 "
-                "-x264-params aud=1:keyint=60:min-keyint=15:scenecut=0 -f h264 pipe:1",
-                sz, fr, br);
+                "-c:v libx264 -preset ultrafast -tune zerolatency -pix_fmt yuv420p "
+                "-b:v %s -maxrate %s -bufsize %s -bf 0 "
+                "-x264-params aud=1:keyint=%u:min-keyint=15:scenecut=0:qpmax=32 -f h264 pipe:1",
+                sz, fr, br, mr, bs, gop);
         }
         execl("/bin/sh", "sh", "-c", cmd, (char *)NULL);
         _exit(127);
@@ -2286,6 +2434,8 @@ int32_t bd_win_key_event(uint16_t vk, uint8_t down) { (void)vk;(void)down; retur
 int32_t bd_win_key_unicode(uint16_t utf16, uint8_t down) { (void)utf16;(void)down; return -1; }
 int32_t bd_win_clipboard_get(uint8_t *dst, size_t dst_cap) { (void)dst;(void)dst_cap; return -1; }
 int32_t bd_win_clipboard_set(const uint8_t *src, size_t len) { (void)src;(void)len; return -1; }
+int32_t bd_win_clipboard_get_png(uint8_t *dst, size_t dst_cap) { (void)dst;(void)dst_cap; return -1; }
+int32_t bd_win_clipboard_set_png(const uint8_t *src, size_t len) { (void)src;(void)len; return -1; }
 uint32_t bd_win_clipboard_seq(void) { return 0u; }
 int32_t bd_h264_init(uint32_t w, uint32_t h, uint32_t fps, uint32_t bitrate_bps) { (void)w;(void)h;(void)fps;(void)bitrate_bps; return -1; }
 int32_t bd_hevc_init(uint32_t w, uint32_t h, uint32_t fps, uint32_t bitrate_bps) { (void)w;(void)h;(void)fps;(void)bitrate_bps; return -1; }
@@ -2792,11 +2942,21 @@ static pthread_mutex_t g_sh_mu = PTHREAD_MUTEX_INITIALIZER;
 static pid_t g_sh_pid = -1;
 static int   g_sh_in_fd = -1;
 static int   g_sh_out_fd = -1;
+static int   g_sh_is_pty = 0;
 static int   g_sh_sigpipe_ign = 0;
 
+static uint16_t sh_clamp_cols(uint16_t c) { return c < 20u ? 20u : (c > 500u ? 500u : c); }
+static uint16_t sh_clamp_rows(uint16_t r) { return r < 5u ? 5u : (r > 200u ? 200u : r); }
+
 static void sh_close_locked(void) {
-    if (g_sh_in_fd >= 0)  { close(g_sh_in_fd);  g_sh_in_fd = -1; }
+    if (g_sh_in_fd >= 0) {
+        int fd = g_sh_in_fd;
+        g_sh_in_fd = -1;
+        if (g_sh_out_fd == fd) g_sh_out_fd = -1;
+        close(fd);
+    }
     if (g_sh_out_fd >= 0) { close(g_sh_out_fd); g_sh_out_fd = -1; }
+    g_sh_is_pty = 0;
     if (g_sh_pid > 0) {
         int st = 0;
         kill(-g_sh_pid, SIGTERM);
@@ -2817,14 +2977,89 @@ void bd_shell_close(void) {
     pthread_mutex_unlock(&g_sh_mu);
 }
 
+int32_t bd_shell_resize(uint16_t cols, uint16_t rows) {
+    pthread_mutex_lock(&g_sh_mu);
+    if (g_sh_in_fd < 0 || !g_sh_is_pty) {
+        pthread_mutex_unlock(&g_sh_mu);
+        return -1;
+    }
+    struct winsize ws;
+    memset(&ws, 0, sizeof(ws));
+    ws.ws_col = sh_clamp_cols(cols);
+    ws.ws_row = sh_clamp_rows(rows);
+    int rc = (ioctl(g_sh_in_fd, TIOCSWINSZ, &ws) == 0) ? 0 : -1;
+    pthread_mutex_unlock(&g_sh_mu);
+    return rc;
+}
+
+static int sh_open_pty_locked(uint16_t cols, uint16_t rows) {
+    int master = posix_openpt(O_RDWR | O_NOCTTY);
+    if (master < 0) return 0;
+    if (grantpt(master) != 0 || unlockpt(master) != 0) {
+        close(master);
+        return 0;
+    }
+    const char *sname = ptsname(master);
+    if (!sname || !sname[0]) {
+        close(master);
+        return 0;
+    }
+    char slave_path[128];
+    snprintf(slave_path, sizeof(slave_path), "%s", sname);
+    (void)fcntl(master, F_SETFD, FD_CLOEXEC);
+
+    struct winsize ws;
+    memset(&ws, 0, sizeof(ws));
+    ws.ws_col = sh_clamp_cols(cols);
+    ws.ws_row = sh_clamp_rows(rows);
+    (void)ioctl(master, TIOCSWINSZ, &ws);
+
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(master);
+        return 0;
+    }
+    if (pid == 0) {
+        (void)setsid();
+        int slave = open(slave_path, O_RDWR);
+        if (slave < 0) _exit(126);
+        (void)ioctl(slave, TIOCSCTTY, 0);
+        (void)ioctl(slave, TIOCSWINSZ, &ws);
+        dup2(slave, STDIN_FILENO);
+        dup2(slave, STDOUT_FILENO);
+        dup2(slave, STDERR_FILENO);
+        if (slave > 2) close(slave);
+        close(master);
+        long maxfd = sysconf(_SC_OPEN_MAX);
+        if (maxfd <= 0 || maxfd > 65536) maxfd = 4096;
+        for (int fd = 3; fd < (int)maxfd; fd++) close(fd);
+        (void)setenv("TERM", "xterm-256color", 0);
+        const char *env_sh = getenv("SHELL");
+        const char *sh_path = (env_sh && env_sh[0] == '/' && access(env_sh, X_OK) == 0) ? env_sh : "/bin/sh";
+        char *argv[] = { (char *)sh_path, (char *)"-i", NULL };
+        execvp(argv[0], argv);
+        _exit(127);
+    }
+    int fl = fcntl(master, F_GETFL, 0);
+    if (fl >= 0) (void)fcntl(master, F_SETFL, fl | O_NONBLOCK);
+    g_sh_pid = pid;
+    g_sh_in_fd = master;
+    g_sh_out_fd = master;
+    g_sh_is_pty = 1;
+    return 1;
+}
+
 int32_t bd_shell_open(uint16_t cols, uint16_t rows) {
-    (void)cols; (void)rows;
     pthread_mutex_lock(&g_sh_mu);
     if (!g_sh_sigpipe_ign) {
         signal(SIGPIPE, SIG_IGN);
         g_sh_sigpipe_ign = 1;
     }
     sh_close_locked();
+    if (sh_open_pty_locked(cols, rows)) {
+        pthread_mutex_unlock(&g_sh_mu);
+        return 0;
+    }
     int in_p[2] = {-1, -1}, out_p[2] = {-1, -1};
     if (pipe(in_p) != 0) { pthread_mutex_unlock(&g_sh_mu); return -1; }
     if (pipe(out_p) != 0) { close(in_p[0]); close(in_p[1]); pthread_mutex_unlock(&g_sh_mu); return -2; }

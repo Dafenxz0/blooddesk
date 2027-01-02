@@ -2,19 +2,25 @@ package com.blooddesk.app;
 
 import java.io.ByteArrayOutputStream;
 import java.io.File;
+import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.util.Locale;
 
 /**
- * Zero-dependency GitHub Releases update checker and direct APK downloader for BloodDesk Android.
+ * Zero-dependency GitHub Releases update checker and SHA256SUMS-verified APK downloader for BloodDesk Android.
  * Pure java.net.HttpURLConnection (no OkHttp/Retrofit) — keeps APK under 170 KB.
  */
 public final class AppUpdater {
     public static final String REPO = "Dafenxz0/blooddesk";
     public static final String LATEST_API = "https://api.github.com/repos/" + REPO + "/releases/latest";
+    public static final String NIGHTLY_API = "https://api.github.com/repos/" + REPO + "/releases?per_page=1";
+    public static final String APK_ASSET = "blooddesk-android.apk";
+    private static final int MAX_SUMS_BYTES = 65536;
 
     public interface CheckCallback {
         void onUpdateAvailable(String latestTag, String releaseUrl, String apkUrl);
@@ -67,16 +73,56 @@ public final class AppUpdater {
         String tag = json.substring(q1 + 1, q2);
         for (int i = 0; i < tag.length(); i++) {
             char ch = tag.charAt(i);
-            if (!((ch >= '0' && ch <= '9') || ch == '.' || ch == 'v' || ch == 'V')) return null;
+            boolean ok = (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z')
+                    || ch == '.' || ch == '-';
+            if (!ok) return null;
         }
         return tag;
     }
 
+    /** Extracts lowercase 64-char SHA-256 hex for an exact asset filename from SHA256SUMS text. */
+    public static String parseSha256Sums(String sumsText, String assetName) {
+        if (sumsText == null || assetName == null || assetName.isEmpty()) return null;
+        String[] lines = sumsText.split("\\r?\\n");
+        for (String raw : lines) {
+            String line = raw.trim();
+            if (line.length() < 66) continue;
+            int sp = line.indexOf(' ');
+            int tb = line.indexOf('\t');
+            int sep = (sp >= 0 && tb >= 0) ? Math.min(sp, tb) : Math.max(sp, tb);
+            if (sep != 64) continue;
+            String hex = line.substring(0, 64).toLowerCase(Locale.US);
+            boolean isHex = true;
+            for (int i = 0; i < 64; i++) {
+                char c = hex.charAt(i);
+                if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) { isHex = false; break; }
+            }
+            if (!isHex) continue;
+            String rest = line.substring(sep).trim();
+            if (rest.startsWith("*")) rest = rest.substring(1);
+            if (assetName.equals(rest)) return hex;
+        }
+        return null;
+    }
+
+    public static String deriveSumsUrl(String apkUrl) {
+        if (apkUrl == null) return null;
+        int slash = apkUrl.lastIndexOf('/');
+        if (slash <= 8) return null;
+        return apkUrl.substring(0, slash + 1) + "SHA256SUMS";
+    }
+
     public static void checkLatestAsync(final String currentVersion, final CheckCallback cb) {
+        checkLatestAsync(currentVersion, "stable", cb);
+    }
+
+    public static void checkLatestAsync(final String currentVersion, final String channel, final CheckCallback cb) {
+        final boolean nightly = "nightly".equalsIgnoreCase(channel);
+        final String apiUrl = nightly ? NIGHTLY_API : LATEST_API;
         Thread t = new Thread(() -> {
             HttpURLConnection conn = null;
             try {
-                conn = (HttpURLConnection) new URL(LATEST_API).openConnection();
+                conn = (HttpURLConnection) new URL(apiUrl).openConnection();
                 conn.setConnectTimeout(6000);
                 conn.setReadTimeout(6000);
                 conn.setRequestProperty("User-Agent", "BloodDesk-Android/" + currentVersion);
@@ -86,12 +132,12 @@ public final class AppUpdater {
                 byte[] buf = new byte[4096];
                 try (InputStream is = conn.getInputStream()) {
                     int n;
-                    while ((n = is.read(buf)) > 0 && bos.size() < 65536) bos.write(buf, 0, n);
+                    while ((n = is.read(buf)) > 0 && bos.size() < MAX_SUMS_BYTES) bos.write(buf, 0, n);
                 }
                 String tag = extractTagName(new String(bos.toByteArray(), StandardCharsets.UTF_8));
                 if (tag != null && isNewerVersion(tag, currentVersion)) {
                     String relUrl = "https://github.com/" + REPO + "/releases/tag/" + tag;
-                    String apkUrl = "https://github.com/" + REPO + "/releases/download/" + tag + "/blooddesk-android.apk";
+                    String apkUrl = "https://github.com/" + REPO + "/releases/download/" + tag + "/" + APK_ASSET;
                     cb.onUpdateAvailable(tag, relUrl, apkUrl);
                 }
             } catch (Exception ignored) {
@@ -118,46 +164,75 @@ public final class AppUpdater {
         }
     }
 
+    private static HttpURLConnection openAllowlistedHttps(String rawUrl, int readTimeoutMs) throws Exception {
+        if (!isAllowedDownloadUrl(rawUrl)) throw new SecurityException("Disallowed download URL");
+        String target = rawUrl;
+        for (int hop = 0; hop < 5; hop++) {
+            HttpURLConnection conn = (HttpURLConnection) new URL(target).openConnection();
+            conn.setConnectTimeout(10000);
+            conn.setReadTimeout(readTimeoutMs);
+            conn.setInstanceFollowRedirects(false);
+            conn.setRequestProperty("User-Agent", "BloodDesk-Android");
+            int code = conn.getResponseCode();
+            if (code >= 300 && code < 400) {
+                String loc = conn.getHeaderField("Location");
+                conn.disconnect();
+                if (loc == null || !isAllowedDownloadUrl(loc)) throw new SecurityException("Invalid redirect");
+                target = loc;
+                continue;
+            }
+            if (code != 200) {
+                conn.disconnect();
+                throw new java.io.IOException("HTTP " + code);
+            }
+            return conn;
+        }
+        throw new java.io.IOException("Too many redirects");
+    }
+
+    private static String fetchSha256Sums(String sumsUrl) throws Exception {
+        HttpURLConnection conn = openAllowlistedHttps(sumsUrl, 10000);
+        try (InputStream is = conn.getInputStream()) {
+            ByteArrayOutputStream bos = new ByteArrayOutputStream();
+            byte[] buf = new byte[4096];
+            int n;
+            while ((n = is.read(buf)) > 0) {
+                if (bos.size() + n > MAX_SUMS_BYTES) throw new java.io.IOException("SHA256SUMS exceeds 64 KiB");
+                bos.write(buf, 0, n);
+            }
+            return new String(bos.toByteArray(), StandardCharsets.UTF_8);
+        } finally {
+            conn.disconnect();
+        }
+    }
+
+    private static String sha256FileHex(File f) throws Exception {
+        MessageDigest md = MessageDigest.getInstance("SHA-256");
+        byte[] buf = new byte[16384];
+        try (FileInputStream fis = new FileInputStream(f)) {
+            int n;
+            while ((n = fis.read(buf)) > 0) md.update(buf, 0, n);
+        }
+        return BdkCrypto.toHex(md.digest());
+    }
+
     public static void downloadApkAsync(final String apkUrl, final File destFile, final DownloadCallback cb) {
         Thread t = new Thread(() -> {
             HttpURLConnection conn = null;
             File tmp = new File(destFile.getParentFile(), destFile.getName() + ".part");
             try {
-                if (!isAllowedDownloadUrl(apkUrl)) {
-                    cb.onError("Disallowed download URL");
+                String sumsUrl = deriveSumsUrl(apkUrl);
+                if (sumsUrl == null) {
+                    cb.onError("Invalid SHA256SUMS URL");
                     return;
                 }
-                String target = apkUrl;
-                boolean got200 = false;
-                for (int hop = 0; hop < 5; hop++) {
-                    conn = (HttpURLConnection) new URL(target).openConnection();
-                    conn.setConnectTimeout(10000);
-                    conn.setReadTimeout(30000);
-                    conn.setInstanceFollowRedirects(false);
-                    conn.setRequestProperty("User-Agent", "BloodDesk-Android");
-                    int code = conn.getResponseCode();
-                    if (code >= 300 && code < 400) {
-                        String loc = conn.getHeaderField("Location");
-                        conn.disconnect();
-                        conn = null;
-                        if (loc == null || !isAllowedDownloadUrl(loc)) {
-                            cb.onError("Invalid redirect");
-                            return;
-                        }
-                        target = loc;
-                        continue;
-                    }
-                    if (code != 200) {
-                        cb.onError("HTTP " + code);
-                        return;
-                    }
-                    got200 = true;
-                    break;
-                }
-                if (!got200 || conn == null) {
-                    cb.onError("Too many redirects");
+                String sumsText = fetchSha256Sums(sumsUrl);
+                String expectedSha = parseSha256Sums(sumsText, APK_ASSET);
+                if (expectedSha == null) {
+                    cb.onError("Missing SHA256SUMS entry for " + APK_ASSET);
                     return;
                 }
+                conn = openAllowlistedHttps(apkUrl, 30000);
                 long total = conn.getContentLengthLong();
                 if (total > MAX_APK_BYTES) {
                     cb.onError("APK exceeds 20 MiB limit");
@@ -192,10 +267,16 @@ public final class AppUpdater {
                         }
                     }
                 }
-                // Verify valid ZIP/APK header (PK\x03\x04) and minimum size before installing
+                // Verify valid ZIP/APK header (PK\x03\x04), minimum size, and exact SHA256SUMS digest before installing
                 if (headLen < 4 || head[0] != 'P' || head[1] != 'K' || head[2] != 3 || head[3] != 4 || got < 50000) {
                     tmp.delete();
                     cb.onError("Invalid APK payload");
+                    return;
+                }
+                String actualSha = sha256FileHex(tmp);
+                if (!expectedSha.equalsIgnoreCase(actualSha)) {
+                    tmp.delete();
+                    cb.onError("APK SHA-256 mismatch");
                     return;
                 }
                 if (destFile.exists()) destFile.delete();

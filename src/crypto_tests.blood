@@ -74,16 +74,48 @@ test "constant time byte equality rejects mismatches and length diffs" {
     assert !ct_eq_bytes(a.view_of(), d.view_of())
 }
 
-test "unattended persistent password salted sha256 and challenge-response proof" {
+test "unattended persistent password pbkdf2-v1, legacy v1, and challenge-response proof" {
     let salt = "0123456789abcdef0123456789abcdef"
     let stored = hash_salted_password(salt, "CrimsonWoW2026!")
-    assert extract_password_salt(stored) == salt
+    assert stored.starts_with("pbkdf2-v1:0123456789abcdef0123456789abcdef:100000:")
+    let salt_spec = extract_password_salt(stored)
+    let want_spec_b = std.bytes.Bytes.with_capacity(48)
+    want_spec_b.push_str(salt)
+    want_spec_b.push_byte('$')
+    want_spec_b.push_str("100000")
+    assert salt_spec == want_spec_b.to_str()?
     let h = extract_password_hash(stored)
     assert h.len() == 64
+    assert hash_password_for_salt_spec(salt_spec, "CrimsonWoW2026!") == h
+    assert hash_password_for_salt_spec(salt_spec, "WrongPass") != h
+
+    // Legacy V1 stored format `<salt_hex>:<sha256_hex>` remains readable.
+    let legacy_msg = std.bytes.Bytes.with_capacity(64)
+    legacy_msg.push_str("BDK-PASS-V1:")
+    legacy_msg.push_str(salt)
+    legacy_msg.push_byte(':')
+    legacy_msg.push_str("LegacyPass")
+    let legacy_hex = pubkey_to_hex(std.crypto.sha256(legacy_msg.view_of()))
+    let legacy_stored = "$salt:$legacy_hex"
+    assert extract_password_salt(legacy_stored) == salt
+    assert extract_password_hash(legacy_stored) == legacy_hex
+    assert hash_password_for_salt_spec(salt, "LegacyPass") == legacy_hex
+
+    // Reject out-of-range PBKDF2 iteration counts and malformed specs.
+    assert extract_password_salt("pbkdf2-v1:$salt:9999:$legacy_hex").is_empty()
+    assert extract_password_salt("pbkdf2-v1:$salt:1000001:$legacy_hex").is_empty()
+    let bad_iter_spec_b = std.bytes.Bytes.with_capacity(48)
+    bad_iter_spec_b.push_str(salt)
+    bad_iter_spec_b.push_byte('$')
+    bad_iter_spec_b.push_str("9999")
+    assert hash_password_for_salt_spec(bad_iter_spec_b.to_str()?, "x").is_empty()
+
     let nonce: [u8; 32] = [42; 32]
-    let p_good = compute_auth_challenge_proof(nonce, std.bytes.of_str(h).view_of())
+    let hpk: [u8; 32] = [7; 32]
+    let cpk: [u8; 32] = [8; 32]
+    let p_good = compute_auth_challenge_proof_v4(2, nonce, hpk, cpk, std.bytes.of_str(h).view_of())
     let wrong_stored = hash_salted_password(salt, "WrongPass")
-    let p_bad = compute_auth_challenge_proof(nonce, std.bytes.of_str(extract_password_hash(wrong_stored)).view_of())
+    let p_bad = compute_auth_challenge_proof_v4(2, nonce, hpk, cpk, std.bytes.of_str(extract_password_hash(wrong_stored)).view_of())
     assert ct_eq_bytes(p_good, p_good)
     assert !ct_eq_bytes(p_good, p_bad)
     assert extract_password_salt("malformed").is_empty()
@@ -103,6 +135,46 @@ test "unattended persistent password salted sha256 and challenge-response proof"
     assert extract_password_hash(bad_salt_hex).is_empty()
     assert extract_password_salt(bad_hash_hex).is_empty()
     assert extract_password_hash(bad_hash_hex).is_empty()
+}
+
+test "hmac_sha256 and pbkdf2_hmac_sha256 match RFC 4231 / RFC 6070-style vectors" {
+    // RFC 4231 Test Case 2: key = "Jefe", data = "what do ya want for nothing?"
+    let mac = hmac_sha256(std.bytes.of_str("Jefe").view_of(), std.bytes.of_str("what do ya want for nothing?").view_of())
+    assert pubkey_to_hex(mac) == "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+    // PBKDF2-HMAC-SHA256("password", "salt", c=1, dkLen=32) standard vector.
+    let dk1 = pbkdf2_hmac_sha256(std.bytes.of_str("password").view_of(), std.bytes.of_str("salt").view_of(), 1)
+    assert pubkey_to_hex(dk1) == "120fb6cffcf8b32c43e7225256c4f837a86548c92ccc35480805987cb70be17b"
+    // PBKDF2-HMAC-SHA256("password", "salt", c=2, dkLen=32) standard vector.
+    let dk2 = pbkdf2_hmac_sha256(std.bytes.of_str("password").view_of(), std.bytes.of_str("salt").view_of(), 2)
+    assert pubkey_to_hex(dk2) == "ae4d0c95af6b46d32d0adff928f06dd02a303f8ef3c251dfd6e2d85a95474c43"
+    // hex_to_32 roundtrip & rejection.
+    let parsed = hex_to_32(pubkey_to_hex(dk1))
+    assert parsed is .Some(b) && ct_eq_bytes(b, dk1)
+    assert hex_to_32("short") is .None
+    assert hex_to_32("zzzz000000000000000000000000000000000000000000000000000000000000") is .None
+}
+
+test "v4 bound auth proof and e2ee key derivation bind flags, host_pk, and cli_pk" {
+    let host_sk: [u8; 32] = [11; 32]
+    let cli_sk: [u8; 32] = [22; 32]
+    let host_pk = std.crypto.x25519_public(host_sk)
+    let cli_pk = std.crypto.x25519_public(cli_sk)
+    let ss_h = std.crypto.x25519_shared(host_sk, cli_pk)?
+    let ss_c = std.crypto.x25519_shared(cli_sk, host_pk)?
+    let nonce: [u8; 32] = [77; 32]
+    let pin_b = std.bytes.of_str("482917")
+    let p_v4 = compute_auth_challenge_proof_v4(2, nonce, host_pk, cli_pk, pin_b.view_of())
+    let p_diff_flags = compute_auth_challenge_proof_v4(1, nonce, host_pk, cli_pk, pin_b.view_of())
+    let p_diff_cli = compute_auth_challenge_proof_v4(2, nonce, host_pk, host_pk, pin_b.view_of())
+    assert !ct_eq_bytes(p_v4, p_diff_flags)
+    assert !ct_eq_bytes(p_v4, p_diff_cli)
+    let kh = derive_e2ee_v2_keys_v4(ss_h, nonce, p_v4, host_pk, cli_pk)?
+    let kc = derive_e2ee_v2_keys_v4(ss_c, nonce, p_v4, host_pk, cli_pk)?
+    assert ct_eq_bytes(kh.c2h_key, kc.c2h_key)
+    assert ct_eq_bytes(kh.h2c_key, kc.h2c_key)
+    assert ct_eq_bytes(kh.session_id, kc.session_id)
+    let k_bad = derive_e2ee_v2_keys_v4(ss_c, nonce, p_v4, cli_pk, host_pk)?
+    assert !ct_eq_bytes(kh.session_id, k_bad.session_id)
 }
 
 test "aead open rejects u64 max sequence to prevent wraparound" {
@@ -141,9 +213,9 @@ test "e2ee v2 x25519 challenge-response and aes-256-gcm channel with anti-replay
     assert std.crypto.ct_eq(ss_h, ss_c)
 
     let nonce: [u8; 32] = [99; 32]
-    let proof = compute_auth_challenge_proof(nonce, std.bytes.of_str("482917").view_of())
-    let kh = derive_e2ee_v2_keys(ss_h, nonce, proof)?
-    let kc = derive_e2ee_v2_keys(ss_c, nonce, proof)?
+    let proof = compute_auth_challenge_proof_v4(2, nonce, host_pk, cli_pk, std.bytes.of_str("482917").view_of())
+    let kh = derive_e2ee_v2_keys_v4(ss_h, nonce, proof, host_pk, cli_pk)?
+    let kc = derive_e2ee_v2_keys_v4(ss_c, nonce, proof, host_pk, cli_pk)?
 
     let host_ch = AesGcmChannel.from_keys(kh, true)?
     let cli_ch = AesGcmChannel.from_keys(kc, false)?

@@ -128,6 +128,17 @@ test "RTCP TWCC feedback parser counts received and lost packets" {
     push_u16_be(mut fb, 0x8000 | (0b101101u16 << 8))
     let (tot, lost) = parse_twcc_feedback(fb.view_of())
     assert tot == 16 && lost == 2
+
+    // PR #171: truncated feedback declaring 30 packets with only 1 chunk (10 run-length received) reports 10, not 30.
+    let trunc = std.bytes.Bytes.with_capacity(24)
+    trunc.push_byte(0x8f); trunc.push_byte(205); push_u16_be(mut trunc, 5)
+    push_u32_be(mut trunc, 1); push_u32_be(mut trunc, 2)
+    push_u16_be(mut trunc, 200)
+    push_u16_be(mut trunc, 30)
+    trunc.push_byte(0); trunc.push_byte(0); trunc.push_byte(1); trunc.push_byte(2)
+    push_u16_be(mut trunc, 0x200a)
+    let (tr_tot, tr_lost) = parse_twcc_feedback(trunc.view_of())
+    assert tr_tot == 10 && tr_lost == 0
 }
 
 test "ephemeral P-256 X.509 DER certificate generates valid SHA-256 fingerprint" {

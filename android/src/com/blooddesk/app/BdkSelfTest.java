@@ -61,11 +61,29 @@ public final class BdkSelfTest {
                 BdkCrypto.toHex(ssA), "RFC 7748 shared secret A");
         assertEq(BdkCrypto.toHex(ssA), BdkCrypto.toHex(ssB), "RFC 7748 shared secret A==B");
 
-        // 2. AES-256-GCM E2EE v2 session seal/open + anti-replay + tamper rejection
+        // 2. AES-256-GCM E2EE v2 (v4.0.0 bound AuthProof + HKDF) session seal/open + anti-replay + tamper rejection
         byte[] nonce = new byte[32];
         for (int i = 0; i < 32; i++) nonce[i] = (byte) (i + 1);
-        byte[] proof = BdkCrypto.computeAuthProof(nonce, "482917".getBytes(StandardCharsets.UTF_8));
-        byte[][] keys = BdkCrypto.deriveE2eeV2Keys(ssA, nonce, proof);
+        byte[] proof = BdkCrypto.computeAuthProofV4(
+                nonce, bobPk, alicePk, "482917".getBytes(StandardCharsets.UTF_8));
+        byte[] expProofV4 = BdkCrypto.sha256(
+                "BDK-AUTH-V4:".getBytes(StandardCharsets.US_ASCII),
+                new byte[] { 0x02 }, nonce, bobPk, alicePk, "482917".getBytes(StandardCharsets.UTF_8));
+        assertEq(BdkCrypto.toHex(expProofV4), BdkCrypto.toHex(proof), "BDK-AUTH-V4 bound proof");
+        byte[] pbkdf = BdkCrypto.pbkdf2HmacSha256("hunter2", "00112233445566778899aabbccddeeff", 10000);
+        assertTrue(pbkdf.length == 32, "PBKDF2-HMAC-SHA256 32B output");
+        byte[] pbkdf2 = BdkCrypto.pbkdf2HmacSha256("hunter2", "00112233445566778899aabbccddeeff", 10000);
+        assertEq(BdkCrypto.toHex(pbkdf), BdkCrypto.toHex(pbkdf2), "PBKDF2-HMAC-SHA256 deterministic");
+        byte[] pwPrf = BdkCrypto.computeUnattendedProofV4(
+                nonce, bobPk, alicePk, "00112233445566778899aabbccddeeff$10000", "hunter2");
+        byte[] expPwPrf = BdkCrypto.computeAuthProofV4(
+                nonce, bobPk, alicePk, BdkCrypto.toHex(pbkdf).getBytes(StandardCharsets.US_ASCII));
+        assertEq(BdkCrypto.toHex(expPwPrf), BdkCrypto.toHex(pwPrf), "PBKDF2 V4 unattended proof");
+        boolean badIterRejected = false;
+        try { BdkCrypto.pbkdf2HmacSha256("hunter2", "0011", 9999); } catch (Exception expected) { badIterRejected = true; }
+        assertTrue(badIterRejected, "PBKDF2 rejects iter < 10000");
+        byte[][] keys = BdkCrypto.deriveE2eeV2KeysV4(ssA, nonce, proof, bobPk, alicePk);
+        assertTrue(!Arrays.equals(keys[0], keys[1]), "bdk4-c2h != bdk4-h2c");
         BdkCrypto.AesGcmSession hostCh = new BdkCrypto.AesGcmSession(keys[0], keys[1], false);
         BdkCrypto.AesGcmSession cliCh = new BdkCrypto.AesGcmSession(keys[0], keys[1], true);
 
@@ -193,7 +211,21 @@ public final class BdkSelfTest {
         assertTrue(!AppUpdater.isNewerVersion("v3.1.0", "3.1.0"), "semver equal");
         assertTrue(!AppUpdater.isNewerVersion("v3.0.9", "3.1.0"), "semver older");
         assertEq("v3.2.1", AppUpdater.extractTagName("{\"id\":1,\"tag_name\":\"v3.2.1\",\"draft\":false}"), "extract tag_name");
+        assertEq("v4.0.0-nightly.1", AppUpdater.extractTagName("{\"tag_name\":\"v4.0.0-nightly.1\"}"), "extract nightly tag_name");
         assertTrue(AppUpdater.extractTagName("{\"tag_name\":\"v3.2;rm -rf /\"}") == null, "reject unsafe tag_name");
+        String fakeSums = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  other.bin\n"
+                + "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef  blooddesk-android.apk\n";
+        assertEq("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+                AppUpdater.parseSha256Sums(fakeSums, "blooddesk-android.apk"), "SHA256SUMS exact match");
+        assertTrue(AppUpdater.parseSha256Sums(fakeSums, "missing.apk") == null, "SHA256SUMS missing entry");
+        // TOFU pin save, match, mismatch rejection
+        byte[] fakeCert1 = new byte[] { 1, 2, 3, 4, 5 };
+        byte[] fakeCert2 = new byte[] { 9, 8, 7, 6, 5 };
+        String fp1 = BdkClient.verifyOrSaveTofuPin("192.168.1.250", 21118, fakeCert1);
+        assertEq(fp1, BdkClient.verifyOrSaveTofuPin("192.168.1.250", 21118, fakeCert1), "TOFU repeat match");
+        boolean tofuMismatch = false;
+        try { BdkClient.verifyOrSaveTofuPin("192.168.1.250", 21118, fakeCert2); } catch (Exception expected) { tofuMismatch = true; }
+        assertTrue(tofuMismatch, "TOFU mismatch rejected");
 
         // 7b. DNS-over-HTTPS A-record JSON fallback parser (4G carrier NXDOMAIN cache bypass)
         assertEq("104.16.231.132", BdkClient.parseDohIpv4(

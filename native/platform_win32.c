@@ -13,6 +13,7 @@
 #include <mmsystem.h>
 #include <d3d11.h>
 #include <dxgi1_2.h>
+#include <wincodec.h>
 #include <stdint.h>
 #include <stddef.h>
 #include <stdio.h>
@@ -1470,6 +1471,172 @@ int32_t bd_win_clipboard_set(const uint8_t *src, size_t len) {
     return 0;
 }
 
+#define BD_CLIP_PNG_MAX (4u * 1024u * 1024u)
+
+static int win_is_png_magic(const uint8_t *p, size_t n) {
+    static const uint8_t magic[8] = { 0x89u, 0x50u, 0x4Eu, 0x47u, 0x0Du, 0x0Au, 0x1Au, 0x0Au };
+    return p && n >= 8u && memcmp(p, magic, 8u) == 0;
+}
+
+static UINT win_png_clip_fmt(void) {
+    static UINT fmt_png = 0;
+    if (!fmt_png) fmt_png = RegisterClipboardFormatW(L"PNG");
+    return fmt_png;
+}
+
+// Encodes an uncompressed 24/32-bit CF_DIB clipboard payload to PNG via built-in WIC (no extra link libs).
+static int32_t win_dib_to_png(const uint8_t *dib, size_t dib_sz, uint8_t *dst, size_t dst_cap) {
+    if (!dib || dib_sz < sizeof(BITMAPINFOHEADER)) return 0;
+    const BITMAPINFOHEADER *bih = (const BITMAPINFOHEADER *)dib;
+    if (bih->biSize < sizeof(BITMAPINFOHEADER) || bih->biSize > dib_sz) return 0;
+    if (bih->biPlanes != 1 || (bih->biBitCount != 24 && bih->biBitCount != 32)) return 0;
+    if (bih->biCompression != BI_RGB && bih->biCompression != BI_BITFIELDS) return 0;
+    int32_t w = bih->biWidth;
+    int32_t h_raw = bih->biHeight;
+    int top_down = (h_raw < 0);
+    int32_t h = top_down ? -h_raw : h_raw;
+    if (w <= 0 || h <= 0 || w > 8192 || h > 8192) return 0;
+
+    size_t hdr_off = (size_t)bih->biSize;
+    if (bih->biCompression == BI_BITFIELDS && bih->biSize == sizeof(BITMAPINFOHEADER)) {
+        hdr_off += 12u;
+    } else if (bih->biClrUsed > 0) {
+        hdr_off += (size_t)bih->biClrUsed * 4u;
+    }
+    if (hdr_off >= dib_sz) return 0;
+    size_t bpp = (size_t)(bih->biBitCount / 8u);
+    size_t row_stride = (((size_t)w * bpp) + 3u) & ~3u;
+    size_t px_need = row_stride * (size_t)h;
+    if (px_need > dib_sz - hdr_off) return 0;
+
+    // WIC expects top-down rows; flip bottom-up DIBs into a temporary buffer only when needed.
+    const uint8_t *src_px = dib + hdr_off;
+    uint8_t *tmp_px = NULL;
+    if (!top_down) {
+        tmp_px = (uint8_t *)malloc(px_need);
+        if (!tmp_px) return 0;
+        for (int32_t y = 0; y < h; y++) {
+            memcpy(tmp_px + (size_t)y * row_stride, src_px + (size_t)(h - 1 - y) * row_stride, row_stride);
+        }
+        src_px = tmp_px;
+    }
+
+    static const GUID bd_CLSID_WICImagingFactory =
+        { 0xcacaf262, 0x9370, 0x4615, { 0xa1, 0x3b, 0x9f, 0x55, 0x39, 0xda, 0x4c, 0x0a } };
+    static const GUID bd_IID_IWICImagingFactory =
+        { 0xec5ec8a9, 0xc395, 0x4314, { 0x9c, 0x77, 0x54, 0xd7, 0xa9, 0x35, 0xff, 0x70 } };
+    static const GUID bd_GUID_ContainerFormatPng =
+        { 0x1b7cfaf4, 0x713f, 0x473c, { 0xbb, 0xcd, 0x61, 0x37, 0x42, 0x5f, 0xae, 0xaf } };
+    static const GUID bd_GUID_WICPixelFormat24bppBGR =
+        { 0x6fddc324, 0x4e03, 0x4bfe, { 0xb1, 0x85, 0x3d, 0x77, 0x76, 0x8d, 0xc9, 0x0c } };
+    static const GUID bd_GUID_WICPixelFormat32bppBGRA =
+        { 0x6fddc324, 0x4e03, 0x4bfe, { 0xb1, 0x85, 0x3d, 0x77, 0x76, 0x8d, 0xc9, 0x0f } };
+
+    HRESULT hr_co = CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    int uninit = (hr_co == S_OK || hr_co == S_FALSE);
+    IWICImagingFactory *fac = NULL;
+    IStream *stm = NULL;
+    IWICBitmapEncoder *enc = NULL;
+    IWICBitmapFrameEncode *frame = NULL;
+    IWICBitmap *bmp = NULL;
+    int32_t out_len = 0;
+
+    if (FAILED(CoCreateInstance(&bd_CLSID_WICImagingFactory, NULL, CLSCTX_INPROC_SERVER,
+            &bd_IID_IWICImagingFactory, (void **)&fac)) || !fac) goto done;
+    if (FAILED(CreateStreamOnHGlobal(NULL, TRUE, &stm)) || !stm) goto done;
+    if (FAILED(IWICImagingFactory_CreateEncoder(fac, &bd_GUID_ContainerFormatPng, NULL, &enc)) || !enc) goto done;
+    if (FAILED(IWICBitmapEncoder_Initialize(enc, stm, WICBitmapEncoderNoCache))) goto done;
+    if (FAILED(IWICBitmapEncoder_CreateNewFrame(enc, &frame, NULL)) || !frame) goto done;
+    if (FAILED(IWICBitmapFrameEncode_Initialize(frame, NULL))) goto done;
+    if (FAILED(IWICBitmapFrameEncode_SetSize(frame, (UINT)w, (UINT)h))) goto done;
+    WICPixelFormatGUID pf = (bih->biBitCount == 32) ? bd_GUID_WICPixelFormat32bppBGRA : bd_GUID_WICPixelFormat24bppBGR;
+    if (FAILED(IWICBitmapFrameEncode_SetPixelFormat(frame, &pf))) goto done;
+    if (FAILED(IWICImagingFactory_CreateBitmapFromMemory(fac, (UINT)w, (UINT)h, &pf,
+            (UINT)row_stride, (UINT)px_need, (BYTE *)src_px, &bmp)) || !bmp) goto done;
+    if (FAILED(IWICBitmapFrameEncode_WriteSource(frame, (IWICBitmapSource *)bmp, NULL))) goto done;
+    if (FAILED(IWICBitmapFrameEncode_Commit(frame))) goto done;
+    if (FAILED(IWICBitmapEncoder_Commit(enc))) goto done;
+
+    HGLOBAL hg = NULL;
+    if (SUCCEEDED(GetHGlobalFromStream(stm, &hg)) && hg) {
+        SIZE_T sz = GlobalSize(hg);
+        if (sz >= 8u && sz <= BD_CLIP_PNG_MAX && sz <= dst_cap) {
+            const uint8_t *p = (const uint8_t *)GlobalLock(hg);
+            if (p) {
+                if (win_is_png_magic(p, (size_t)sz)) {
+                    memcpy(dst, p, (size_t)sz);
+                    out_len = (int32_t)sz;
+                }
+                GlobalUnlock(hg);
+            }
+        }
+    }
+
+done:
+    if (bmp) IWICBitmap_Release(bmp);
+    if (frame) IWICBitmapFrameEncode_Release(frame);
+    if (enc) IWICBitmapEncoder_Release(enc);
+    if (stm) IStream_Release(stm);
+    if (fac) IWICImagingFactory_Release(fac);
+    if (uninit) CoUninitialize();
+    free(tmp_px);
+    return out_len;
+}
+
+int32_t bd_win_clipboard_get_png(uint8_t *dst, size_t dst_cap) {
+    if (!dst || dst_cap < 8u) return -1;
+    if (!win_open_clipboard_retry()) return -2;
+    if (win_clipboard_is_private()) { CloseClipboard(); return 0; }
+
+    UINT fmt_png = win_png_clip_fmt();
+    if (fmt_png && IsClipboardFormatAvailable(fmt_png)) {
+        HANDLE hdata = GetClipboardData(fmt_png);
+        if (!hdata) { CloseClipboard(); return 0; }
+        size_t sz = GlobalSize(hdata);
+        if (sz < 8u || sz > BD_CLIP_PNG_MAX || sz > dst_cap) { CloseClipboard(); return 0; }
+        const uint8_t *p = (const uint8_t *)GlobalLock(hdata);
+        if (!p) { CloseClipboard(); return -3; }
+        int ok = win_is_png_magic(p, sz);
+        if (ok) memcpy(dst, p, sz);
+        GlobalUnlock(hdata);
+        CloseClipboard();
+        return ok ? (int32_t)sz : 0;
+    }
+
+    if (IsClipboardFormatAvailable(CF_DIB)) {
+        HANDLE hdata = GetClipboardData(CF_DIB);
+        if (!hdata) { CloseClipboard(); return 0; }
+        size_t sz = GlobalSize(hdata);
+        if (sz < sizeof(BITMAPINFOHEADER) || sz > 64u * 1024u * 1024u) { CloseClipboard(); return 0; }
+        const uint8_t *p = (const uint8_t *)GlobalLock(hdata);
+        if (!p) { CloseClipboard(); return -3; }
+        int32_t n = win_dib_to_png(p, sz, dst, dst_cap);
+        GlobalUnlock(hdata);
+        CloseClipboard();
+        return n;
+    }
+
+    CloseClipboard();
+    return 0;
+}
+
+int32_t bd_win_clipboard_set_png(const uint8_t *src, size_t len) {
+    if (!src || len < 8u || len > BD_CLIP_PNG_MAX || !win_is_png_magic(src, len)) return -1;
+    UINT fmt_png = win_png_clip_fmt();
+    if (!fmt_png) return -2;
+    HGLOBAL hmem = GlobalAlloc(GMEM_MOVEABLE, len);
+    if (!hmem) return -3;
+    void *p = GlobalLock(hmem);
+    if (!p) { GlobalFree(hmem); return -4; }
+    memcpy(p, src, len);
+    GlobalUnlock(hmem);
+    if (!win_open_clipboard_retry()) { GlobalFree(hmem); return -5; }
+    EmptyClipboard();
+    if (!SetClipboardData(fmt_png, hmem)) { CloseClipboard(); GlobalFree(hmem); return -6; }
+    CloseClipboard();
+    return 0;
+}
+
 static FILE *win_open_regular_nofollow(const wchar_t *path, int for_write, int truncate, const char *stdio_mode);
 
 static int bd_win_config_path_w(const wchar_t *name, wchar_t out[MAX_PATH]) {
@@ -2895,13 +3062,43 @@ void bd_ask_approval_cancel(void) {
     LeaveCriticalSection(&g_ask_cs);
 }
 
-// ---- Pipe-backed headless remote shell (cmd.exe, Job Object cleanup, non-blocking pipes) ----
-static HANDLE g_sh_proc = NULL;
-static HANDLE g_sh_job  = NULL;
-static HANDLE g_sh_in_w = NULL;
-static HANDLE g_sh_out_r = NULL;
+// ---- ConPTY / pipe-backed headless remote shell (cmd.exe, Job Object cleanup, non-blocking pipes) ----
+#ifndef PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE
+#define PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE 0x00020016
+#endif
+typedef VOID *BD_HPCON;
+typedef HRESULT (WINAPI *PFN_CreatePseudoConsole)(COORD, HANDLE, HANDLE, DWORD, BD_HPCON *);
+typedef HRESULT (WINAPI *PFN_ResizePseudoConsole)(BD_HPCON, COORD);
+typedef VOID (WINAPI *PFN_ClosePseudoConsole)(BD_HPCON);
+
+static HANDLE   g_sh_proc = NULL;
+static HANDLE   g_sh_job  = NULL;
+static HANDLE   g_sh_in_w = NULL;
+static HANDLE   g_sh_out_r = NULL;
+static BD_HPCON g_sh_hpc  = NULL;
+static int      g_conpty_resolved = 0;
+static PFN_CreatePseudoConsole g_pfn_create_hpc = NULL;
+static PFN_ResizePseudoConsole g_pfn_resize_hpc = NULL;
+static PFN_ClosePseudoConsole  g_pfn_close_hpc  = NULL;
+
+static void sh_resolve_conpty(void) {
+    if (g_conpty_resolved) return;
+    g_conpty_resolved = 1;
+    HMODULE k32 = GetModuleHandleW(L"kernel32.dll");
+    if (!k32) return;
+    g_pfn_create_hpc = (PFN_CreatePseudoConsole)(void *)GetProcAddress(k32, "CreatePseudoConsole");
+    g_pfn_resize_hpc = (PFN_ResizePseudoConsole)(void *)GetProcAddress(k32, "ResizePseudoConsole");
+    g_pfn_close_hpc  = (PFN_ClosePseudoConsole)(void *)GetProcAddress(k32, "ClosePseudoConsole");
+}
+
+static uint16_t sh_clamp_cols(uint16_t c) { return c < 20u ? 20u : (c > 500u ? 500u : c); }
+static uint16_t sh_clamp_rows(uint16_t r) { return r < 5u ? 5u : (r > 200u ? 200u : r); }
 
 void bd_shell_close(void) {
+    if (g_sh_hpc && g_pfn_close_hpc) {
+        g_pfn_close_hpc(g_sh_hpc);
+        g_sh_hpc = NULL;
+    }
     if (g_sh_in_w)  { CloseHandle(g_sh_in_w);  g_sh_in_w = NULL; }
     if (g_sh_out_r) { CloseHandle(g_sh_out_r); g_sh_out_r = NULL; }
     if (g_sh_job)   { CloseHandle(g_sh_job);   g_sh_job = NULL; }
@@ -2915,8 +3112,105 @@ void bd_shell_close(void) {
     }
 }
 
+int32_t bd_shell_resize(uint16_t cols, uint16_t rows) {
+    if (!g_sh_hpc || !g_pfn_resize_hpc) return -1;
+    COORD sz;
+    sz.X = (SHORT)sh_clamp_cols(cols);
+    sz.Y = (SHORT)sh_clamp_rows(rows);
+    return SUCCEEDED(g_pfn_resize_hpc(g_sh_hpc, sz)) ? 0 : -1;
+}
+
+static int sh_open_conpty(const wchar_t *cmd_exe, uint16_t cols, uint16_t rows) {
+    sh_resolve_conpty();
+    if (!g_pfn_create_hpc || !g_pfn_resize_hpc || !g_pfn_close_hpc) return 0;
+
+    HANDLE in_r = NULL, in_w = NULL, out_r = NULL, out_w = NULL;
+    if (!CreatePipe(&in_r, &in_w, NULL, 0)) return 0;
+    if (!CreatePipe(&out_r, &out_w, NULL, 0)) { CloseHandle(in_r); CloseHandle(in_w); return 0; }
+
+    COORD sz;
+    sz.X = (SHORT)sh_clamp_cols(cols);
+    sz.Y = (SHORT)sh_clamp_rows(rows);
+    BD_HPCON hpc = NULL;
+    if (FAILED(g_pfn_create_hpc(sz, in_r, out_w, 0, &hpc)) || !hpc) {
+        CloseHandle(in_r); CloseHandle(in_w); CloseHandle(out_r); CloseHandle(out_w);
+        return 0;
+    }
+
+    DWORD pipe_mode = PIPE_NOWAIT;
+    (void)SetNamedPipeHandleState(in_w, &pipe_mode, NULL, NULL);
+
+    SIZE_T attr_sz = 0;
+    InitializeProcThreadAttributeList(NULL, 1, 0, &attr_sz);
+    LPPROC_THREAD_ATTRIBUTE_LIST attr_list = attr_sz > 0
+        ? (LPPROC_THREAD_ATTRIBUTE_LIST)HeapAlloc(GetProcessHeap(), 0, attr_sz)
+        : NULL;
+    if (!attr_list ||
+        !InitializeProcThreadAttributeList(attr_list, 1, 0, &attr_sz) ||
+        !UpdateProcThreadAttribute(attr_list, 0, PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, hpc, sizeof(hpc), NULL, NULL)) {
+        if (attr_list) HeapFree(GetProcessHeap(), 0, attr_list);
+        g_pfn_close_hpc(hpc);
+        CloseHandle(in_r); CloseHandle(in_w); CloseHandle(out_r); CloseHandle(out_w);
+        return 0;
+    }
+
+    HANDLE job = CreateJobObjectW(NULL, NULL);
+    if (job) {
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION jeli;
+        memset(&jeli, 0, sizeof(jeli));
+        jeli.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        if (!SetInformationJobObject(job, JobObjectExtendedLimitInformation, &jeli, sizeof(jeli))) {
+            CloseHandle(job);
+            job = NULL;
+        }
+    }
+
+    wchar_t cmd_line[MAX_PATH + 32];
+    int nc = _snwprintf(cmd_line, MAX_PATH + 32, L"\"%ls\"", cmd_exe);
+    if (nc <= 0 || (size_t)nc >= MAX_PATH + 32) {
+        DeleteProcThreadAttributeList(attr_list);
+        HeapFree(GetProcessHeap(), 0, attr_list);
+        if (job) CloseHandle(job);
+        g_pfn_close_hpc(hpc);
+        CloseHandle(in_r); CloseHandle(in_w); CloseHandle(out_r); CloseHandle(out_w);
+        return 0;
+    }
+
+    STARTUPINFOEXW siex;
+    memset(&siex, 0, sizeof(siex));
+    siex.StartupInfo.cb = sizeof(siex);
+    siex.lpAttributeList = attr_list;
+
+    PROCESS_INFORMATION pi;
+    memset(&pi, 0, sizeof(pi));
+    BOOL ok = CreateProcessW(cmd_exe, cmd_line, NULL, NULL, FALSE,
+        EXTENDED_STARTUPINFO_PRESENT | CREATE_SUSPENDED, NULL, NULL, &siex.StartupInfo, &pi);
+    DeleteProcThreadAttributeList(attr_list);
+    HeapFree(GetProcessHeap(), 0, attr_list);
+    CloseHandle(in_r);
+    CloseHandle(out_w);
+    if (!ok) {
+        if (job) CloseHandle(job);
+        g_pfn_close_hpc(hpc);
+        CloseHandle(in_w);
+        CloseHandle(out_r);
+        return 0;
+    }
+    if (job && !AssignProcessToJobObject(job, pi.hProcess)) {
+        CloseHandle(job);
+        job = NULL;
+    }
+    ResumeThread(pi.hThread);
+    CloseHandle(pi.hThread);
+    g_sh_hpc = hpc;
+    g_sh_proc = pi.hProcess;
+    g_sh_job = job;
+    g_sh_in_w = in_w;
+    g_sh_out_r = out_r;
+    return 1;
+}
+
 int32_t bd_shell_open(uint16_t cols, uint16_t rows) {
-    (void)cols; (void)rows;
     bd_shell_close();
     wchar_t sysdir[MAX_PATH] = {0};
     UINT sn = GetSystemDirectoryW(sysdir, MAX_PATH);
@@ -2924,6 +3218,7 @@ int32_t bd_shell_open(uint16_t cols, uint16_t rows) {
     wchar_t cmd_exe[MAX_PATH + 16];
     int ne = _snwprintf(cmd_exe, MAX_PATH + 16, L"%ls\\cmd.exe", sysdir);
     if (ne <= 0 || (size_t)ne >= MAX_PATH + 16) return -3;
+    if (sh_open_conpty(cmd_exe, cols, rows)) return 0;
     wchar_t cmd_line[MAX_PATH + 32];
     int nc = _snwprintf(cmd_line, MAX_PATH + 32, L"\"%ls\" /Q", cmd_exe);
     if (nc <= 0 || (size_t)nc >= MAX_PATH + 32) return -3;

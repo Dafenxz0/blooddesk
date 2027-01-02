@@ -257,8 +257,23 @@ pub fn build_multi_ip_leaf_p256(
     .Some(cert_der.into_vec())
 }
 
-/// Builds an ephemeral self-signed P-256 TLS 1.3 server with IP SANs for every IPv4 in `san_ips` plus `127.0.0.1`.
-pub fn create_lan_tls_server_multi(san_ips: Vec<str>) -> Option<tls.TlsServer> needs {
+/// Computes the lowercase 64-char SHA-256 hex fingerprint of a DER-encoded X.509 certificate.
+pub fn cert_fingerprint_hex(cert_der: [u8]) -> str {
+    let digest = std.crypto.sha256(cert_der)
+    let out = std.bytes.Bytes.with_capacity(64)
+    for i in 0..32 {
+        let b = digest[i]
+        let hi = (b >> 4) & 0x0f
+        let lo = b & 0x0f
+        out.push_byte(if hi < 10 { '0' + hi } else { 'a' + (hi - 10) })
+        out.push_byte(if lo < 10 { '0' + lo } else { 'a' + (lo - 10) })
+    }
+    out.to_str() ?? ""
+}
+
+/// Builds an ephemeral self-signed P-256 TLS 1.3 server with IP SANs for every IPv4 in `san_ips` plus `127.0.0.1`,
+/// returning both the server and the leaf certificate's lowercase 64-char SHA-256 hex fingerprint.
+pub fn create_lan_tls_server_multi_fp(san_ips: Vec<str>) -> Option<(tls.TlsServer, str)> needs {
     std.sys.Random,
     std.sys.Clock,
 } {
@@ -315,6 +330,7 @@ pub fn create_lan_tls_server_multi(san_ips: Vec<str>) -> Option<tls.TlsServer> n
         .Err(_) => return .None
     }
 
+    let leaf_fp = cert_fingerprint_hex(leaf_der.view_of())
     let chain: Vec<Vec<u8>> = []
     chain.push(move leaf_der)
     chain.push(move ca_der)
@@ -337,7 +353,7 @@ pub fn create_lan_tls_server_multi(san_ips: Vec<str>) -> Option<tls.TlsServer> n
         groups: []
     }
     match try tls.TlsServer.from_config(move cfg) {
-        .Ok(srv) => .Some(move srv)
+        .Ok(srv) => .Some((move srv, leaf_fp))
         .Err(_) => .None
     }
 }
@@ -349,7 +365,10 @@ pub fn create_lan_tls_server(lan_ip: str) -> Option<tls.TlsServer> needs {
 } {
     let ips: Vec<str> = []
     if !lan_ip.is_empty() { ips.push(lan_ip.clone()) }
-    create_lan_tls_server_multi(ips)
+    match move create_lan_tls_server_multi_fp(ips) {
+        .Some((srv, _)) => .Some(move srv)
+        .None => .None
+    }
 }
 
 /// Unified client connection supporting both plain TCP and pure-Blood TLS 1.3 on the same listener port.

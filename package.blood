@@ -2,7 +2,7 @@
 /// rendezvous/relay server, and zero-install browser viewer written in Blood.
 Package {
     name: "blooddesk"
-    version: "3.5.2"
+    version: "4.0.0"
     entry: "blooddesk.main"
     src: "src"
     deps: [
@@ -23,6 +23,8 @@ Package {
             "bd_win_key_unicode",
             "bd_win_clipboard_get",
             "bd_win_clipboard_set",
+            "bd_win_clipboard_get_png",
+            "bd_win_clipboard_set_png",
             "bd_jpeg_encode_rect_rgba",
             "bd_rgba_downscale_2x",
             "bd_h264_init",
@@ -72,6 +74,7 @@ Package {
             "bd_shell_read",
             "bd_shell_write",
             "bd_shell_close",
+            "bd_shell_resize",
             "bd_stdin_poll_read",
         ]
         windows: Link {

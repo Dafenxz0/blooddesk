@@ -112,6 +112,71 @@ public final class BdkCrypto {
         return new String(out);
     }
 
+    /** Computes RFC 2898 PBKDF2-HMAC-SHA256(password, "BDK-PASS-V2:" + saltHex, iter, 32). */
+    public static byte[] pbkdf2HmacSha256(String password, String saltHex, int iter) throws GeneralSecurityException {
+        if (saltHex == null || saltHex.isEmpty() || iter < 10000 || iter > 1000000) {
+            throw new GeneralSecurityException("Invalid PBKDF2 parameters");
+        }
+        byte[] pw = (password != null ? password : "").getBytes(StandardCharsets.UTF_8);
+        byte[] saltPrefix = "BDK-PASS-V2:".getBytes(StandardCharsets.UTF_8);
+        byte[] saltBody = saltHex.getBytes(StandardCharsets.UTF_8);
+        byte[] saltBlock = new byte[saltPrefix.length + saltBody.length + 4];
+        System.arraycopy(saltPrefix, 0, saltBlock, 0, saltPrefix.length);
+        System.arraycopy(saltBody, 0, saltBlock, saltPrefix.length, saltBody.length);
+        saltBlock[saltBlock.length - 1] = 1; // INT(1) big-endian for 32-byte DK
+
+        Mac mac = Mac.getInstance("HmacSHA256");
+        mac.init(new SecretKeySpec(pw.length > 0 ? pw : new byte[] { 0 }, "HmacSHA256"));
+        byte[] u = mac.doFinal(saltBlock);
+        byte[] t = Arrays.copyOf(u, u.length);
+        for (int i = 2; i <= iter; i++) {
+            u = mac.doFinal(u);
+            for (int j = 0; j < t.length; j++) t[j] ^= u[j];
+        }
+        return t;
+    }
+
+    /** Computes SHA-256("BDK-AUTH-V4:" || 0x02 || hostNonce || hostPk || cliPk || secretBytes). */
+    public static byte[] computeAuthProofV4(byte[] hostNonce, byte[] hostPk, byte[] cliPk, byte[] secretBytes)
+            throws GeneralSecurityException {
+        return sha256(
+                "BDK-AUTH-V4:".getBytes(StandardCharsets.US_ASCII),
+                new byte[] { 0x02 },
+                hostNonce,
+                hostPk,
+                cliPk,
+                secretBytes);
+    }
+
+    /** Computes password challenge proof matching v4.0.0 ("<salt_hex>$<iter>" PBKDF2-HMAC-SHA256 or legacy V1). */
+    public static byte[] computeUnattendedProofV4(
+            byte[] hostNonce, byte[] hostPk, byte[] cliPk, String salt, String password)
+            throws GeneralSecurityException {
+        if (salt == null || salt.isEmpty()) return new byte[32];
+        int dollar = salt.indexOf('$');
+        String pwHex;
+        if (dollar > 0) {
+            String saltHex = salt.substring(0, dollar);
+            String iterStr = salt.substring(dollar + 1);
+            if (iterStr.isEmpty()) return new byte[32];
+            for (int i = 0; i < iterStr.length(); i++) {
+                char c = iterStr.charAt(i);
+                if (c < '0' || c > '9') return new byte[32];
+            }
+            int iter;
+            try {
+                iter = Integer.parseInt(iterStr);
+            } catch (NumberFormatException e) {
+                return new byte[32];
+            }
+            if (iter < 10000 || iter > 1000000) return new byte[32];
+            pwHex = toHex(pbkdf2HmacSha256(password, saltHex, iter));
+        } else {
+            pwHex = toHex(sha256(("BDK-PASS-V1:" + salt + ":" + password).getBytes(StandardCharsets.UTF_8)));
+        }
+        return computeAuthProofV4(hostNonce, hostPk, cliPk, pwHex.getBytes(StandardCharsets.US_ASCII));
+    }
+
     /** Computes SHA-256("BDK-AUTH-V2:" || hostNonce || ":" || secretBytes). */
     public static byte[] computeAuthProof(byte[] hostNonce, byte[] secretBytes) throws GeneralSecurityException {
         return sha256(
@@ -140,6 +205,21 @@ public final class BdkCrypto {
         System.arraycopy(ib, 0, msg, 0, ib.length);
         msg[ib.length] = 1;
         return hmacSha256(prk, msg);
+    }
+
+    /** Derives [c2hKey(32), h2cKey(32)] via HKDF-SHA256 matching v4.0.0 `derive_e2ee_v2_keys_v4`. */
+    public static byte[][] deriveE2eeV2KeysV4(
+            byte[] sharedSecret, byte[] hostNonce, byte[] authProof, byte[] hostPk, byte[] cliPk)
+            throws GeneralSecurityException {
+        byte[] salt = new byte[128];
+        System.arraycopy(hostNonce, 0, salt, 0, 32);
+        System.arraycopy(authProof, 0, salt, 32, 32);
+        System.arraycopy(hostPk, 0, salt, 64, 32);
+        System.arraycopy(cliPk, 0, salt, 96, 32);
+        byte[] prk = hmacSha256(salt, sharedSecret);
+        byte[] c2h = hkdfExpand32(prk, "bdk4-c2h");
+        byte[] h2c = hkdfExpand32(prk, "bdk4-h2c");
+        return new byte[][] { c2h, h2c };
     }
 
     /** Derives [c2hKey(32), h2cKey(32)] via HKDF-SHA256 matching `blooddesk.crypto.derive_e2ee_v2_keys`. */

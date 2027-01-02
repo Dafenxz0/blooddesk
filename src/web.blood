@@ -177,6 +177,92 @@ pub fn viewer_manifest() -> str {
     "{\"name\":\"BloodDesk\",\"short_name\":\"BloodDesk\",\"display\":\"fullscreen\",\"orientation\":\"landscape\",\"start_url\":\"/\",\"background_color\":\"#09090C\",\"theme_color\":\"#D9143A\"}"
 }
 
+priv fn has_ci_substr(hay: str, needle_lower: str) -> bool {
+    let n = needle_lower.len()
+    if n == 0 { return true }
+    if hay.len() < n { return false }
+    let lim = hay.len() - n + 1
+    for i in 0..lim {
+        let hit = for j in 0..n {
+            if ascii_lower(hay.byte(i + j)) != needle_lower.byte(j) { break false }
+        } else { true }
+        if hit { return true }
+    }
+    false
+}
+
+priv fn is_ascii_alpha(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+}
+
+priv fn is_tag_delim(c: u8) -> bool {
+    c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '/' || c == '>'
+}
+
+priv fn match_ci_at(s: str, at: u64, lit_lower: str) -> bool {
+    if at + lit_lower.len() > s.len() { return false }
+    for i in 0..lit_lower.len() {
+        if ascii_lower(s.byte(at + i)) != lit_lower.byte(i) { return false }
+    }
+    true
+}
+
+/// Strict allowlist sanitizer for embedded QR SVG markup (only `<svg>`, `<rect>`, `<path>` allowed).
+pub fn is_safe_qr_svg(svg: str) -> bool {
+    let n = svg.len()
+    if n < 11 { return false }
+    if !match_ci_at(svg, 0, "<svg") || !is_tag_delim(svg.byte(4)) { return false }
+    if !match_ci_at(svg, n - 6, "</svg>") { return false }
+    if has_ci_substr(svg, "<script")
+        || has_ci_substr(svg, "javascript:")
+        || has_ci_substr(svg, "vbscript:")
+        || has_ci_substr(svg, "foreignobject")
+        || has_ci_substr(svg, "xlink:href")
+        || has_ci_substr(svg, "href")
+        || has_ci_substr(svg, "src=")
+        || has_ci_substr(svg, "style")
+        || has_ci_substr(svg, "url(")
+        || has_ci_substr(svg, "data:")
+        || has_ci_substr(svg, "&#")
+    {
+        return false
+    }
+    for i in 0..n {
+        let c = svg.byte(i)
+        if c == '<' {
+            if match_ci_at(svg, i + 1, "svg") && i + 4 < n && is_tag_delim(svg.byte(i + 4)) {
+                continue
+            }
+            if match_ci_at(svg, i + 1, "rect") && i + 5 < n && is_tag_delim(svg.byte(i + 5)) {
+                continue
+            }
+            if match_ci_at(svg, i + 1, "path") && i + 5 < n && is_tag_delim(svg.byte(i + 5)) {
+                continue
+            }
+            if match_ci_at(svg, i + 1, "/svg>")
+                || match_ci_at(svg, i + 1, "/rect>")
+                || match_ci_at(svg, i + 1, "/path>")
+            {
+                continue
+            }
+            return false
+        }
+        if ascii_lower(c) == 'o' && i + 2 < n && ascii_lower(svg.byte(i + 1)) == 'n' {
+            if i > 0 && (svg.byte(i - 1) == ' ' || svg.byte(i - 1) == '\t' || svg.byte(i - 1) == '\n' || svg.byte(i - 1) == '\r' || svg.byte(i - 1) == '/' || svg.byte(i - 1) == '"' || svg.byte(i - 1) == '\'') {
+                let k = i + 2
+                while k < n && (is_ascii_alpha(svg.byte(k)) || svg.byte(k) == '-') {
+                    k += 1
+                }
+                while k < n && (svg.byte(k) == ' ' || svg.byte(k) == '\t' || svg.byte(k) == '\n' || svg.byte(k) == '\r') {
+                    k += 1
+                }
+                if k < n && svg.byte(k) == '=' { return false }
+            }
+        }
+    }
+    true
+}
+
 /// Returns the embedded, zero-dependency, zero-install BloodDesk HTML5 Canvas Web Viewer.
 /// Uses parallel `DecompressionStream('deflate-raw')` tile decoding, live RTT ping telemetry,
 /// desktop + Android touch gestures, clipboard push, and tactile darkroom instrument chrome.
@@ -189,7 +275,7 @@ pub fn viewer_html(
 ) -> str {
     let safe_id = html_escape(device_id_label)
     let safe_pair = html_escape(pair_code)
-    let safe_qr = if qr_svg.is_empty() || qr_svg.starts_with("<svg") { qr_svg } else { "" }
+    let safe_qr = if !qr_svg.is_empty() && is_safe_qr_svg(qr_svg) { qr_svg } else { "" }
     let head = """
 <!doctype html>
 <html lang="en">
@@ -428,6 +514,7 @@ pub fn viewer_html(
     <div class="dock-id">
       <span id="statusDot" class="dot"></span>
       <span class="hide-sm" id="hostAlias" style="cursor:pointer">$safe_id</span>
+      <span class="badge-ro" id="e2eeBadge" style="display:none;background:rgba(16,185,129,0.14);border-color:rgba(16,185,129,0.4);color:#6ee7b7;align-items:center;gap:4px" title="End-to-end encrypted (X25519 + AES-256-GCM)"><svg width="10" height="10" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><rect x="3" y="7" width="10" height="7" rx="1.5"/><path d="M5.5 7V5a2.5 2.5 0 0 1 5 0v2"/></svg>E2EE</span>
       <span class="badge-ro" id="roBadge" style="display:none">View only</span>
     </div>
     <div class="stats" id="statsBar" aria-label="Metrics">
@@ -487,6 +574,12 @@ pub fn viewer_html(
   <div class="pop-row">
     <button class="btn primary" id="clipSendBtn" type="button">Send to PC</button>
     <button class="btn" id="clipPullBtn" type="button">Pull from PC</button>
+  </div>
+  <div id="clipImgWrap" style="display:none;margin-top:8px;padding-top:8px;border-top:1px solid var(--border)">
+    <img id="clipImgPrev" alt="Received clipboard image" style="max-width:100%;max-height:110px;border-radius:6px;display:block;margin:0 auto 6px" />
+    <div class="pop-row">
+      <a class="btn solid" id="clipImgDl" download="clipboard.png" style="text-decoration:none">Save PNG</a>
+    </div>
   </div>
 </div>
 
@@ -727,7 +820,21 @@ pub fn viewer_html(
   let connState = 'idle', authRejected = false;
   let allowControl = true, actualScale = false, audioOn = false, matchActive = false, httpToken = '';
   let monCount = 1, activeMon = 0, nextXferId = 1;
-  let challengeNonce = null, challengeSalt = '';
+  let challengeNonce = null, challengeHostPk = null, challengeSalt = '';
+  let authSeq = 0;
+  let e2eeCliSk = null, e2eeCliPk = null, e2eePinProof = null, e2eePwProof = null;
+  let e2eeActive = false, e2eePending = null, e2eeKeyPair = null;
+  let e2eeTxSeq = 1, e2eeRxNextSeq = 1, e2eeTxChain = Promise.resolve(), e2eeRxChain = Promise.resolve();
+  let e2eeTxQueue = [], lastClipImgUrl = '';
+  const e2eeBadge = document.getElementById('e2eeBadge');
+  const clipImgWrap = document.getElementById('clipImgWrap');
+  const clipImgPrev = document.getElementById('clipImgPrev');
+  const clipImgDl = document.getElementById('clipImgDl');
+  const MAX_CLIP_IMAGE_BYTES = 4 * 1024 * 1024;
+  function isPngBytes(u8) {
+    return u8 && u8.length >= 8 && u8[0] === 0x89 && u8[1] === 0x50 && u8[2] === 0x4e && u8[3] === 0x47
+      && u8[4] === 0x0d && u8[5] === 0x0a && u8[6] === 0x1a && u8[7] === 0x0a;
+  }
   let frames = 0, bytesRx = 0, lastStat = performance.now();
   let lastMoveSent = 0, moveTimer = 0, pendingMove = null, decoding = false, frameQueue = [];
   let qualMode = location.protocol === 'https:' ? 2 : 1;
@@ -796,25 +903,242 @@ pub fn viewer_html(
     return out;
   }
   function bytesHex(u8) { let s=''; for (const b of u8) s += (b < 16 ? '0' : '') + b.toString(16); return s; }
-  function authProofBytes(nonce, secretBytes) {
-    const p1 = new TextEncoder().encode('BDK-AUTH-V2:');
-    const buf = new Uint8Array(p1.length + nonce.length + 1 + secretBytes.length);
-    buf.set(p1, 0); buf.set(nonce, p1.length); buf[p1.length + nonce.length] = 58; buf.set(secretBytes, p1.length + nonce.length + 1);
+  function isAllZeroBytes(u8) { let z = 0; for (let i = 0; i < u8.length; i++) z |= u8[i]; return z === 0; }
+  // Pure-JS RFC 7748 X25519 using BigInt (works in all modern browsers and plain HTTP origins).
+  const X25519_P = (1n << 255n) - 19n;
+  const X25519_A24 = 121665n;
+  const X25519_BASE = new Uint8Array(32); X25519_BASE[0] = 9;
+  function feMod(a) { const r = a % X25519_P; return r < 0n ? r + X25519_P : r; }
+  function fePow(base, exp) {
+    let res = 1n, b = feMod(base), e = exp;
+    while (e > 0n) { if (e & 1n) res = (res * b) % X25519_P; b = (b * b) % X25519_P; e >>= 1n; }
+    return res;
+  }
+  function x25519(sk, uBytes) {
+    const k = new Uint8Array(32); k.set(sk);
+    k[0] &= 248; k[31] &= 127; k[31] |= 64;
+    let kVal = 0n; for (let i = 31; i >= 0; i--) kVal = (kVal << 8n) | BigInt(k[i]);
+    const ub = new Uint8Array(32); ub.set(uBytes); ub[31] &= 127;
+    let x1 = 0n; for (let i = 31; i >= 0; i--) x1 = (x1 << 8n) | BigInt(ub[i]);
+    x1 %= X25519_P;
+    let x2 = 1n, z2 = 0n, x3 = x1, z3 = 1n, swap = 0n;
+    for (let t = 254; t >= 0; t--) {
+      const kt = (kVal >> BigInt(t)) & 1n;
+      if (swap ^ kt) { [x2, x3] = [x3, x2]; [z2, z3] = [z3, z2]; }
+      swap = kt;
+      const A = feMod(x2 + z2), AA = (A * A) % X25519_P;
+      const B = feMod(x2 - z2), BB = (B * B) % X25519_P;
+      const E = feMod(AA - BB);
+      const C = feMod(x3 + z3), D = feMod(x3 - z3);
+      const DA = (D * A) % X25519_P, CB = (C * B) % X25519_P;
+      const s1 = feMod(DA + CB), s2 = feMod(DA - CB);
+      x3 = (s1 * s1) % X25519_P;
+      z3 = (x1 * ((s2 * s2) % X25519_P)) % X25519_P;
+      x2 = (AA * BB) % X25519_P;
+      z2 = (E * feMod(AA + ((X25519_A24 * E) % X25519_P))) % X25519_P;
+    }
+    if (swap) { [x2, x3] = [x3, x2]; [z2, z3] = [z3, z2]; }
+    const r = (x2 * fePow(z2, X25519_P - 2n)) % X25519_P;
+    const out = new Uint8Array(32);
+    let tmp = r; for (let i = 0; i < 32; i++) { out[i] = Number(tmp & 0xffn); tmp >>= 8n; }
+    return out;
+  }
+  function hmacSha256(key, msg) {
+    const k = key.length > 64 ? sha256Bytes(key) : key;
+    const ipad = new Uint8Array(64 + msg.length), opad = new Uint8Array(96);
+    for (let i = 0; i < 64; i++) { const kb = i < k.length ? k[i] : 0; ipad[i] = kb ^ 0x36; opad[i] = kb ^ 0x5c; }
+    ipad.set(msg, 64);
+    opad.set(sha256Bytes(ipad), 64);
+    return sha256Bytes(opad);
+  }
+  function pbkdf2HmacSha256Js(pass, salt, iter) {
+    const s1 = new Uint8Array(salt.length + 4); s1.set(salt, 0); s1[salt.length + 3] = 1;
+    let u = hmacSha256(pass, s1);
+    const t = new Uint8Array(u);
+    for (let c = 1; c < iter; c++) { u = hmacSha256(pass, u); for (let i = 0; i < 32; i++) t[i] ^= u[i]; }
+    return t;
+  }
+  async function pbkdf2HmacSha256(pass, salt, iter) {
+    if (globalThis.crypto && crypto.subtle && crypto.subtle.deriveBits) {
+      const k = await crypto.subtle.importKey('raw', pass, 'PBKDF2', false, ['deriveBits']);
+      const bits = await crypto.subtle.deriveBits({ name: 'PBKDF2', salt, iterations: iter, hash: 'SHA-256' }, k, 256);
+      return new Uint8Array(bits);
+    }
+    return pbkdf2HmacSha256Js(pass, salt, iter);
+  }
+  function hkdfExpand32(prk, infoStr) {
+    const info = textEnc.encode(infoStr);
+    const b = new Uint8Array(info.length + 1); b.set(info, 0); b[info.length] = 1;
+    return hmacSha256(prk, b);
+  }
+  // Pure-JS AES-256-GCM fallback (crypto.subtle is always preferred on HTTPS/localhost).
+  const AES_SB = (() => {
+    const s = new Uint8Array(256);
+    const m = (a, b) => { let r = 0; for (let i = 0; i < 8; i++) { if (b & 1) r ^= a; a = (a << 1) ^ (a & 128 ? 0x11b : 0); b >>= 1; } return r; };
+    const inv = (a) => { if (!a) return 0; let p = 1, e = 254; while (e) { if (e & 1) p = m(p, a); a = m(a, a); e >>= 1; } return p; };
+    for (let i = 0; i < 256; i++) { let q = inv(i), v = q; for (let j = 0; j < 4; j++) v ^= (q = ((q << 1) | (q >>> 7)) & 255); s[i] = v ^ 0x63; }
+    return s;
+  })();
+  const gMul8 = (a, b) => { let r = 0; for (let i = 0; i < 8; i++) { if (b & 1) r ^= a; a = (a << 1) ^ (a & 128 ? 0x11b : 0); b >>= 1; } return r; };
+  function aes256Expand(k) {
+    const rk = new Uint8Array(240); rk.set(k); let rc = 1;
+    for (let w = 8; w < 60; w++) {
+      let t0 = rk[w*4-4], t1 = rk[w*4-3], t2 = rk[w*4-2], t3 = rk[w*4-1];
+      if ((w & 7) === 0) { const q = t0; t0 = AES_SB[t1] ^ rc; t1 = AES_SB[t2]; t2 = AES_SB[t3]; t3 = AES_SB[q]; rc = gMul8(rc, 2); }
+      else if ((w & 7) === 4) { t0 = AES_SB[t0]; t1 = AES_SB[t1]; t2 = AES_SB[t2]; t3 = AES_SB[t3]; }
+      const p = (w - 8) * 4, d = w * 4;
+      rk[d] = rk[p] ^ t0; rk[d+1] = rk[p+1] ^ t1; rk[d+2] = rk[p+2] ^ t2; rk[d+3] = rk[p+3] ^ t3;
+    }
+    return rk;
+  }
+  function aes256Enc(rk, inp) {
+    const s = new Uint8Array(16);
+    for (let i = 0; i < 16; i++) s[i] = inp[i] ^ rk[i];
+    for (let r = 1; r <= 14; r++) {
+      for (let i = 0; i < 16; i++) s[i] = AES_SB[s[i]];
+      let t = s[1]; s[1] = s[5]; s[5] = s[9]; s[9] = s[13]; s[13] = t;
+      t = s[2]; s[2] = s[10]; s[10] = t; t = s[6]; s[6] = s[14]; s[14] = t;
+      t = s[15]; s[15] = s[11]; s[11] = s[7]; s[7] = s[3]; s[3] = t;
+      if (r < 14) for (let c = 0; c < 4; c++) {
+        const i = c * 4, a0 = s[i], a1 = s[i+1], a2 = s[i+2], a3 = s[i+3], x = a0 ^ a1 ^ a2 ^ a3;
+        s[i] ^= x ^ gMul8(a0 ^ a1, 2); s[i+1] ^= x ^ gMul8(a1 ^ a2, 2); s[i+2] ^= x ^ gMul8(a2 ^ a3, 2); s[i+3] ^= x ^ gMul8(a3 ^ a0, 2);
+      }
+      const o = r * 16; for (let i = 0; i < 16; i++) s[i] ^= rk[o + i];
+    }
+    return s;
+  }
+  function gf128Mul(x, y) {
+    const z = new Uint8Array(16), v = new Uint8Array(y);
+    for (let i = 0; i < 16; i++) for (let b = 7; b >= 0; b--) {
+      if ((x[i] >>> b) & 1) for (let j = 0; j < 16; j++) z[j] ^= v[j];
+      const lsb = v[15] & 1;
+      for (let j = 15; j > 0; j--) v[j] = (v[j] >>> 1) | ((v[j-1] & 1) << 7);
+      v[0] >>>= 1; if (lsb) v[0] ^= 0xe1;
+    }
+    return z;
+  }
+  function ghash128(H, aad, ct) {
+    let y = new Uint8Array(16), blk = new Uint8Array(16);
+    const feed = (arr) => {
+      for (let o = 0; o < arr.length; o += 16) {
+        blk.fill(0); blk.set(arr.subarray(o, Math.min(arr.length, o + 16)));
+        for (let i = 0; i < 16; i++) y[i] ^= blk[i];
+        y = gf128Mul(y, H);
+      }
+    };
+    feed(aad); feed(ct);
+    const dv = new DataView(blk.buffer); blk.fill(0);
+    dv.setUint32(0, Math.floor((aad.length * 8) / 4294967296), false); dv.setUint32(4, (aad.length * 8) >>> 0, false);
+    dv.setUint32(8, Math.floor((ct.length * 8) / 4294967296), false); dv.setUint32(12, (ct.length * 8) >>> 0, false);
+    for (let i = 0; i < 16; i++) y[i] ^= blk[i];
+    return gf128Mul(y, H);
+  }
+  async function gcmKeyInit(rawKey) {
+    if (globalThis.crypto && crypto.subtle && crypto.subtle.importKey) {
+      return { subtle: await crypto.subtle.importKey('raw', rawKey, { name: 'AES-GCM' }, false, ['encrypt', 'decrypt']) };
+    }
+    const rk = aes256Expand(rawKey);
+    return { rk, H: aes256Enc(rk, new Uint8Array(16)) };
+  }
+  async function gcmSeal(k, iv, aad, pt) {
+    if (k.subtle) {
+      return new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv, additionalData: aad, tagLength: 128 }, k.subtle, pt));
+    }
+    const j0 = new Uint8Array(16); j0.set(iv, 0); j0[15] = 1;
+    const ctr = new Uint8Array(j0), out = new Uint8Array(pt.length + 16);
+    for (let o = 0; o < pt.length; o += 16) {
+      for (let j = 15; j >= 12; j--) if (++ctr[j]) break;
+      const ks = aes256Enc(k.rk, ctr), lim = Math.min(16, pt.length - o);
+      for (let i = 0; i < lim; i++) out[o + i] = pt[o + i] ^ ks[i];
+    }
+    const s = ghash128(k.H, aad, out.subarray(0, pt.length)), mask = aes256Enc(k.rk, j0);
+    for (let i = 0; i < 16; i++) out[pt.length + i] = s[i] ^ mask[i];
+    return out;
+  }
+  async function gcmOpen(k, iv, aad, ctTag) {
+    if (k.subtle) {
+      try {
+        return new Uint8Array(await crypto.subtle.decrypt({ name: 'AES-GCM', iv, additionalData: aad, tagLength: 128 }, k.subtle, ctTag));
+      } catch { return null; }
+    }
+    if (ctTag.length < 16) return null;
+    const n = ctTag.length - 16, ct = ctTag.subarray(0, n), tag = ctTag.subarray(n);
+    const j0 = new Uint8Array(16); j0.set(iv, 0); j0[15] = 1;
+    const s = ghash128(k.H, aad, ct), mask = aes256Enc(k.rk, j0);
+    let diff = 0; for (let i = 0; i < 16; i++) diff |= (s[i] ^ mask[i]) ^ tag[i];
+    if (diff !== 0) return null;
+    const ctr = new Uint8Array(j0), pt = new Uint8Array(n);
+    for (let o = 0; o < n; o += 16) {
+      for (let j = 15; j >= 12; j--) if (++ctr[j]) break;
+      const ks = aes256Enc(k.rk, ctr), lim = Math.min(16, n - o);
+      for (let i = 0; i < lim; i++) pt[o + i] = ct[o + i] ^ ks[i];
+    }
+    return pt;
+  }
+  const E2EE_AAD = new Uint8Array([66, 68, 75, 50]); // "BDK2"
+  function makeNonceV2(dir, seq) {
+    const n = new Uint8Array(12);
+    n[0] = 66; n[1] = 68; n[2] = 50; n[3] = dir; // "BD2" || dir || u64_le(seq)
+    const dv = new DataView(n.buffer);
+    dv.setUint32(4, seq >>> 0, true);
+    dv.setUint32(8, Math.floor(seq / 4294967296), true);
+    return n;
+  }
+  function authProofBytesV4(nonce, hostPk, cliPk, secretBytes) {
+    const pre = textEnc.encode('BDK-AUTH-V4:');
+    const buf = new Uint8Array(pre.length + 1 + 32 + 32 + 32 + secretBytes.length);
+    let o = 0;
+    buf.set(pre, o); o += pre.length;
+    buf[o++] = 2;
+    buf.set(nonce, o); o += 32;
+    buf.set(hostPk, o); o += 32;
+    buf.set(cliPk, o); o += 32;
+    buf.set(secretBytes, o);
     return sha256Bytes(buf);
   }
-  function sendChallengeAuth() {
-    if (!challengeNonce || !ws || ws.readyState !== 1) return;
+  async function deriveE2eeV4Keys(shared, nonce, proof, hostPk, cliPk) {
+    const salt = new Uint8Array(128);
+    salt.set(nonce, 0); salt.set(proof, 32); salt.set(hostPk, 64); salt.set(cliPk, 96);
+    const prk = hmacSha256(salt, shared);
+    const c2hRaw = hkdfExpand32(prk, 'bdk4-c2h');
+    const h2cRaw = hkdfExpand32(prk, 'bdk4-h2c');
+    return { c2h: await gcmKeyInit(c2hRaw), h2c: await gcmKeyInit(h2cRaw) };
+  }
+  function resetE2ee() {
+    authSeq++;
+    e2eeActive = false; e2eePending = null; e2eeKeyPair = null;
+    e2eeCliSk = null; e2eeCliPk = null; e2eePinProof = null; e2eePwProof = null;
+    e2eeTxSeq = 1; e2eeRxNextSeq = 1; e2eeTxChain = Promise.resolve(); e2eeRxChain = Promise.resolve();
+    e2eeTxQueue.length = 0;
+    if (e2eeBadge) e2eeBadge.style.display = 'none';
+  }
+  async function sendChallengeAuth() {
+    if (!challengeNonce || !challengeHostPk || !ws || ws.readyState !== 1) return;
+    const mySeq = ++authSeq, sock = ws;
     const secStr = pinInput.value.trim();
-    const te = new TextEncoder();
-    const pinP = authProofBytes(challengeNonce, te.encode(secStr));
+    const te = textEnc;
+    const cliSk = crypto.getRandomValues(new Uint8Array(32));
+    const cliPk = x25519(cliSk, X25519_BASE);
+    const pinP = authProofBytesV4(challengeNonce, challengeHostPk, cliPk, te.encode(secStr));
     let passP = new Uint8Array(32);
     if (challengeSalt) {
-      const pwHex = bytesHex(sha256Bytes(te.encode('BDK-PASS-V1:' + challengeSalt + ':' + secStr)));
-      passP = authProofBytes(challengeNonce, te.encode(pwHex));
+      const dol = challengeSalt.indexOf('$');
+      let pwHex = '';
+      if (dol > 0) {
+        const saltHex = challengeSalt.slice(0, dol);
+        const iter = Math.max(1, Math.min(5000000, parseInt(challengeSalt.slice(dol + 1), 10) || 100000));
+        pwHex = bytesHex(await pbkdf2HmacSha256(te.encode(secStr), te.encode('BDK-PASS-V2:' + saltHex), iter));
+      } else {
+        pwHex = bytesHex(sha256Bytes(te.encode('BDK-PASS-V1:' + challengeSalt + ':' + secStr)));
+      }
+      if (mySeq !== authSeq || ws !== sock || sock.readyState !== 1) return;
+      passP = authProofBytesV4(challengeNonce, challengeHostPk, cliPk, te.encode(pwHex));
     }
-    const pl = new Uint8Array(64);
-    pl.set(pinP, 0); pl.set(passP, 32);
-    sendPacketFlags(4, 1, pl);
+    if (mySeq !== authSeq || ws !== sock || sock.readyState !== 1) return;
+    e2eeCliSk = cliSk; e2eeCliPk = cliPk; e2eePinProof = pinP; e2eePwProof = passP;
+    const pl = new Uint8Array(96);
+    pl.set(cliPk, 0); pl.set(pinP, 32); pl.set(passP, 64);
+    if (sock.readyState === 1) sock.send(buildRawBdk(4, 2, 0, pl));
   }
 
   // On-demand Web Audio IMA-ADPCM 24 kHz mono player
@@ -1376,14 +1700,36 @@ pub fn viewer_html(
     } finally { decoding = false; }
   }
 
-  function sendPacketFlags(kind, flags, pl) {
-    if (!ws || ws.readyState !== 1) return;
+  function buildRawBdk(kind, flags, seq, pl) {
     const out = new Uint8Array(16 + pl.length);
     const dv = new DataView(out.buffer);
     out[0] = 66; out[1] = 68; out[2] = 75; out[3] = 49;
-    out[4] = kind; out[5] = flags; dv.setUint32(12, pl.length, true);
+    out[4] = kind; out[5] = flags; dv.setUint32(8, seq >>> 0, true); dv.setUint32(12, pl.length, true);
     out.set(pl, 16);
-    ws.send(out);
+    return out;
+  }
+  function sendPacketEncrypted(sock, kind, flags, plCopy) {
+    if (!sock || sock.readyState !== 1 || !e2eeKeyPair) return;
+    const seq = e2eeTxSeq++;
+    const kp = e2eeKeyPair;
+    e2eeTxChain = e2eeTxChain.then(async () => {
+      if (ws !== sock || sock.readyState !== 1 || !e2eeActive) return;
+      const inner = buildRawBdk(kind, flags, 0, plCopy);
+      const ct = await gcmSeal(kp.c2h, makeNonceV2(2, seq), E2EE_AAD, inner);
+      if (ws !== sock || sock.readyState !== 1) return;
+      sock.send(buildRawBdk(15, 1, seq, ct));
+    }).catch(() => {});
+  }
+  function flushE2eeTxQueue() {
+    if (!e2eeActive || !ws || ws.readyState !== 1) return;
+    const q = e2eeTxQueue.splice(0, e2eeTxQueue.length);
+    for (const [k, f, p] of q) sendPacketEncrypted(ws, k, f, p);
+  }
+  function sendPacketFlags(kind, flags, pl) {
+    if (!ws || ws.readyState !== 1) return;
+    if (e2eeActive) { sendPacketEncrypted(ws, kind, flags, new Uint8Array(pl)); return; }
+    if (e2eePending) { if (e2eeTxQueue.length < 64) e2eeTxQueue.push([kind, flags, new Uint8Array(pl)]); return; }
+    ws.send(buildRawBdk(kind, flags, 0, pl));
   }
   function sendPacket(kind, pl) { sendPacketFlags(kind, 0, pl); }
   function sendPing() {
@@ -1531,7 +1877,8 @@ pub fn viewer_html(
     connState = 'connecting';
     connectBtn.disabled = true;
     connectBtn.textContent = T().connecting;
-    challengeNonce = null; challengeSalt = ''; frameQueue.length = 0;
+    resetE2ee();
+    challengeNonce = null; challengeHostPk = null; challengeSalt = ''; frameQueue.length = 0;
     const proto = location.protocol === 'https:' ? 'wss://' : 'ws://';
     const sock = new WebSocket(proto + location.host + '/ws');
     ws = sock;
@@ -1543,100 +1890,187 @@ pub fn viewer_html(
       lastRxMs = performance.now();
       staleNotified = false;
     };
-    sock.onmessage = async (ev) => {
+    sock.onmessage = (ev) => {
       if (ws !== sock) return;
-      lastRxMs = performance.now();
-      if (staleNotified) {
-        staleNotified = false;
-        if (connState === 'live') { dot.classList.remove('err'); dot.classList.add('live'); }
-        clearTimeout(toastTimer); toastEl.classList.remove('show');
-      }
-      if (!(ev.data instanceof ArrayBuffer)) return;
-      bytesRx += ev.data.byteLength;
-      const dv = new DataView(ev.data);
-      if (dv.byteLength < 16) return;
-      if (dv.getUint8(0) !== 66 || dv.getUint8(1) !== 68 || dv.getUint8(2) !== 75 || dv.getUint8(3) !== 49) return;
-      const kind = dv.getUint8(4), plen = dv.getUint32(12, true);
-      if (16 + plen > dv.byteLength) return;
-      if (kind === 3 && plen >= 65) {
-        challengeNonce = new Uint8Array(ev.data, 16, 32);
-        const slen = dv.getUint8(16 + 64);
-        challengeSalt = (slen > 0 && 65 + slen <= plen) ? new TextDecoder().decode(new Uint8Array(ev.data, 16 + 65, slen)) : '';
-        sendChallengeAuth();
-      } else if (kind === 5) {
-        connState = 'live';
-        wasAuthed = true;
-        userDisconnect = false;
-        staleNotified = false;
-        reconnectDelay = 1000;
-        clearTimeout(reconnectTimer); reconnectTimer = 0;
+      e2eeRxChain = e2eeRxChain.then(async () => {
+        if (ws !== sock) return;
         lastRxMs = performance.now();
-        lastPingSent = lastRxMs;
-        connectBtn.disabled = false;
-        connectBtn.textContent = T().connect;
-        httpToken = plen > 0 ? new TextDecoder().decode(new Uint8Array(ev.data, 16, plen)) : '';
-        overlay.classList.add('hidden');
-        dockWrap.classList.remove('hidden-ui');
-        dot.classList.remove('err'); dot.classList.add('live');
-        canvas.focus(); sendPing();
-        fetchHostStatus();
-        // Sync current client quality preference to the fresh host session so reconnects never desync.
-        sendPacket(26, new Uint8Array([qualMode]));
-        clearInterval(pingTimer); pingTimer = setInterval(heartbeat, 1000);
-        if (qualMode !== 0) startBloodRtc(); else stopBloodRtc();
-      } else if (kind === 33 && plen > 0 && pc) {
-        const ansSdp = new TextDecoder().decode(new Uint8Array(ev.data, 16, plen));
-        pc.setRemoteDescription({ type: 'answer', sdp: ansSdp }).catch(() => { failBloodRtc(); });
-      } else if (kind === 7) {
-        errEl.textContent = T().waitingApproval;
-        connectBtn.disabled = true;
-        connectBtn.textContent = T().connecting;
-      } else if (kind === 6) {
-        authRejected = true;
-        wasAuthed = false;
-        initRetryLeft = 0;
-        clearTimeout(reconnectTimer); reconnectTimer = 0;
-        connectBtn.disabled = false;
-        connectBtn.textContent = T().connect;
-        const msg = plen > 0 ? new TextDecoder().decode(new Uint8Array(ev.data, 16, plen)) : '';
-        errEl.textContent = msg === 'locked' ? T().locked : (msg === 'busy' ? T().busy : (msg === 'taken_over' ? T().takenOver : (msg === 'denied' ? T().denied : T().badPin)));
-        dot.classList.add('err'); pinInput.select();
-      } else if (kind === 16 && plen >= 2) {
-        monCount = dv.getUint8(16); activeMon = dv.getUint8(17);
-        monBtn.style.display = monCount > 1 ? '' : 'none';
-        monBtn.textContent = 'Mon ' + (activeMon + 1) + '/' + monCount;
-      } else if (kind === 17 && plen >= 5) {
-        playAdpcmFrame(new Uint8Array(ev.data, 16, plen));
-      } else if (kind === 17 && plen === 0) {
-        audioOn = false;
-        audioBtn.classList.remove('on');
-        showToast(T().audioUnavail);
-      } else if (kind === 24) {
-        if (plen > 0) {
-          const txt = new TextDecoder().decode(new Uint8Array(ev.data, 16, plen));
-          clipText.value = txt;
-          navigator.clipboard?.writeText(txt).catch(() => {});
-          showToast(T().pulled);
-        } else {
-          clipText.value = '';
+        if (staleNotified) {
+          staleNotified = false;
+          if (connState === 'live') { dot.classList.remove('err'); dot.classList.add('live'); }
+          clearTimeout(toastTimer); toastEl.classList.remove('show');
         }
-      } else if (kind === 41 && plen >= 8) {
-        const ms = Math.max(0.1, performance.now() - dv.getFloat64(16, true));
-        rttEl.textContent = ms < 10 ? ms.toFixed(1) : String(Math.round(ms));
-      } else if (kind === 10 || kind === 11 || kind === 12 || kind === 14) {
-        await processFrameQueue(kind, dv.getUint32(8, true), dv, plen);
-      }
-      const now = performance.now();
-      if (now - lastStat >= 1000) {
-        fpsEl.textContent = String(frames);
-        setBandwidth(bytesRx);
-        frames = 0; bytesRx = 0; lastStat = now;
-      }
+        if (!(ev.data instanceof ArrayBuffer)) return;
+        bytesRx += ev.data.byteLength;
+        let dv = new DataView(ev.data);
+        if (dv.byteLength < 16) return;
+        if (dv.getUint8(0) !== 66 || dv.getUint8(1) !== 68 || dv.getUint8(2) !== 75 || dv.getUint8(3) !== 49) return;
+        let kind = dv.getUint8(4), flags = dv.getUint8(5), seq = dv.getUint32(8, true), plen = dv.getUint32(12, true);
+        if (16 + plen > dv.byteLength) return;
+        let frameBuf = ev.data, frameOff = 16;
+        if (e2eeActive || e2eePending) {
+          if (kind !== 15) return;
+          if (seq < e2eeRxNextSeq) return;
+          const encBytes = new Uint8Array(ev.data, 16, plen);
+          const rxNonce = makeNonceV2(1, seq);
+          let plain = null;
+          if (e2eePending) {
+            plain = await gcmOpen(e2eePending.pin.h2c, rxNonce, E2EE_AAD, encBytes);
+            if (ws !== sock) return;
+            if (plain) {
+              e2eeKeyPair = e2eePending.pin;
+            } else if (e2eePending.pw) {
+              plain = await gcmOpen(e2eePending.pw.h2c, rxNonce, E2EE_AAD, encBytes);
+              if (ws !== sock) return;
+              if (plain) e2eeKeyPair = e2eePending.pw;
+            }
+            if (!plain) {
+              authRejected = true; wasAuthed = false;
+              errEl.textContent = T().badPin; dot.classList.add('err');
+              try { sock.close(); } catch {}
+              return;
+            }
+            e2eePending = null;
+            e2eeActive = true;
+            e2eeRxNextSeq = seq + 1;
+            if (e2eeBadge) e2eeBadge.style.display = 'inline-flex';
+            flushE2eeTxQueue();
+          } else {
+            plain = await gcmOpen(e2eeKeyPair.h2c, rxNonce, E2EE_AAD, encBytes);
+            if (ws !== sock) return;
+            if (!plain) { try { sock.close(); } catch {} return; }
+            e2eeRxNextSeq = seq + 1;
+          }
+          if (plain.byteLength < 16) return;
+          dv = new DataView(plain.buffer, plain.byteOffset, plain.byteLength);
+          if (dv.getUint8(0) !== 66 || dv.getUint8(1) !== 68 || dv.getUint8(2) !== 75 || dv.getUint8(3) !== 49) return;
+          kind = dv.getUint8(4); flags = dv.getUint8(5); seq = dv.getUint32(8, true); plen = dv.getUint32(12, true);
+          if (16 + plen !== dv.byteLength) return;
+          frameBuf = plain.buffer; frameOff = plain.byteOffset + 16;
+        }
+        if (kind === 3 && plen >= 65) {
+          challengeNonce = new Uint8Array(frameBuf.slice(frameOff, frameOff + 32));
+          challengeHostPk = new Uint8Array(frameBuf.slice(frameOff + 32, frameOff + 64));
+          const slen = dv.getUint8(16 + 64);
+          challengeSalt = (slen > 0 && 65 + slen <= plen) ? new TextDecoder().decode(new Uint8Array(frameBuf, frameOff + 65, slen)) : '';
+          sendChallengeAuth();
+        } else if (kind === 5) {
+          if (flags !== 1 || !e2eeCliSk || !challengeHostPk || !e2eeCliPk || !e2eePinProof) {
+            authRejected = true; wasAuthed = false;
+            errEl.textContent = 'Host did not enable E2EE'; dot.classList.add('err');
+            connectBtn.disabled = false; connectBtn.textContent = T().connect;
+            try { sock.close(); } catch {}
+            return;
+          }
+          const shared = x25519(e2eeCliSk, challengeHostPk);
+          if (isAllZeroBytes(shared)) {
+            authRejected = true; wasAuthed = false;
+            errEl.textContent = T().connFailed; dot.classList.add('err');
+            try { sock.close(); } catch {}
+            return;
+          }
+          const pinKeys = await deriveE2eeV4Keys(shared, challengeNonce, e2eePinProof, challengeHostPk, e2eeCliPk);
+          const pwKeys = (challengeSalt && e2eePwProof) ? await deriveE2eeV4Keys(shared, challengeNonce, e2eePwProof, challengeHostPk, e2eeCliPk) : null;
+          if (ws !== sock) return;
+          e2eePending = { pin: pinKeys, pw: pwKeys };
+          e2eeActive = false; e2eeTxSeq = 1; e2eeRxNextSeq = 1; e2eeTxQueue.length = 0;
+          e2eeCliSk = null;
+          connState = 'live';
+          wasAuthed = true;
+          userDisconnect = false;
+          staleNotified = false;
+          reconnectDelay = 1000;
+          clearTimeout(reconnectTimer); reconnectTimer = 0;
+          lastRxMs = performance.now();
+          lastPingSent = lastRxMs;
+          connectBtn.disabled = false;
+          connectBtn.textContent = T().connect;
+          httpToken = plen > 0 ? new TextDecoder().decode(new Uint8Array(frameBuf, frameOff, plen)) : '';
+          overlay.classList.add('hidden');
+          dockWrap.classList.remove('hidden-ui');
+          dot.classList.remove('err'); dot.classList.add('live');
+          canvas.focus(); sendPing();
+          fetchHostStatus();
+          // Sync current client quality preference to the fresh host session so reconnects never desync.
+          sendPacket(26, new Uint8Array([qualMode]));
+          clearInterval(pingTimer); pingTimer = setInterval(heartbeat, 1000);
+          if (qualMode !== 0) startBloodRtc(); else stopBloodRtc();
+        } else if (kind === 33 && plen > 0 && pc) {
+          const ansSdp = new TextDecoder().decode(new Uint8Array(frameBuf, frameOff, plen));
+          pc.setRemoteDescription({ type: 'answer', sdp: ansSdp }).catch(() => { failBloodRtc(); });
+        } else if (kind === 7) {
+          errEl.textContent = T().waitingApproval;
+          connectBtn.disabled = true;
+          connectBtn.textContent = T().connecting;
+        } else if (kind === 6) {
+          authRejected = true;
+          wasAuthed = false;
+          initRetryLeft = 0;
+          clearTimeout(reconnectTimer); reconnectTimer = 0;
+          connectBtn.disabled = false;
+          connectBtn.textContent = T().connect;
+          const msg = plen > 0 ? new TextDecoder().decode(new Uint8Array(frameBuf, frameOff, plen)) : '';
+          errEl.textContent = msg === 'locked' ? T().locked : (msg === 'busy' ? T().busy : (msg === 'taken_over' ? T().takenOver : (msg === 'denied' ? T().denied : T().badPin)));
+          dot.classList.add('err'); pinInput.select();
+        } else if (kind === 16 && plen >= 2) {
+          monCount = dv.getUint8(16); activeMon = dv.getUint8(17);
+          monBtn.style.display = monCount > 1 ? '' : 'none';
+          monBtn.textContent = 'Mon ' + (activeMon + 1) + '/' + monCount;
+        } else if (kind === 17 && plen >= 5) {
+          playAdpcmFrame(new Uint8Array(frameBuf, frameOff, plen));
+        } else if (kind === 17 && plen === 0) {
+          audioOn = false;
+          audioBtn.classList.remove('on');
+          showToast(T().audioUnavail);
+        } else if (kind === 24) {
+          if (plen > 0) {
+            const txt = new TextDecoder().decode(new Uint8Array(frameBuf, frameOff, plen));
+            clipText.value = txt;
+            navigator.clipboard?.writeText(txt).catch(() => {});
+            showToast(T().pulled);
+          } else {
+            clipText.value = '';
+          }
+        } else if (kind === 39 && plen >= 8 && plen <= MAX_CLIP_IMAGE_BYTES) {
+          const imgBytes = new Uint8Array(frameBuf.slice(frameOff, frameOff + plen));
+          if (isPngBytes(imgBytes)) {
+            const blob = new Blob([imgBytes], { type: 'image/png' });
+            if (lastClipImgUrl) URL.revokeObjectURL(lastClipImgUrl);
+            lastClipImgUrl = URL.createObjectURL(blob);
+            if (clipImgPrev && clipImgDl && clipImgWrap) {
+              clipImgPrev.src = lastClipImgUrl;
+              clipImgDl.href = lastClipImgUrl;
+              clipImgWrap.style.display = '';
+            }
+            if (navigator.clipboard && typeof ClipboardItem !== 'undefined' && navigator.clipboard.write) {
+              navigator.clipboard.write([new ClipboardItem({ 'image/png': blob })]).then(() => {
+                showToast(T().pulled);
+              }).catch(() => {
+                showToast('PNG received — open Clipboard to save');
+              });
+            } else {
+              showToast('PNG received — open Clipboard to save');
+            }
+          }
+        } else if (kind === 41 && plen >= 8) {
+          const ms = Math.max(0.1, performance.now() - dv.getFloat64(16, true));
+          rttEl.textContent = ms < 10 ? ms.toFixed(1) : String(Math.round(ms));
+        } else if (kind === 10 || kind === 11 || kind === 12 || kind === 14) {
+          await processFrameQueue(kind, seq, dv, plen);
+        }
+        const now = performance.now();
+        if (now - lastStat >= 1000) {
+          fpsEl.textContent = String(frames);
+          setBandwidth(bytesRx);
+          frames = 0; bytesRx = 0; lastStat = now;
+        }
+      }).catch(() => {});
     };
     sock.onclose = () => {
       if (ws !== sock) return;
       const prevState = connState;
       const shouldReconnect = wasAuthed && !userDisconnect && !authRejected && prevState !== 'manual_close';
+      resetE2ee();
       connState = 'idle';
       staleNotified = false;
       ws = null;
@@ -1906,6 +2340,24 @@ pub fn viewer_html(
     heldVks.delete(vk);
     sendKey(vk, false);
   });
+  async function imageItemToPng(file) {
+    if (!file) return null;
+    if (file.type === 'image/png') {
+      const u8 = new Uint8Array(await file.arrayBuffer());
+      return (u8.length <= MAX_CLIP_IMAGE_BYTES && isPngBytes(u8)) ? u8 : null;
+    }
+    if (typeof createImageBitmap !== 'function') return null;
+    const bmp = await createImageBitmap(file);
+    try {
+      const c = document.createElement('canvas');
+      c.width = bmp.width; c.height = bmp.height;
+      c.getContext('2d').drawImage(bmp, 0, 0);
+      const blob = await new Promise((res) => c.toBlob(res, 'image/png'));
+      if (!blob || blob.size > MAX_CLIP_IMAGE_BYTES) return null;
+      const u8 = new Uint8Array(await blob.arrayBuffer());
+      return isPngBytes(u8) ? u8 : null;
+    } finally { bmp.close(); }
+  }
   window.addEventListener('paste', (e) => {
     if (hostLimits.view_only || hostLimits.no_clipboard || hostLimits.no_keyboard) return;
     if (!allowControl || !ws || ws.readyState !== 1) return;
@@ -1915,6 +2367,21 @@ pub fn viewer_html(
     pasteHandled = true;
     clearTimeout(pasteTimer);
     pasteTimer = 0;
+    const items = e.clipboardData && e.clipboardData.items ? Array.from(e.clipboardData.items) : [];
+    const imgItem = items.find((it) => it.type && it.type.startsWith('image/'));
+    if (imgItem) {
+      e.preventDefault();
+      const f = imgItem.getAsFile();
+      imageItemToPng(f).then((png) => {
+        if (png && ws && ws.readyState === 1) {
+          sendPacket(39, png);
+          sendCtrlV();
+        } else if (f) {
+          showToast('Image too large (max 4 MB)');
+        }
+      }).catch(() => {});
+      return;
+    }
     const txt = e.clipboardData ? e.clipboardData.getData('text/plain') : '';
     e.preventDefault();
     if (txt && !sendClipboardSafe(txt)) return;

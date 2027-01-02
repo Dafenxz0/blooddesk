@@ -27,6 +27,7 @@
 #include <strings.h>
 #include <sys/select.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -49,6 +50,7 @@ enum {
     MV_KIND_SET_QUALITY    = 26,
     MV_KIND_SWITCH_MONITOR = 27,
     MV_KIND_KEY_REQ        = 29,
+    MV_KIND_CLIPBOARD_IMAGE = 39,
     MV_KIND_PING           = 40,
     MV_KIND_PONG           = 41
 };
@@ -767,6 +769,12 @@ typedef struct {
     void (*fRelease)(void *);
     void *(*fCopyTrust)(void *);
     bool (*fEvalTrust)(void *, void **);
+    void *(*fCopyChain)(void *);
+    void *(*fCertData)(void *);
+    long (*fArrCount)(void *);
+    const void *(*fArrVal)(void *, long);
+    const uint8_t *(*fDataPtr)(void *);
+    long (*fDataLen)(void *);
     void (*fCFRelease)(const void *);
 } MvNwApi;
 
@@ -796,8 +804,14 @@ static int mv_load_nw_api(void) {
     if (sec) {
         g_mvnw.fCopyTrust = (void *(*)(void *))dlsym(sec, "sec_trust_copy_ref");
         g_mvnw.fEvalTrust = (bool (*)(void *, void **))dlsym(sec, "SecTrustEvaluateWithError");
+        g_mvnw.fCopyChain = (void *(*)(void *))dlsym(sec, "SecTrustCopyCertificateChain");
+        g_mvnw.fCertData = (void *(*)(void *))dlsym(sec, "SecCertificateCopyData");
     }
     if (cf) {
+        g_mvnw.fArrCount = (long (*)(void *))dlsym(cf, "CFArrayGetCount");
+        g_mvnw.fArrVal = (const void *(*)(void *, long))dlsym(cf, "CFArrayGetValueAtIndex");
+        g_mvnw.fDataPtr = (const uint8_t *(*)(void *))dlsym(cf, "CFDataGetBytePtr");
+        g_mvnw.fDataLen = (long (*)(void *))dlsym(cf, "CFDataGetLength");
         g_mvnw.fCFRelease = (void (*)(const void *))dlsym(cf, "CFRelease");
     }
     return (g_mvnw.fEndpoint && g_mvnw.fParamsTls && g_mvnw.fCopySec && g_mvnw.fSetVerify &&
@@ -958,15 +972,90 @@ static int mv_is_ip_literal(const char *h) {
 }
 
 static int mv_is_private_or_loopback_ipv4(const char *host) {
+    if (!host) return 0;
     unsigned a = 0, b = 0, c = 0, d = 0;
     char tail = 0;
-    if (!host || sscanf(host, "%u.%u.%u.%u%c", &a, &b, &c, &d, &tail) != 4) return 0;
-    if (a > 255 || b > 255 || c > 255 || d > 255) return 0;
-    return (a == 127)
-        || (a == 10)
-        || (a == 192 && b == 168)
-        || (a == 172 && b >= 16 && b <= 31)
-        || (a == 100 && b >= 64 && b <= 127);
+    if (sscanf(host, "%u.%u.%u.%u%c", &a, &b, &c, &d, &tail) == 4 &&
+        a <= 255 && b <= 255 && c <= 255 && d <= 255) {
+        return (a == 127)
+            || (a == 10)
+            || (a == 192 && b == 168)
+            || (a == 172 && b >= 16 && b <= 31)
+            || (a == 100 && b >= 64 && b <= 127)
+            || (a == 169 && b == 254);
+    }
+    struct in6_addr v6;
+    if (inet_pton(AF_INET6, host, &v6) == 1) {
+        const uint8_t *bytes = v6.s6_addr;
+        if (IN6_IS_ADDR_LOOPBACK(&v6)) return 1;
+        if ((bytes[0] & 0xFEu) == 0xFCu) return 1; // fc00::/7
+        if (bytes[0] == 0xFEu && (bytes[1] & 0xC0u) == 0x80u) return 1; // fe80::/10
+    }
+    return 0;
+}
+
+static int mv_tofu_known_hosts_path(char *out, size_t cap) {
+    const char *xdg = getenv("XDG_CONFIG_HOME");
+    const char *home = getenv("HOME");
+    char dir[512];
+    if (xdg && xdg[0] == '/') {
+        int n = snprintf(dir, sizeof(dir), "%s/blooddesk", xdg);
+        if (n <= 0 || (size_t)n >= sizeof(dir)) return -1;
+    } else if (home && home[0]) {
+        int n = snprintf(dir, sizeof(dir), "%s/.config", home);
+        if (n > 0 && (size_t)n < sizeof(dir)) mkdir(dir, 0700);
+        n = snprintf(dir, sizeof(dir), "%s/.config/blooddesk", home);
+        if (n <= 0 || (size_t)n >= sizeof(dir)) return -1;
+    } else {
+        return -1;
+    }
+    mkdir(dir, 0700);
+    int n = snprintf(out, cap, "%s/known_hosts", dir);
+    return (n > 0 && (size_t)n < cap) ? 0 : -1;
+}
+
+static int mv_tofu_check_der(const uint8_t *der, size_t dlen, const char *host, uint16_t port) {
+    if (!der || dlen == 0) return 0;
+    uint8_t dig[32];
+    mv_sha256(der, dlen, dig);
+    char fp[65];
+    for (int i = 0; i < 32; i++) snprintf(fp + i * 2, 3, "%02x", dig[i]);
+
+    char key[220];
+    snprintf(key, sizeof(key), "%s:%u", host, (unsigned)port);
+    size_t klen = strlen(key);
+    char path[560];
+    if (mv_tofu_known_hosts_path(path, sizeof(path)) != 0) return 0;
+    FILE *f = fopen(path, "rb");
+    if (f) {
+        char line[512];
+        while (fgets(line, sizeof(line), f)) {
+            if (strncmp(line, key, klen) == 0 && line[klen] == ' ') {
+                const char *saved = line + klen + 1;
+                if (strlen(saved) >= 64) {
+                    int match = (strncasecmp(saved, fp, 64) == 0);
+                    fclose(f);
+                    if (match) return 1;
+                    fprintf(stderr,
+                        "[blooddesk] ERROR: TLS pin mismatch for %s (saved %.16s... != got %.16s...).\n"
+                        "[blooddesk] If you regenerated the host certificate, remove its line from %s.\n",
+                        key, saved, fp, path);
+                    return 0;
+                }
+            }
+        }
+        fclose(f);
+    }
+    int fd = open(path, O_WRONLY | O_CREAT | O_APPEND, 0600);
+    if (fd >= 0) {
+        chmod(path, 0600);
+        char rec[320];
+        int rn = snprintf(rec, sizeof(rec), "%s %s\n", key, fp);
+        if (rn > 0) { ssize_t w = write(fd, rec, (size_t)rn); (void)w; }
+        close(fd);
+    }
+    fprintf(stderr, "[blooddesk] TOFU pinned %s -> sha256:%.16s... (%s)\n", key, fp, path);
+    return 1;
 }
 
 #if defined(__BLOCKS__)
@@ -987,17 +1076,47 @@ static int mv_nw_connect(MvConn *c, const MvTarget *t) {
     const char *sni_ptr = sni_copy[0] ? sni_copy : NULL;
     dispatch_queue_t vq = ns->q;
     int allow_self_signed = mv_is_private_or_loopback_ipv4(t->host);
+    char host_copy[192] = {0};
+    snprintf(host_copy, sizeof(host_copy), "%s", t->host);
+    uint16_t port_copy = t->port;
     void *params = g_mvnw.fParamsTls(^(void *tls_opts) {
         void *sec = g_mvnw.fCopySec(tls_opts);
         if (!sec) return;
         if (sni_ptr && g_mvnw.fSetSni) g_mvnw.fSetSni(sec, sni_ptr);
-        // Allow self-signed LAN/Tailscale TLS 1.3 certs; strictly verify public domains via SecTrustEvaluateWithError.
+        // TOFU-pin self-signed LAN/Tailscale TLS 1.3 certs; strictly verify public domains via SecTrustEvaluateWithError.
         g_mvnw.fSetVerify(sec, ^(void *meta, void *trust, mv_nw_verify_done complete) {
             (void)meta;
-            if (allow_self_signed) { complete(true); return; }
-            if (!trust || !g_mvnw.fCopyTrust || !g_mvnw.fEvalTrust) { complete(false); return; }
+            if (!trust || !g_mvnw.fCopyTrust) { complete(false); return; }
             void *ref = g_mvnw.fCopyTrust(trust);
             if (!ref) { complete(false); return; }
+            if (allow_self_signed) {
+                bool ok = false;
+                if (g_mvnw.fCopyChain && g_mvnw.fCertData && g_mvnw.fArrCount && g_mvnw.fArrVal &&
+                    g_mvnw.fDataPtr && g_mvnw.fDataLen && g_mvnw.fCFRelease) {
+                    void *chain = g_mvnw.fCopyChain(ref);
+                    if (chain && g_mvnw.fArrCount(chain) > 0) {
+                        void *leaf = (void *)(uintptr_t)g_mvnw.fArrVal(chain, 0);
+                        void *der_obj = leaf ? g_mvnw.fCertData(leaf) : NULL;
+                        if (der_obj) {
+                            const uint8_t *dp = g_mvnw.fDataPtr(der_obj);
+                            long dl = g_mvnw.fDataLen(der_obj);
+                            if (dp && dl > 0) {
+                                ok = (mv_tofu_check_der(dp, (size_t)dl, host_copy, port_copy) != 0);
+                            }
+                            g_mvnw.fCFRelease(der_obj);
+                        }
+                    }
+                    if (chain) g_mvnw.fCFRelease(chain);
+                }
+                if (g_mvnw.fCFRelease) g_mvnw.fCFRelease(ref);
+                complete(ok);
+                return;
+            }
+            if (!g_mvnw.fEvalTrust) {
+                if (g_mvnw.fCFRelease) g_mvnw.fCFRelease(ref);
+                complete(false);
+                return;
+            }
             void *cf_err = NULL;
             bool ok = g_mvnw.fEvalTrust(ref, &cf_err);
             if (cf_err && g_mvnw.fCFRelease) g_mvnw.fCFRelease(cf_err);
@@ -1451,6 +1570,27 @@ static void mv_pbcopy(const uint8_t *data, size_t len) {
     if (pool && fPop) fPop(pool);
 }
 
+static void mv_pbcopy_png(const uint8_t *data, size_t len) {
+    if (!data || len < 8 || len > 16u * 1024u * 1024u) return;
+    void *lo = dlopen("/usr/lib/libobjc.A.dylib", RTLD_LAZY);
+    void *pb = NULL, *nsCls = NULL, *fSend = NULL;
+    void *(*fSel)(const char *) = NULL;
+    void *(*fPP)(void) = NULL;
+    void (*fPop)(void *) = NULL;
+    if (!lo || !mv_pb_load(&pb, &nsCls, &fSel, &fSend, &fPP, &fPop)) return;
+    void *(*fCls)(const char *) = (void *(*)(const char *))dlsym(lo, "objc_getClass");
+    void *ndCls = fCls ? fCls("NSData") : NULL;
+    if (!ndCls) return;
+    void *pool = fPP ? fPP() : NULL;
+    void *ptype = ((void *(*)(void *, void *, const char *))fSend)(nsCls, fSel("stringWithUTF8String:"), "public.png");
+    void *nd = ((void *(*)(void *, void *, const void *, unsigned long))fSend)(ndCls, fSel("dataWithBytes:length:"), data, (unsigned long)len);
+    if (ptype && nd) {
+        ((long (*)(void *, void *))fSend)(pb, fSel("clearContents"));
+        ((uint8_t (*)(void *, void *, void *, void *))fSend)(pb, fSel("setData:forType:"), nd, ptype);
+    }
+    if (pool && fPop) fPop(pool);
+}
+
 static void mv_sync_pbpaste_to_host(MvApp *a) {
     void *pb = NULL, *nsCls = NULL, *fSend = NULL;
     void *(*fSel)(const char *) = NULL;
@@ -1483,16 +1623,78 @@ static void mv_sync_pbpaste_to_host(MvApp *a) {
     if (pool && fPop) fPop(pool);
 }
 
-static void mv_auth_proof(const uint8_t nonce[32], const uint8_t *sec, size_t slen, uint8_t out[32]) {
-    size_t tot = 12 + 32 + 1 + slen;
+static void mv_pbkdf2_hmac_sha256(const uint8_t *pw, size_t pw_len, const char *salt_hex, uint32_t iter, uint8_t out[32]) {
+    size_t sh_len = strlen(salt_hex);
+    uint8_t sbuf[256];
+    size_t s_prefix = 12;
+    if (s_prefix + sh_len + 4 > sizeof(sbuf)) sh_len = sizeof(sbuf) - s_prefix - 4;
+    memcpy(sbuf, "BDK-PASS-V2:", s_prefix);
+    memcpy(sbuf + s_prefix, salt_hex, sh_len);
+    sbuf[s_prefix + sh_len + 0] = 0;
+    sbuf[s_prefix + sh_len + 1] = 0;
+    sbuf[s_prefix + sh_len + 2] = 0;
+    sbuf[s_prefix + sh_len + 3] = 1;
+    const uint8_t zero = 0;
+    const uint8_t *kp = (pw_len > 0) ? pw : &zero;
+    size_t kl = (pw_len > 0) ? pw_len : 1;
+    uint8_t u[32], t[32];
+    mv_hmac_sha256(kp, kl, sbuf, s_prefix + sh_len + 4, u);
+    memcpy(t, u, 32);
+    for (uint32_t i = 2; i <= iter; i++) {
+        uint8_t next[32];
+        mv_hmac_sha256(kp, kl, u, 32, next);
+        memcpy(u, next, 32);
+        for (int j = 0; j < 32; j++) t[j] ^= u[j];
+    }
+    memcpy(out, t, 32);
+}
+
+static int mv_parse_pbkdf2_salt(const char *salt, char salt_hex[128], uint32_t *out_iter) {
+    const char *d = strchr(salt, '$');
+    if (!d || d == salt) return 0;
+    size_t sh_len = (size_t)(d - salt);
+    if (sh_len == 0 || sh_len >= 128) return 0;
+    const char *it = d + 1;
+    if (!it[0]) return 0;
+    uint64_t val = 0;
+    for (const char *p = it; *p; p++) {
+        if (*p < '0' || *p > '9') return 0;
+        val = val * 10ULL + (uint64_t)(*p - '0');
+        if (val > 1000000ULL) return 0;
+    }
+    if (val < 10000ULL || val > 1000000ULL) return 0;
+    memcpy(salt_hex, salt, sh_len);
+    salt_hex[sh_len] = '\0';
+    *out_iter = (uint32_t)val;
+    return 1;
+}
+
+static void mv_auth_proof_v4(const uint8_t nonce[32], const uint8_t host_pk[32], const uint8_t cli_pk[32],
+                             const uint8_t *sec, size_t slen, uint8_t out[32]) {
+    size_t tot = 12 + 1 + 32 + 32 + 32 + slen;
     uint8_t *b = (uint8_t *)malloc(tot);
     if (!b) { memset(out, 0, 32); return; }
-    memcpy(b, "BDK-AUTH-V2:", 12);
-    memcpy(b + 12, nonce, 32);
-    b[44] = ':';
-    if (slen > 0) memcpy(b + 45, sec, slen);
+    memcpy(b, "BDK-AUTH-V4:", 12);
+    b[12] = 0x02;
+    memcpy(b + 13, nonce, 32);
+    memcpy(b + 45, host_pk, 32);
+    memcpy(b + 77, cli_pk, 32);
+    if (slen > 0) memcpy(b + 109, sec, slen);
     mv_sha256(b, tot, out);
     free(b);
+}
+
+static void mv_derive_keys_v4(const uint8_t shared[32], const uint8_t nonce[32], const uint8_t proof[32],
+                              const uint8_t host_pk[32], const uint8_t cli_pk[32],
+                              uint8_t c2h[32], uint8_t h2c[32]) {
+    uint8_t salt[128], prk[32];
+    memcpy(salt, nonce, 32);
+    memcpy(salt + 32, proof, 32);
+    memcpy(salt + 64, host_pk, 32);
+    memcpy(salt + 96, cli_pk, 32);
+    mv_hmac_sha256(salt, 128, shared, 32, prk);
+    mv_hkdf_expand32(prk, "bdk4-c2h", c2h);
+    mv_hkdf_expand32(prk, "bdk4-h2c", h2c);
 }
 
 static void *mv_net_thread(void *arg) {
@@ -1597,35 +1799,45 @@ static void *mv_net_thread(void *arg) {
             uint8_t slen = body[64];
             uint8_t pin_p[32], pass_p[32];
             memset(pass_p, 0, 32);
-            mv_auth_proof(hnonce, (const uint8_t *)a->tgt.pin, strlen(a->tgt.pin), pin_p);
-            if (slen > 0 && 65u + slen <= blen) {
-                size_t pslen = 12 + slen + 1 + strlen(a->tgt.pin);
-                uint8_t *psb = (uint8_t *)malloc(pslen);
-                if (psb) {
-                    memcpy(psb, "BDK-PASS-V1:", 12);
-                    memcpy(psb + 12, body + 65, slen);
-                    psb[12 + slen] = ':';
-                    memcpy(psb + 13 + slen, a->tgt.pin, strlen(a->tgt.pin));
-                    uint8_t pwh[32]; mv_sha256(psb, pslen, pwh); free(psb);
+            int pw_ok = 0;
+            mv_auth_proof_v4(hnonce, hpk, cli_pk, (const uint8_t *)a->tgt.pin, strlen(a->tgt.pin), pin_p);
+            if (slen > 0 && 65u + slen <= blen && slen < 128) {
+                char salt[128] = {0};
+                memcpy(salt, body + 65, slen);
+                uint8_t pwh[32];
+                if (strchr(salt, '$') != NULL) {
+                    char salt_hex[128];
+                    uint32_t iter = 0;
+                    if (mv_parse_pbkdf2_salt(salt, salt_hex, &iter)) {
+                        mv_pbkdf2_hmac_sha256((const uint8_t *)a->tgt.pin, strlen(a->tgt.pin), salt_hex, iter, pwh);
+                        pw_ok = 1;
+                    }
+                } else {
+                    size_t pslen = 12 + slen + 1 + strlen(a->tgt.pin);
+                    uint8_t *psb = (uint8_t *)malloc(pslen);
+                    if (psb) {
+                        memcpy(psb, "BDK-PASS-V1:", 12);
+                        memcpy(psb + 12, body + 65, slen);
+                        psb[12 + slen] = ':';
+                        memcpy(psb + 13 + slen, a->tgt.pin, strlen(a->tgt.pin));
+                        mv_sha256(psb, pslen, pwh);
+                        free(psb);
+                        pw_ok = 1;
+                    }
+                }
+                if (pw_ok) {
                     char hex[65]; static const char H[] = "0123456789abcdef";
                     for (int k = 0; k < 32; k++) { hex[k*2] = H[pwh[k] >> 4]; hex[k*2+1] = H[pwh[k] & 15]; }
                     hex[64] = '\0';
-                    mv_auth_proof(hnonce, (const uint8_t *)hex, 64, pass_p);
+                    mv_auth_proof_v4(hnonce, hpk, cli_pk, (const uint8_t *)hex, 64, pass_p);
                 }
             }
-            uint8_t shared[32], salt64[64], prk[32];
+            uint8_t shared[32];
             mv_x25519(shared, cli_sk, hpk);
-            memcpy(salt64, hnonce, 32);
-            memcpy(salt64 + 32, pin_p, 32);
-            mv_hmac_sha256(salt64, 64, shared, 32, prk);
-            mv_hkdf_expand32(prk, "bdk2-c2h", pending_c2h);
-            mv_hkdf_expand32(prk, "bdk2-h2c", pending_h2c);
+            mv_derive_keys_v4(shared, hnonce, pin_p, hpk, cli_pk, pending_c2h, pending_h2c);
             have_keys = 1;
-            if (slen > 0) {
-                memcpy(salt64 + 32, pass_p, 32);
-                mv_hmac_sha256(salt64, 64, shared, 32, prk);
-                mv_hkdf_expand32(prk, "bdk2-c2h", pending_c2h_pw);
-                mv_hkdf_expand32(prk, "bdk2-h2c", pending_h2c_pw);
+            if (pw_ok) {
+                mv_derive_keys_v4(shared, hnonce, pass_p, hpk, cli_pk, pending_c2h_pw, pending_h2c_pw);
                 have_pw_keys = 1;
             }
 
@@ -1682,6 +1894,8 @@ static void *mv_net_thread(void *arg) {
             }
         } else if (kind == MV_KIND_CLIPBOARD && blen > 0) {
             mv_pbcopy(body, blen);
+        } else if (kind == MV_KIND_CLIPBOARD_IMAGE && blen > 0) {
+            mv_pbcopy_png(body, blen);
         }
         free(dec_buf);
         free(buf);
@@ -1881,6 +2095,26 @@ static int mv_run_selftest(void) {
     mv_x25519(pk, sk, base);
     uint8_t acc = 0; for (int i = 0; i < 32; i++) acc |= pk[i];
     if (acc == 0) return -4;
+
+    // 3b. v4.0.0 BDK-AUTH-V4 + PBKDF2-HMAC-SHA256 + HKDF bdk4-* smoke checks
+    {
+        uint8_t hn[32], hpk[32], cpk[32], sh[32], p4[32], exp4[32], c2h[32], h2c[32], dk1[32], dk2[32];
+        for (int i = 0; i < 32; i++) { hn[i] = (uint8_t)(i + 1); hpk[i] = (uint8_t)(i + 33); cpk[i] = (uint8_t)(i + 65); sh[i] = (uint8_t)(i + 97); }
+        mv_auth_proof_v4(hn, hpk, cpk, (const uint8_t *)"482917", 6, p4);
+        uint8_t raw[115];
+        memcpy(raw, "BDK-AUTH-V4:", 12); raw[12] = 0x02;
+        memcpy(raw + 13, hn, 32); memcpy(raw + 45, hpk, 32); memcpy(raw + 77, cpk, 32);
+        memcpy(raw + 109, "482917", 6);
+        mv_sha256(raw, 115, exp4);
+        if (memcmp(p4, exp4, 32) != 0) { fprintf(stderr, "[blooddesk] BDK-AUTH-V4 check FAILED\n"); return -9; }
+        mv_pbkdf2_hmac_sha256((const uint8_t *)"hunter2", 7, "00112233445566778899aabbccddeeff", 10000, dk1);
+        mv_pbkdf2_hmac_sha256((const uint8_t *)"hunter2", 7, "00112233445566778899aabbccddeeff", 10000, dk2);
+        if (memcmp(dk1, dk2, 32) != 0) { fprintf(stderr, "[blooddesk] PBKDF2-HMAC-SHA256 determinism FAILED\n"); return -10; }
+        char shx[128]; uint32_t it = 0;
+        if (mv_parse_pbkdf2_salt("aabb$9999", shx, &it) != 0) return -11;
+        mv_derive_keys_v4(sh, hn, p4, hpk, cpk, c2h, h2c);
+        if (memcmp(c2h, h2c, 32) == 0) return -12;
+    }
 
     // 4. Verify Apple frameworks load on this Mac (VideoToolbox + Network/Security + AppKit + CoreGraphics + QuartzCore + libobjc)
     if (mv_load_vt_api() != 0) { fprintf(stderr, "[blooddesk] VideoToolbox load failed\n"); return -5; }

@@ -14,6 +14,7 @@
 #include <windows.h>
 #include <windowsx.h>
 #include <winhttp.h>
+#include <wincrypt.h>
 #include <shellapi.h>
 #include <bcrypt.h>
 #include <dwmapi.h>
@@ -106,6 +107,7 @@ enum {
     BD_KIND_MOUSE_WHEEL    = 22,
     BD_KIND_KEY_EVENT      = 23,
     BD_KIND_CLIPBOARD      = 24,
+    BD_KIND_CLIPBOARD_IMAGE = 39,
     BD_KIND_SET_QUALITY    = 26,
     BD_KIND_SWITCH_MONITOR = 27,
     BD_KIND_SET_AUDIO      = 28,
@@ -2272,6 +2274,7 @@ static void vw_reset_session_state(void) {
 }
 
 // Background drag-and-drop file upload thread (POST /api/upload?name=... with X-BloodDesk-Token header)
+static int vw_tofu_check_cert(HINTERNET hReq, const char *host, uint16_t port, char *err_out, size_t err_cap);
 static DWORD WINAPI vw_upload_thread(LPVOID param) {
     (void)param;
     for (;;) {
@@ -2393,6 +2396,16 @@ static DWORD WINAPI vw_upload_thread(LPVOID param) {
             }
             if (WinHttpSendRequest(hReq, whdr, (DWORD)-1L,
                     WINHTTP_NO_REQUEST_DATA, 0, (DWORD)total, 0)) {
+                if (is_lan_tls) {
+                    char terr[256] = {0};
+                    if (!vw_tofu_check_cert(hReq, host, port, terr, sizeof(terr))) {
+                        vw_set_status(terr);
+                        if (IsWindow(g_vw.hwnd)) PostMessageW(g_vw.hwnd, WM_BD_STATUS, 0, 0);
+                        ok = 0;
+                        http_sc = 0;
+                        goto upload_done;
+                    }
+                }
                 uint8_t chunk[65536];
                 uint64_t sent = 0;
                 int last_pct = -1;
@@ -2422,6 +2435,7 @@ static DWORD WINAPI vw_upload_thread(LPVOID param) {
                 }
             }
         }
+upload_done:
         EnterCriticalSection(&g_vw.upload_cs);
         if (g_vw.hUpReq)     { WinHttpCloseHandle(g_vw.hUpReq); g_vw.hUpReq = NULL; }
         if (g_vw.hUpConnect) { WinHttpCloseHandle(g_vw.hUpConnect); g_vw.hUpConnect = NULL; }
@@ -2767,25 +2781,176 @@ static void vw_push_local_clipboard(void) {
     if (read_ok) InterlockedExchange(&g_vw.last_clip_seq, (LONG)seq);
 }
 
-static void compute_auth_proof(const uint8_t nonce[32], const uint8_t *secret, size_t slen, uint8_t out[32]) {
-    uint8_t buf[256];
-    if (slen > 180) slen = 180;
-    memcpy(buf, "BDK-AUTH-V2:", 12);
-    memcpy(buf + 12, nonce, 32);
-    buf[44] = ':';
-    memcpy(buf + 45, secret, slen);
-    bd_sha256(buf, 45 + slen, out);
+static void vw_tofu_path(wchar_t out[MAX_PATH]) {
+    wchar_t base[MAX_PATH] = {0};
+    DWORD n = GetEnvironmentVariableW(L"APPDATA", base, MAX_PATH);
+    if (n == 0 || n >= MAX_PATH - 32) {
+        GetEnvironmentVariableW(L"USERPROFILE", base, MAX_PATH);
+    }
+    wchar_t dir[MAX_PATH];
+    _snwprintf(dir, MAX_PATH, L"%ls\\BloodDesk", base[0] ? base : L".");
+    CreateDirectoryW(dir, NULL);
+    _snwprintf(out, MAX_PATH, L"%ls\\known_hosts", dir);
 }
 
-static void derive_v2_keys(const uint8_t shared[32], const uint8_t nonce[32], const uint8_t proof[32],
+static void vw_free_cert_ctx(PCCERT_CONTEXT pCert) {
+    if (!pCert) return;
+    typedef BOOL (WINAPI *pCertFree)(PCCERT_CONTEXT);
+    static pCertFree fn = NULL;
+    static int loaded = 0;
+    if (!loaded) {
+        loaded = 1;
+        HMODULE m = LoadLibraryW(L"crypt32.dll");
+        if (m) fn = (pCertFree)(void *)GetProcAddress(m, "CertFreeCertificateContext");
+    }
+    if (fn) fn(pCert);
+}
+
+static int vw_tofu_check_cert(HINTERNET hReq, const char *host, uint16_t port, char *err_out, size_t err_cap) {
+    PCCERT_CONTEXT pCert = NULL;
+    DWORD cb = sizeof(pCert);
+    if (!WinHttpQueryOption(hReq, WINHTTP_OPTION_SERVER_CERT_CONTEXT, &pCert, &cb) || !pCert || !pCert->pbCertEncoded || pCert->cbCertEncoded == 0) {
+        if (err_out && err_cap) snprintf(err_out, err_cap, "TLS error: missing server certificate");
+        if (pCert) vw_free_cert_ctx(pCert);
+        return 0;
+    }
+    uint8_t dig[32];
+    bd_sha256(pCert->pbCertEncoded, (size_t)pCert->cbCertEncoded, dig);
+    vw_free_cert_ctx(pCert);
+    char fp[65];
+    for (int i = 0; i < 32; i++) snprintf(fp + i * 2, 3, "%02x", dig[i]);
+
+    char key[220];
+    snprintf(key, sizeof(key), "%s:%u", host, (unsigned)port);
+    size_t klen = strlen(key);
+
+    wchar_t path[MAX_PATH];
+    vw_tofu_path(path);
+    FILE *f = _wfopen(path, L"rb");
+    if (f) {
+        char line[512];
+        while (fgets(line, sizeof(line), f)) {
+            if (strncmp(line, key, klen) == 0 && line[klen] == ' ') {
+                const char *saved = line + klen + 1;
+                if (strlen(saved) >= 64) {
+                    int match = (_strnicmp(saved, fp, 64) == 0);
+                    fclose(f);
+                    if (match) return 1;
+                    char oldp[17], newp[17];
+                    memcpy(oldp, saved, 16); oldp[16] = '\0';
+                    memcpy(newp, fp, 16); newp[16] = '\0';
+                    if (err_out && err_cap) {
+                        snprintf(err_out, err_cap,
+                            "TLS pin mismatch for %s (saved %s... != got %s...). Remove line from %%APPDATA%%\\BloodDesk\\known_hosts if cert changed.",
+                            key, oldp, newp);
+                    }
+                    return 0;
+                }
+            }
+        }
+        fclose(f);
+    }
+    // TOFU: first seen — record fingerprint
+    f = _wfopen(path, L"ab");
+    if (f) {
+        fprintf(f, "%s %s\n", key, fp);
+        fclose(f);
+    }
+    return 1;
+}
+
+static void vw_pbkdf2_hmac_sha256(const uint8_t *pw, size_t pw_len, const char *salt_hex, uint32_t iter, uint8_t out[32]) {
+    size_t sh_len = strlen(salt_hex);
+    uint8_t sbuf[256];
+    size_t s_prefix = 12; // "BDK-PASS-V2:"
+    if (s_prefix + sh_len + 4 > sizeof(sbuf)) sh_len = sizeof(sbuf) - s_prefix - 4;
+    memcpy(sbuf, "BDK-PASS-V2:", s_prefix);
+    memcpy(sbuf + s_prefix, salt_hex, sh_len);
+    sbuf[s_prefix + sh_len + 0] = 0;
+    sbuf[s_prefix + sh_len + 1] = 0;
+    sbuf[s_prefix + sh_len + 2] = 0;
+    sbuf[s_prefix + sh_len + 3] = 1; // INT(1)
+    uint8_t u[32], t[32];
+    const uint8_t zero = 0;
+    const uint8_t *kp = (pw_len > 0) ? pw : &zero;
+    size_t kl = (pw_len > 0) ? pw_len : 1;
+    bd_hmac_sha256(kp, kl, sbuf, s_prefix + sh_len + 4, u);
+    memcpy(t, u, 32);
+    for (uint32_t i = 2; i <= iter; i++) {
+        uint8_t next[32];
+        bd_hmac_sha256(kp, kl, u, 32, next);
+        memcpy(u, next, 32);
+        for (int j = 0; j < 32; j++) t[j] ^= u[j];
+    }
+    memcpy(out, t, 32);
+}
+
+static int vw_parse_pbkdf2_salt(const char *salt, char salt_hex[128], uint32_t *out_iter) {
+    const char *d = strchr(salt, '$');
+    if (!d || d == salt) return 0;
+    size_t sh_len = (size_t)(d - salt);
+    if (sh_len == 0 || sh_len >= 128) return 0;
+    const char *it = d + 1;
+    if (!it[0]) return 0;
+    uint64_t val = 0;
+    for (const char *p = it; *p; p++) {
+        if (*p < '0' || *p > '9') return 0;
+        val = val * 10ULL + (uint64_t)(*p - '0');
+        if (val > 1000000ULL) return 0;
+    }
+    if (val < 10000ULL || val > 1000000ULL) return 0;
+    memcpy(salt_hex, salt, sh_len);
+    salt_hex[sh_len] = '\0';
+    *out_iter = (uint32_t)val;
+    return 1;
+}
+
+static void compute_auth_proof_v4(const uint8_t nonce[32], const uint8_t host_pk[32], const uint8_t cli_pk[32],
+                                  const uint8_t *secret, size_t slen, uint8_t out[32]) {
+    uint8_t buf[512];
+    if (slen > 384) slen = 384;
+    memcpy(buf, "BDK-AUTH-V4:", 12);
+    buf[12] = 0x02;
+    memcpy(buf + 13, nonce, 32);
+    memcpy(buf + 45, host_pk, 32);
+    memcpy(buf + 77, cli_pk, 32);
+    if (slen > 0) memcpy(buf + 109, secret, slen);
+    bd_sha256(buf, 109 + slen, out);
+}
+
+static void derive_v4_keys(const uint8_t shared[32], const uint8_t nonce[32], const uint8_t proof[32],
+                           const uint8_t host_pk[32], const uint8_t cli_pk[32],
                            uint8_t c2h[32], uint8_t h2c[32]) {
-    uint8_t salt[64];
+    uint8_t salt[128];
     memcpy(salt, nonce, 32);
     memcpy(salt + 32, proof, 32);
+    memcpy(salt + 64, host_pk, 32);
+    memcpy(salt + 96, cli_pk, 32);
     uint8_t prk[32];
-    bd_hmac_sha256(salt, 64, shared, 32, prk);
-    bd_hkdf_expand32(prk, "bdk2-c2h", c2h);
-    bd_hkdf_expand32(prk, "bdk2-h2c", h2c);
+    bd_hmac_sha256(salt, 128, shared, 32, prk);
+    bd_hkdf_expand32(prk, "bdk4-c2h", c2h);
+    bd_hkdf_expand32(prk, "bdk4-h2c", h2c);
+}
+
+static void vw_set_local_clipboard_png(const uint8_t *png, size_t len) {
+    if (!png || len < 8 || len > 16u * 1024u * 1024u) return;
+    static UINT cf_png = 0;
+    if (!cf_png) cf_png = RegisterClipboardFormatW(L"PNG");
+    if (!cf_png) return;
+    HGLOBAL hg = GlobalAlloc(GMEM_MOVEABLE, len);
+    if (!hg) return;
+    void *dst = GlobalLock(hg);
+    if (!dst) { GlobalFree(hg); return; }
+    memcpy(dst, png, len);
+    GlobalUnlock(hg);
+    if (vw_open_clipboard_retry()) {
+        EmptyClipboard();
+        if (!SetClipboardData(cf_png, hg)) GlobalFree(hg);
+        CloseClipboard();
+        InterlockedExchange(&g_vw.last_clip_seq, (LONG)GetClipboardSequenceNumber());
+    } else {
+        GlobalFree(hg);
+    }
 }
 
 // The host names the reason in the AuthReject payload (same words the web viewer reads).
@@ -2903,26 +3068,42 @@ opened_enc:
 
                 uint8_t pin_proof[32], pass_proof[32];
                 memset(pass_proof, 0, 32);
-                compute_auth_proof(host_nonce, (const uint8_t *)g_vw.tgt.pin, strlen(g_vw.tgt.pin), pin_proof);
+                int has_pass = 0;
+                compute_auth_proof_v4(host_nonce, host_pk, cli_pk,
+                    (const uint8_t *)g_vw.tgt.pin, strlen(g_vw.tgt.pin), pin_proof);
                 if (salt[0]) {
-                    char pmsg[280];
-                    int pn = snprintf(pmsg, sizeof(pmsg), "BDK-PASS-V1:%s:%s", salt, g_vw.tgt.pin);
-                    if (pn < 0) pn = 0;
-                    if ((size_t)pn >= sizeof(pmsg)) pn = (int)sizeof(pmsg) - 1;
                     uint8_t pd[32];
-                    bd_sha256((const uint8_t *)pmsg, (size_t)pn, pd);
-                    char phex[65];
-                    for (int i = 0; i < 32; i++) snprintf(phex + i * 2, 3, "%02x", pd[i]);
-                    compute_auth_proof(host_nonce, (const uint8_t *)phex, 64, pass_proof);
+                    int pw_ok = 0;
+                    if (strchr(salt, '$') != NULL) {
+                        char salt_hex[128];
+                        uint32_t iter = 0;
+                        if (vw_parse_pbkdf2_salt(salt, salt_hex, &iter)) {
+                            vw_pbkdf2_hmac_sha256((const uint8_t *)g_vw.tgt.pin, strlen(g_vw.tgt.pin), salt_hex, iter, pd);
+                            pw_ok = 1;
+                        }
+                    } else {
+                        char pmsg[280];
+                        int pn = snprintf(pmsg, sizeof(pmsg), "BDK-PASS-V1:%s:%s", salt, g_vw.tgt.pin);
+                        if (pn < 0) pn = 0;
+                        if ((size_t)pn >= sizeof(pmsg)) pn = (int)sizeof(pmsg) - 1;
+                        bd_sha256((const uint8_t *)pmsg, (size_t)pn, pd);
+                        pw_ok = 1;
+                    }
+                    if (pw_ok) {
+                        char phex[65];
+                        for (int i = 0; i < 32; i++) snprintf(phex + i * 2, 3, "%02x", pd[i]);
+                        compute_auth_proof_v4(host_nonce, host_pk, cli_pk, (const uint8_t *)phex, 64, pass_proof);
+                        has_pass = 1;
+                    }
                 }
 
                 uint8_t c2h[32], h2c[32];
                 EnterCriticalSection(&g_vw.rx_cs);
-                derive_v2_keys(shared, host_nonce, pin_proof, c2h, h2c);
+                derive_v4_keys(shared, host_nonce, pin_proof, host_pk, cli_pk, c2h, h2c);
                 gcm_close(&g_vw.pend_pin);
                 g_vw.has_pend_pin = (gcm_init(&g_vw.pend_pin, c2h, h2c) == 0);
-                if (salt[0]) {
-                    derive_v2_keys(shared, host_nonce, pass_proof, c2h, h2c);
+                if (has_pass) {
+                    derive_v4_keys(shared, host_nonce, pass_proof, host_pk, cli_pk, c2h, h2c);
                     gcm_close(&g_vw.pend_pass);
                     g_vw.has_pend_pass = (gcm_init(&g_vw.pend_pass, c2h, h2c) == 0);
                 }
@@ -2973,6 +3154,9 @@ opened_enc:
             break;
         case BD_KIND_CLIPBOARD:
             if (plen > 0) vw_set_local_clipboard((const char *)pl, plen);
+            break;
+        case BD_KIND_CLIPBOARD_IMAGE:
+            if (plen > 0) vw_set_local_clipboard_png(pl, plen);
             break;
         case BD_KIND_PONG:
             if (plen >= 8) {
@@ -3067,6 +3251,16 @@ static DWORD WINAPI vw_ws_thread(LPVOID param) {
             last_http = 0;
             if (WinHttpSendRequest(hReq, WINHTTP_NO_ADDITIONAL_HEADERS, 0, NULL, 0, 0, 0) &&
                 WinHttpReceiveResponse(hReq, NULL)) {
+                if (is_lan_tls) {
+                    char terr[256] = {0};
+                    if (!vw_tofu_check_cert(hReq, g_vw.tgt.host, g_vw.tgt.port, terr, sizeof(terr))) {
+                        vw_set_status(terr);
+                        InterlockedExchange(&g_vw.auth_rejected, 1);
+                        if (IsWindow(g_vw.hwnd)) PostMessageW(g_vw.hwnd, WM_BD_STATUS, 0, 0);
+                        WinHttpCloseHandle(hReq);
+                        goto attempt_done;
+                    }
+                }
                 DWORD sc = 0, sc_sz = sizeof(sc);
                 if (WinHttpQueryHeaders(hReq, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
                                         WINHTTP_HEADER_NAME_BY_INDEX, &sc, &sc_sz, WINHTTP_NO_HEADER_INDEX)) {

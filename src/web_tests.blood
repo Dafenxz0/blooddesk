@@ -147,6 +147,37 @@ test "viewer_html escapes untrusted labels, validates qr_svg, and CSP is tighten
     assert xss.contains("&quot;&#39;&amp;&lt;b&gt;")
     assert !xss.contains("<img src=x onerror=alert(1)>")
 
+    // Strict qr_svg allowlist blocks script, event handlers, foreignObject, href, style, url(), and non-svg tags.
+    assert is_safe_qr_svg("<svg></svg>")
+    assert is_safe_qr_svg("<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 25 25\" shape-rendering=\"crispEdges\"><rect width=\"100%\" height=\"100%\" fill=\"#F4F4F6\"/><path fill=\"#09090C\" d=\"M2 2h1v1h-1z\"/></svg>")
+    assert !is_safe_qr_svg("<svg onload=alert(1)></svg>")
+    assert !is_safe_qr_svg("<svg/onmouseover=alert(1)></svg>")
+    assert !is_safe_qr_svg("<svg><script>alert(1)</script></svg>")
+    assert !is_safe_qr_svg("<svg><foreignObject></foreignObject></svg>")
+    assert !is_safe_qr_svg("<svg><a href=\"javascript:alert(1)\"></a></svg>")
+    assert !is_safe_qr_svg("<svg><path xlink:href=\"#x\"/></svg>")
+    assert !is_safe_qr_svg("<svg><rect fill=\"url(#a)\"/></svg>")
+    let bad_qr = viewer_html("123", 1920, 1080, "", "<svg onload=alert(1)></svg>")
+    assert !bad_qr.contains("onload=alert(1)")
+
     let http = build_http_response("200 OK", "text/html", "ok")
     assert http.contains("connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'")
+}
+
+test "viewer_html ships E2EE v2 (X25519 + PBKDF2 + AES-256-GCM) and bidirectional PNG clipboard" {
+    let html = viewer_html("482 917 304", 1920, 1080, "", "")
+    assert html.contains("BDK-AUTH-V4:")
+    assert html.contains("bdk4-c2h")
+    assert html.contains("bdk4-h2c")
+    assert html.contains("BDK-PASS-V2:")
+    assert html.contains("function x25519(")
+    assert html.contains("pbkdf2HmacSha256")
+    assert html.contains("buildRawBdk(4, 2, 0, pl)")
+    assert html.contains("buildRawBdk(15, 1, seq, ct)")
+    assert html.contains("e2eeBadge")
+    assert html.contains("MAX_CLIP_IMAGE_BYTES = 4 * 1024 * 1024")
+    assert html.contains("kind === 39")
+    assert html.contains("sendPacket(39, png)")
+    assert html.contains("image/png")
+    assert !html.contains("BDK-AUTH-V2:")
 }

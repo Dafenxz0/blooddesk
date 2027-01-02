@@ -215,24 +215,137 @@ pub fn device_id_from_pubkey(pubkey: [u8; 32]) -> u32 {
     ((raw % 900_000_000) + 100_000_000).to_u32()
 }
 
-/// Computes `salt_hex:sha256("BDK-PASS-V1:" || salt_hex || ":" || password)` for persistent unattended access.
-pub fn hash_salted_password(salt_hex: str, password: str) -> str {
+/// Default and accepted iteration bounds for PBKDF2-HMAC-SHA256 unattended password hashes.
+pub const DEFAULT_PBKDF2_ITERS: u32 = 100_000
+pub const MIN_PBKDF2_ITERS: u32 = 10_000
+pub const MAX_PBKDF2_ITERS: u32 = 1_000_000
+
+priv fn hex_nibble_val(c: u8) -> i32 {
+    if c >= '0' && c <= '9' {
+        (c - '0').to_i32()
+    } else if c >= 'a' && c <= 'f' {
+        (c - 'a' + 10).to_i32()
+    } else if c >= 'A' && c <= 'F' {
+        (c - 'A' + 10).to_i32()
+    } else {
+        -1
+    }
+}
+
+/// Decodes a 64-character hexadecimal string into a fixed 32-byte array.
+pub fn hex_to_32(hex: str) -> Option<[u8; 32]> {
+    if hex.len() != 64 { return .None }
+    let out: [u8; 32] = [0; 32]
+    for i in 0..32 {
+        let hi = hex_nibble_val(hex.byte(i * 2))
+        let lo = hex_nibble_val(hex.byte(i * 2 + 1))
+        if hi < 0 || lo < 0 { return .None }
+        out[i] = ((hi << 4) | lo).to_u8()
+    }
+    .Some(out)
+}
+
+priv fn hmac_key_block(key: [u8]) -> [u8; 64] {
+    let block: [u8; 64] = [0; 64]
+    if key.len > 64 {
+        let kh = std.crypto.sha256(key)
+        for i in 0..32 { block[i] = kh[i] }
+    } else {
+        for i in 0..key.len { block[i] = key[i] }
+    }
+    block
+}
+
+/// Computes RFC 2104 HMAC-SHA256 using Blood stdlib `std.crypto.sha256`.
+pub fn hmac_sha256(key: [u8], msg: [u8]) -> [u8; 32] {
+    let kblock = hmac_key_block(key)
+    let inner = std.bytes.Bytes.with_capacity(64 + msg.len)
+    for i in 0..64 { inner.push_byte(kblock[i] ^ 0x36) }
+    if msg.len > 0 { inner.push_bytes(msg) }
+    let ih = std.crypto.sha256(inner.view_of())
+    let outer = std.bytes.Bytes.with_capacity(96)
+    for i in 0..64 { outer.push_byte(kblock[i] ^ 0x5c) }
+    outer.push_bytes(ih)
+    std.crypto.sha256(outer.view_of())
+}
+
+/// Computes RFC 2898 / RFC 6070 PBKDF2-HMAC-SHA256 producing a 32-byte derived key.
+pub fn pbkdf2_hmac_sha256(password: [u8], salt: [u8], iterations: u32) -> [u8; 32] {
+    let out: [u8; 32] = [0; 32]
+    if iterations == 0 { return out }
+    let kblock = hmac_key_block(password)
+    let ipad: [u8; 64] = [0; 64]
+    let opad: [u8; 64] = [0; 64]
+    for i in 0..64 {
+        ipad[i] = kblock[i] ^ 0x36
+        opad[i] = kblock[i] ^ 0x5c
+    }
+    // Round 1: PRF(password, salt || INT_32_BE(1))
+    let init_msg = std.bytes.Bytes.with_capacity(salt.len + 4)
+    if salt.len > 0 { init_msg.push_bytes(salt) }
+    init_msg.push_byte(0)
+    init_msg.push_byte(0)
+    init_msg.push_byte(0)
+    init_msg.push_byte(1)
+    let u = hmac_sha256(password, init_msg.view_of())
+    let outer = std.bytes.Bytes.with_capacity(96)
+    outer.push_bytes(opad)
+    outer.push_bytes(u)
+    for j in 0..32 { out[j] = u[j] }
+
+    if iterations > 1 {
+        let inner = std.bytes.Bytes.with_capacity(96)
+        inner.push_bytes(ipad)
+        inner.push_bytes(u)
+        for _iter in 1..iterations {
+            for j in 0..32 { inner.set(64 + j, u[j]) }
+            let h_in = std.crypto.sha256(inner.view_of())
+            for j in 0..32 { outer.set(64 + j, h_in[j]) }
+            u = std.crypto.sha256(outer.view_of())
+            for j in 0..32 { out[j] = out[j] ^ u[j] }
+        }
+    }
+    out
+}
+
+priv fn hash_pbkdf2_hex(salt_hex: str, password: str, iterations: u32) -> str {
+    let salt_in = std.bytes.Bytes.with_capacity(salt_hex.len() + 16)
+    salt_in.push_str("BDK-PASS-V2:")
+    salt_in.push_str(salt_hex)
+    let dk = pbkdf2_hmac_sha256(std.bytes.of_str(password).view_of(), salt_in.view_of(), iterations)
+    pubkey_to_hex(dk)
+}
+
+priv fn hash_legacy_v1_hex(salt_hex: str, password: str) -> str {
     let msg = std.bytes.Bytes.with_capacity(salt_hex.len() + password.len() + 16)
     msg.push_str("BDK-PASS-V1:")
     msg.push_str(salt_hex)
     msg.push_byte(':')
     msg.push_str(password)
     let digest = std.crypto.sha256(msg.view_of())
-    let hex = pubkey_to_hex(digest)
-    "$salt_hex:$hex"
+    pubkey_to_hex(digest)
 }
 
-/// Computes `SHA-256("BDK-AUTH-V2:" || host_nonce || ":" || secret)` for zero-plaintext challenge-response auth.
-pub fn compute_auth_challenge_proof(host_nonce: [u8], secret: [u8]) -> [u8; 32] {
-    let msg = std.bytes.Bytes.with_capacity(host_nonce.len + secret.len + 16)
-    msg.push_str("BDK-AUTH-V2:")
+/// Computes `pbkdf2-v1:<salt_hex>:<iter>:<dk_hex>` for persistent unattended access.
+pub fn hash_salted_password(salt_hex: str, password: str) -> str {
+    let dk_hex = hash_pbkdf2_hex(salt_hex, password, DEFAULT_PBKDF2_ITERS)
+    "pbkdf2-v1:$salt_hex:$DEFAULT_PBKDF2_ITERS:$dk_hex"
+}
+
+/// Computes v4 bound proof: `SHA-256("BDK-AUTH-V4:" || flags(1) || host_nonce || host_pk || cli_pk || secret)`.
+pub fn compute_auth_challenge_proof_v4(
+    flags: u8,
+    host_nonce: [u8],
+    host_pk: [u8],
+    cli_pk: [u8],
+    secret: [u8],
+) -> [u8; 32] {
+    let msg = std.bytes.Bytes.with_capacity(16 + host_nonce.len + host_pk.len + cli_pk.len + secret.len)
+    msg.push_str("BDK-AUTH-V4:")
+    msg.push_byte(flags)
     msg.push_bytes(host_nonce)
-    msg.push_byte(':')
+    msg.push_bytes(host_pk)
+    msg.push_bytes(cli_pk)
     msg.push_bytes(secret)
     std.crypto.sha256(msg.view_of())
 }
@@ -240,11 +353,53 @@ pub fn compute_auth_challenge_proof(host_nonce: [u8], secret: [u8]) -> [u8; 32] 
 priv fn is_hex_range(s: str, start: u64, end: u64) -> bool {
     if start >= end { return false }
     for i in start..end {
-        let c = s.byte(i)
-        let ok = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
-        if !ok { return false }
+        if hex_nibble_val(s.byte(i)) < 0 { return false }
     }
     true
+}
+
+priv fn parse_iter_range(s: str, start: u64, end: u64) -> Option<u32> {
+    if start >= end || end - start > 9 { return .None }
+    let val: u64 = 0
+    for i in start..end {
+        let c = s.byte(i)
+        if c < '0' || c > '9' { return .None }
+        val = val * 10 + (c - '0').to_u64()
+    }
+    if val < MIN_PBKDF2_ITERS.to_u64() || val > MAX_PBKDF2_ITERS.to_u64() {
+        return .None
+    }
+    .Some(val.to_u32())
+}
+
+priv fn parse_pbkdf2_spec(stored_spec: str) -> Option<(str, u32, str)> {
+    let prefix = "pbkdf2-v1:"
+    if !stored_spec.starts_with(prefix) { return .None }
+    let start = prefix.len()
+    let c1: u64 = for i in start..stored_spec.len() {
+        if stored_spec.byte(i) == ':' { break i }
+    } else {
+        return .None
+    }
+    if c1 <= start || (c1 - start) > 200 || !is_hex_range(stored_spec, start, c1) {
+        return .None
+    }
+    let iter_start = c1 + 1
+    let c2: u64 = for i in iter_start..stored_spec.len() {
+        if stored_spec.byte(i) == ':' { break i }
+    } else {
+        return .None
+    }
+    let iter = parse_iter_range(stored_spec, iter_start, c2)?
+    let dk_start = c2 + 1
+    if stored_spec.len() - dk_start != 64 || !is_hex_range(stored_spec, dk_start, stored_spec.len()) {
+        return .None
+    }
+    let shex = std.bytes.Bytes.with_capacity(c1 - start)
+    for i in start..c1 { shex.push_byte(stored_spec.byte(i)) }
+    let dk = std.bytes.Bytes.with_capacity(64)
+    for i in dk_start..stored_spec.len() { dk.push_byte(stored_spec.byte(i)) }
+    .Some((shex.to_str() ?? "", iter, dk.to_str() ?? ""))
 }
 
 priv fn password_spec_colon(stored_spec: str) -> Option<u64> {
@@ -257,8 +412,17 @@ priv fn password_spec_colon(stored_spec: str) -> Option<u64> {
     .Some(colon)
 }
 
-/// Extracts the hex salt portion from `salt_hex:sha256_hex` (or empty string if malformed).
+/// Extracts the challenge salt spec (`<salt_hex>$<iter>` for `pbkdf2-v1`, or `<salt_hex>` for legacy V1).
 pub fn extract_password_salt(stored_spec: str) -> str {
+    if parse_pbkdf2_spec(stored_spec) is .Some((shex, iter, _)) {
+        let out = std.bytes.Bytes.with_capacity(shex.len() + 16)
+        out.push_str(shex)
+        out.push_byte('$')
+        let it_s: str = ""
+        std.text.push_u64(mut it_s, iter.to_u64())
+        out.push_str(it_s)
+        return out.to_str() ?? ""
+    }
     let colon = match password_spec_colon(stored_spec) {
         .Some(c) => c
         .None => return ""
@@ -268,8 +432,11 @@ pub fn extract_password_salt(stored_spec: str) -> str {
     out.to_str() ?? ""
 }
 
-/// Extracts the 64-char hex digest portion from `salt_hex:sha256_hex` (or empty string if malformed).
+/// Extracts the 64-char hex derived key/digest from `pbkdf2-v1:...` or legacy `salt_hex:sha256_hex`.
 pub fn extract_password_hash(stored_spec: str) -> str {
+    if parse_pbkdf2_spec(stored_spec) is .Some((_, _, dk_hex)) {
+        return dk_hex
+    }
     let colon = match password_spec_colon(stored_spec) {
         .Some(c) => c
         .None => return ""
@@ -280,24 +447,50 @@ pub fn extract_password_hash(stored_spec: str) -> str {
     out.to_str() ?? ""
 }
 
-/// Derives directional E2EE v2 AES-256-GCM keys from X25519 shared secret + challenge nonce + verified auth proof.
-pub fn derive_e2ee_v2_keys(
+/// Computes the hex password hash matching a server-advertised `AuthChallenge` salt spec.
+/// `"<salt_hex>$<iter>"` uses PBKDF2-HMAC-SHA256; plain `"<salt_hex>"` uses legacy BDK-PASS-V1 SHA-256.
+pub fn hash_password_for_salt_spec(salt_spec: str, password: str) -> str {
+    if salt_spec.is_empty() { return "" }
+    match try salt_spec.find("$") {
+        .Ok(pos) => {
+            if pos == 0 || !is_hex_range(salt_spec, 0, pos) { return "" }
+            let iter = match parse_iter_range(salt_spec, pos + 1, salt_spec.len()) {
+                .Some(n) => n
+                .None => return ""
+            }
+            let shex = std.bytes.Bytes.with_capacity(pos)
+            for i in 0..pos { shex.push_byte(salt_spec.byte(i)) }
+            hash_pbkdf2_hex(shex.to_str() ?? "", password, iter)
+        }
+        .Err(_) => {
+            if !is_hex_range(salt_spec, 0, salt_spec.len()) { return "" }
+            hash_legacy_v1_hex(salt_spec, password)
+        }
+    }
+}
+
+/// Derives v4 directional E2EE AES-256-GCM keys bound to `host_nonce`, `auth_proof`, `host_pk`, and `cli_pk`.
+pub fn derive_e2ee_v2_keys_v4(
     shared_secret: [u8],
     host_nonce: [u8],
     auth_proof: [u8],
+    host_pk: [u8],
+    cli_pk: [u8],
 ) -> SessionKeys fails { CryptoError } {
-    let salt = std.bytes.Bytes.with_capacity(host_nonce.len + auth_proof.len)
+    let salt = std.bytes.Bytes.with_capacity(host_nonce.len + auth_proof.len + host_pk.len + cli_pk.len)
     salt.push_bytes(host_nonce)
     salt.push_bytes(auth_proof)
+    salt.push_bytes(host_pk)
+    salt.push_bytes(cli_pk)
     let prk = std.crypto.hkdf_sha256_extract(salt.view_of(), shared_secret)
 
-    let c2h_vec = std.crypto.hkdf_sha256_expand(prk, std.bytes.of_str("bdk2-c2h").view_of(), 32) catch {
+    let c2h_vec = std.crypto.hkdf_sha256_expand(prk, std.bytes.of_str("bdk4-c2h").view_of(), 32) catch {
         _ => fail .KeyDerivationFailed
     }
-    let h2c_vec = std.crypto.hkdf_sha256_expand(prk, std.bytes.of_str("bdk2-h2c").view_of(), 32) catch {
+    let h2c_vec = std.crypto.hkdf_sha256_expand(prk, std.bytes.of_str("bdk4-h2c").view_of(), 32) catch {
         _ => fail .KeyDerivationFailed
     }
-    let sid_vec = std.crypto.hkdf_sha256_expand(prk, std.bytes.of_str("bdk2-sid").view_of(), 16) catch {
+    let sid_vec = std.crypto.hkdf_sha256_expand(prk, std.bytes.of_str("bdk4-sid").view_of(), 16) catch {
         _ => fail .KeyDerivationFailed
     }
     SessionKeys {

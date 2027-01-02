@@ -68,6 +68,51 @@ public final class BdkClient {
     public static final int KIND_KEY_EVENT = 23;
     public static final int KIND_CLIPBOARD = 24;
     public static final int KIND_CLIPBOARD_REQ = 25;
+    public static final int KIND_CLIPBOARD_IMAGE = 39;
+
+    /** Persistence hook for TLS SHA-256 TOFU pins on private LAN / Tailscale IP literals. */
+    public interface PinStore {
+        String get(String hostPortKey);
+        void put(String hostPortKey, String sha256Hex);
+    }
+
+    private static volatile PinStore pinStore = new PinStore() {
+        private final java.util.Map<String, String> mem = new java.util.HashMap<>();
+        @Override public synchronized String get(String k) { return mem.get(k); }
+        @Override public synchronized void put(String k, String fp) { mem.put(k, fp); }
+    };
+
+    public static void setPinStore(PinStore store) {
+        if (store != null) pinStore = store;
+    }
+
+    public static String verifyOrSaveTofuPin(String host, int port, byte[] leafDer)
+            throws java.security.cert.CertificateException {
+        if (leafDer == null || leafDer.length == 0) {
+            throw new java.security.cert.CertificateException("Empty server certificate");
+        }
+        String fp;
+        try {
+            fp = BdkCrypto.toHex(BdkCrypto.sha256(leafDer));
+        } catch (Exception e) {
+            throw new java.security.cert.CertificateException("SHA-256 unavailable", e);
+        }
+        String key = stripBrackets(host) + ":" + port;
+        PinStore store = pinStore;
+        String saved = store.get(key);
+        if (saved == null || saved.isEmpty()) {
+            store.put(key, fp);
+            return fp;
+        }
+        if (!saved.equalsIgnoreCase(fp)) {
+            String oldP = saved.length() > 16 ? saved.substring(0, 16) : saved;
+            String newP = fp.length() > 16 ? fp.substring(0, 16) : fp;
+            throw new java.security.cert.CertificateException(
+                    "TLS pin mismatch for " + key + " (saved " + oldP + "... != got " + newP
+                            + "...). Clear bdk_tofu pin if the host cert was regenerated.");
+        }
+        return fp;
+    }
     public static final int KIND_SET_QUALITY = 26;
     public static final int KIND_SWITCH_MONITOR = 27;
     public static final int KIND_SET_AUDIO = 28;
@@ -311,7 +356,7 @@ public final class BdkClient {
         HttpURLConnection conn = (HttpURLConnection) new URL(urlStr).openConnection();
         if (allowSelfSigned && conn instanceof HttpsURLConnection) {
             HttpsURLConnection hconn = (HttpsURLConnection) conn;
-            hconn.setSSLSocketFactory(getSelfSignedSslSocketFactory());
+            hconn.setSSLSocketFactory(createTofuSslSocketFactory(bareHost, port));
             hconn.setHostnameVerifier((h, sess) -> true);
         }
         try {
@@ -372,13 +417,17 @@ public final class BdkClient {
             byte[] cliSk = BdkCrypto.generateX25519Private(rng);
             byte[] cliPk = BdkCrypto.x25519Public(cliSk);
             byte[] shared = BdkCrypto.x25519(cliSk, lastHostX25519Pk);
-            byte[] pinProof = BdkCrypto.computeAuthProof(lastChallengeNonce, clean.getBytes(StandardCharsets.UTF_8));
-            byte[] passProof = BdkCrypto.computeUnattendedProof(lastChallengeNonce, lastChallengeSalt, clean);
+            byte[] pinProof = BdkCrypto.computeAuthProofV4(
+                    lastChallengeNonce, lastHostX25519Pk, cliPk, clean.getBytes(StandardCharsets.UTF_8));
+            byte[] passProof = BdkCrypto.computeUnattendedProofV4(
+                    lastChallengeNonce, lastHostX25519Pk, cliPk, lastChallengeSalt, clean);
 
-            byte[][] pinKeys = BdkCrypto.deriveE2eeV2Keys(shared, lastChallengeNonce, pinProof);
+            byte[][] pinKeys = BdkCrypto.deriveE2eeV2KeysV4(
+                    shared, lastChallengeNonce, pinProof, lastHostX25519Pk, cliPk);
             pendingE2eePin = new BdkCrypto.AesGcmSession(pinKeys[0], pinKeys[1], true);
             if (lastChallengeSalt != null && !lastChallengeSalt.isEmpty()) {
-                byte[][] passKeys = BdkCrypto.deriveE2eeV2Keys(shared, lastChallengeNonce, passProof);
+                byte[][] passKeys = BdkCrypto.deriveE2eeV2KeysV4(
+                        shared, lastChallengeNonce, passProof, lastHostX25519Pk, cliPk);
                 pendingE2eePass = new BdkCrypto.AesGcmSession(passKeys[0], passKeys[1], true);
             } else {
                 pendingE2eePass = null;
@@ -798,27 +847,26 @@ public final class BdkClient {
         return null;
     }
 
-    private static SSLSocketFactory getSelfSignedSslSocketFactory() {
-        SSLSocketFactory f = selfSignedSslFactory;
-        if (f != null) return f;
-        synchronized (BdkClient.class) {
-            if (selfSignedSslFactory == null) {
-                try {
-                    TrustManager[] tm = new TrustManager[] {
-                        new X509TrustManager() {
-                            @Override public X509Certificate[] getAcceptedIssuers() { return new X509Certificate[0]; }
-                            @Override public void checkClientTrusted(X509Certificate[] c, String a) {}
-                            @Override public void checkServerTrusted(X509Certificate[] c, String a) {}
+    private static SSLSocketFactory createTofuSslSocketFactory(final String host, final int port) {
+        try {
+            TrustManager[] tm = new TrustManager[] {
+                new X509TrustManager() {
+                    @Override public X509Certificate[] getAcceptedIssuers() { return new X509Certificate[0]; }
+                    @Override public void checkClientTrusted(X509Certificate[] c, String a) {}
+                    @Override public void checkServerTrusted(X509Certificate[] c, String a)
+                            throws java.security.cert.CertificateException {
+                        if (c == null || c.length == 0) {
+                            throw new java.security.cert.CertificateException("No server certificate");
                         }
-                    };
-                    SSLContext ctx = SSLContext.getInstance("TLS");
-                    ctx.init(null, tm, new SecureRandom());
-                    selfSignedSslFactory = ctx.getSocketFactory();
-                } catch (Exception e) {
-                    throw new IllegalStateException("Cannot init LAN/Tailscale SSL context", e);
+                        verifyOrSaveTofuPin(host, port, c[0].getEncoded());
+                    }
                 }
-            }
-            return selfSignedSslFactory;
+            };
+            SSLContext ctx = SSLContext.getInstance("TLS");
+            ctx.init(null, tm, new SecureRandom());
+            return ctx.getSocketFactory();
+        } catch (Exception e) {
+            throw new IllegalStateException("Cannot init LAN/Tailscale TOFU SSL context", e);
         }
     }
 
@@ -873,10 +921,10 @@ public final class BdkClient {
         raw.connect(new InetSocketAddress(addr, port), tls ? 10000 : 5000);
         if (!tls) return raw;
 
-        // Only trust self-signed certs for explicit private/loopback/Tailscale IP literals (never DNS hostnames).
+        // Only trust TOFU-pinned self-signed certs for explicit private/loopback/Tailscale IP literals.
         boolean allowSelfSigned = ipLit && isPrivateOrTailscaleAddress(addr);
         SSLSocketFactory sf = allowSelfSigned
-                ? getSelfSignedSslSocketFactory()
+                ? createTofuSslSocketFactory(bareHost, port)
                 : (SSLSocketFactory) SSLSocketFactory.getDefault();
         SSLSocket ssl = (SSLSocket) sf.createSocket(raw, bareHost, port, true);
         ssl.setTcpNoDelay(true);
@@ -1130,6 +1178,8 @@ public final class BdkClient {
                 } else if (kind == KIND_CLIPBOARD) {
                     String clip = plen > 0 ? new String(data, 16, plen, StandardCharsets.UTF_8) : "";
                     if (listener != null) listener.onClipboardReceived(clip);
+                } else if (kind == KIND_CLIPBOARD_IMAGE) {
+                    // PNG image clipboard payload acknowledged/ignored cleanly on mobile.
                 } else if (kind == KIND_PONG && plen >= 8) {
                     long sentNs = 0;
                     for (int i = 0; i < 8; i++) sentNs |= ((long) (data[16 + i] & 0xFF)) << (i * 8);

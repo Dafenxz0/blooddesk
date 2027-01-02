@@ -6,6 +6,7 @@
 set -eu
 
 VERSION="${BLOODDESK_VERSION:-}"
+CHANNEL="${BLOODDESK_CHANNEL:-stable}"
 INSTALL_DIR="${BLOODDESK_DIR:-$HOME/.local/bin}"
 EDITION="${BLOODDESK_EDITION:-cli}"
 UNINSTALL=0
@@ -15,11 +16,12 @@ while [ "$#" -gt 0 ]; do
     --full) EDITION="full" ;;
     --cli) EDITION="cli" ;;
     --version) shift; VERSION="${1:-}" ;;
+    --channel) shift; CHANNEL="${1:-}" ;;
     --dir) shift; INSTALL_DIR="${1:-$INSTALL_DIR}" ;;
     --uninstall) UNINSTALL=1 ;;
     -h|--help)
       echo "BloodDesk installer: curl -fsSL https://raw.githubusercontent.com/Dafenxz0/blooddesk/main/install.sh | sh"
-      echo "Flags: --cli (default, 1.15 MiB) | --full (GUI + viewer) | --version vX.Y.Z | --dir PATH | --uninstall"
+      echo "Flags: --cli (default, 1.15 MiB) | --full (GUI + viewer) | --channel stable|nightly | --version vX.Y.Z | --dir PATH | --uninstall"
       exit 0
       ;;
     *)
@@ -70,7 +72,30 @@ else
   ALIAS="blooddesk"
 fi
 
+case "$CHANNEL" in
+  stable|nightly) ;;
+  *)
+    echo "[blooddesk] Invalid channel '$CHANNEL' (expected 'stable' or 'nightly')." >&2
+    exit 2
+    ;;
+esac
+
 REPO="https://github.com/Dafenxz0/blooddesk"
+API_REPO="https://api.github.com/repos/Dafenxz0/blooddesk"
+
+fetch_https() {
+  _src="$1"
+  _dst="$2"
+  if command -v curl >/dev/null 2>&1; then
+    curl --proto '=https' --proto-redir '=https' -fsSL --retry 3 --retry-delay 2 "$_src" -o "$_dst"
+  elif command -v wget >/dev/null 2>&1; then
+    wget --https-only -qO "$_dst" "$_src"
+  else
+    echo "[blooddesk] curl or wget is required." >&2
+    exit 1
+  fi
+}
+
 if [ -n "$VERSION" ]; then
   if ! printf '%s\n' "$VERSION" | grep -Eq '^v?[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.]+)?$'; then
     echo "[blooddesk] Invalid version '$VERSION' (expected semver like v1.2.3)." >&2
@@ -81,8 +106,21 @@ if [ -n "$VERSION" ]; then
     *)  TAG="v$VERSION" ;;
   esac
   URL="$REPO/releases/download/$TAG/$ASSET"
+  SUMS_URL="$REPO/releases/download/$TAG/SHA256SUMS"
+elif [ "$CHANNEL" = "nightly" ]; then
+  JSON_TMP="$(mktemp "${TMPDIR:-/tmp}/blooddesk-rel.XXXXXX")"
+  fetch_https "$API_REPO/releases?per_page=1" "$JSON_TMP"
+  TAG="$(sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$JSON_TMP" | head -n 1)"
+  rm -f "$JSON_TMP"
+  if ! printf '%s\n' "$TAG" | grep -Eq '^v?[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.]+)?$'; then
+    echo "[blooddesk] Failed to resolve newest nightly release tag." >&2
+    exit 1
+  fi
+  URL="$REPO/releases/download/$TAG/$ASSET"
+  SUMS_URL="$REPO/releases/download/$TAG/SHA256SUMS"
 else
   URL="$REPO/releases/latest/download/$ASSET"
+  SUMS_URL="$REPO/releases/latest/download/SHA256SUMS"
 fi
 
 # The suggested PATH must still work after changing directory.
@@ -92,17 +130,35 @@ case "$INSTALL_DIR" in
 esac
 mkdir -p "$INSTALL_DIR"
 TMP="$(mktemp "$INSTALL_DIR/.$ASSET.tmp.XXXXXX")"
-trap 'rm -f "$TMP"' EXIT
+SUMS_TMP="$(mktemp "$INSTALL_DIR/.SHA256SUMS.tmp.XXXXXX")"
+trap 'rm -f "$TMP" "$SUMS_TMP"' EXIT
 
-echo "  Downloading BloodDesk ($ASSET)..."
-if command -v curl >/dev/null 2>&1; then
-  curl --proto '=https' --proto-redir '=https' -fsSL --retry 3 --retry-delay 2 "$URL" -o "$TMP"
-elif command -v wget >/dev/null 2>&1; then
-  wget --https-only -qO "$TMP" "$URL"
-else
-  echo "[blooddesk] curl or wget is required." >&2
+echo "  Downloading BloodDesk ($ASSET, channel=$CHANNEL)..."
+fetch_https "$URL" "$TMP"
+
+echo "  Verifying SHA256SUMS..."
+if ! fetch_https "$SUMS_URL" "$SUMS_TMP"; then
+  echo "[blooddesk] ERROR: failed to download SHA256SUMS — aborting install." >&2
   exit 1
 fi
+EXPECTED="$(awk -v target="$ASSET" '$2 == target || $2 == ("*" target) { print tolower($1); exit }' "$SUMS_TMP")"
+if ! printf '%s\n' "$EXPECTED" | grep -Eq '^[0-9a-f]{64}$'; then
+  echo "[blooddesk] ERROR: no valid SHA-256 entry for '$ASSET' in SHA256SUMS — aborting install." >&2
+  exit 1
+fi
+if command -v sha256sum >/dev/null 2>&1; then
+  ACTUAL="$(sha256sum "$TMP" | awk '{ print tolower($1) }')"
+elif command -v shasum >/dev/null 2>&1; then
+  ACTUAL="$(shasum -a 256 "$TMP" | awk '{ print tolower($1) }')"
+else
+  echo "[blooddesk] ERROR: sha256sum or shasum is required to verify SHA256SUMS." >&2
+  exit 1
+fi
+if [ "$ACTUAL" != "$EXPECTED" ]; then
+  echo "[blooddesk] ERROR: SHA-256 mismatch for $ASSET (expected $EXPECTED, got $ACTUAL) — aborting install." >&2
+  exit 1
+fi
+rm -f "$SUMS_TMP"
 
 BYTES="$(wc -c < "$TMP" | tr -d ' ')"
 if [ "$BYTES" -lt 102400 ]; then

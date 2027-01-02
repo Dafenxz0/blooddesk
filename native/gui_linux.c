@@ -17,6 +17,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/prctl.h>
 #include <sys/select.h>
 #include <sys/stat.h>
@@ -24,7 +25,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
-#define BD_LINUX_CUR_VER "3.5.2"
+#define BD_LINUX_CUR_VER "4.0.0"
 #define BD_LINUX_REPO    "Dafenxz0/blooddesk"
 // The release binary that replaces this one in an update.
 #if defined(__aarch64__)
@@ -164,8 +165,89 @@ typedef struct {
     char  qr_bits[2600];
     volatile int update_avail;
     volatile int update_busy;
+    int   update_nightly;
     char  update_tag[32];
 } GuiState;
+
+static int linux_channel_path(char *out, size_t cap) {
+    const char *xdg = getenv("XDG_CONFIG_HOME");
+    const char *home = getenv("HOME");
+    char dir[512];
+    if (xdg && xdg[0] == '/') {
+        int n = snprintf(dir, sizeof(dir), "%s/blooddesk", xdg);
+        if (n <= 0 || (size_t)n >= sizeof(dir)) return -1;
+    } else if (home && home[0]) {
+        int n = snprintf(dir, sizeof(dir), "%s/.config", home);
+        if (n > 0 && (size_t)n < sizeof(dir)) mkdir(dir, 0700);
+        n = snprintf(dir, sizeof(dir), "%s/.config/blooddesk", home);
+        if (n <= 0 || (size_t)n >= sizeof(dir)) return -1;
+    } else {
+        return -1;
+    }
+    mkdir(dir, 0700);
+    int n = snprintf(out, cap, "%s/channel", dir);
+    return (n > 0 && (size_t)n < cap) ? 0 : -1;
+}
+
+static int load_linux_channel_nightly(void) {
+    char path[560];
+    if (linux_channel_path(path, sizeof(path)) != 0) return 0;
+    FILE *f = fopen(path, "rb");
+    if (!f) return 0;
+    char buf[64] = {0};
+    size_t n = fread(buf, 1, sizeof(buf) - 1, f);
+    fclose(f);
+    buf[n] = '\0';
+    return (strstr(buf, "nightly") != NULL) ? 1 : 0;
+}
+
+static void save_linux_channel_nightly(int nightly) {
+    char path[560];
+    if (linux_channel_path(path, sizeof(path)) != 0) return;
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (fd < 0) return;
+    const char *s = nightly ? "nightly\n" : "stable\n";
+    ssize_t w = write(fd, s, strlen(s));
+    (void)w;
+    close(fd);
+}
+
+static int linux_parse_sha256sums(const char *sums_text, const char *asset_name, char out_hex[65]) {
+    if (!sums_text || !asset_name) return 0;
+    size_t alen = strlen(asset_name);
+    const char *p = sums_text;
+    while (*p) {
+        while (*p == '\r' || *p == '\n' || *p == ' ' || *p == '\t') p++;
+        if (!*p) break;
+        const char *eol = p;
+        while (*eol && *eol != '\r' && *eol != '\n') eol++;
+        if ((size_t)(eol - p) >= 66 && (p[64] == ' ' || p[64] == '\t')) {
+            int hex_ok = 1;
+            for (int i = 0; i < 64; i++) {
+                char c = p[i];
+                if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'))) { hex_ok = 0; break; }
+            }
+            if (hex_ok) {
+                const char *name = p + 64;
+                while (name < eol && (*name == ' ' || *name == '\t')) name++;
+                if (name < eol && *name == '*') name++;
+                size_t nlen = (size_t)(eol - name);
+                while (nlen > 0 && (name[nlen - 1] == ' ' || name[nlen - 1] == '\t')) nlen--;
+                if (nlen == alen && memcmp(name, asset_name, alen) == 0) {
+                    for (int i = 0; i < 64; i++) {
+                        char c = p[i];
+                        if (c >= 'A' && c <= 'F') c = (char)(c - 'A' + 'a');
+                        out_hex[i] = c;
+                    }
+                    out_hex[64] = '\0';
+                    return 1;
+                }
+            }
+        }
+        p = eol;
+    }
+    return 0;
+}
 
 static int linux_semver_gt(const char *latest, const char *cur) {
     if (!latest || !cur) return 0;
@@ -182,12 +264,16 @@ static int linux_semver_gt(const char *latest, const char *cur) {
 typedef struct {
     _Atomic int ref;
     _Atomic int avail;
+    int nightly;
     char tag[32];
 } UpdateCheckCtx;
 
 static void *check_update_linux_thread(void *arg) {
     UpdateCheckCtx *uctx = (UpdateCheckCtx *)arg;
-    FILE *p = popen("curl --proto '=https' --proto-redir '=https' -fsSL --max-time 6 -H 'User-Agent: BloodDesk/3.1.0' https://api.github.com/repos/Dafenxz0/blooddesk/releases/latest 2>/dev/null", "r");
+    const char *cmd = uctx->nightly
+        ? "curl --proto '=https' --proto-redir '=https' -fsSL --max-time 6 -H 'User-Agent: BloodDesk/4.0.0' 'https://api.github.com/repos/Dafenxz0/blooddesk/releases?per_page=1' 2>/dev/null"
+        : "curl --proto '=https' --proto-redir '=https' -fsSL --max-time 6 -H 'User-Agent: BloodDesk/4.0.0' https://api.github.com/repos/Dafenxz0/blooddesk/releases/latest 2>/dev/null";
+    FILE *p = popen(cmd, "r");
     if (p) {
         char buf[8192];
         size_t n = fread(buf, 1, sizeof(buf) - 1, p);
@@ -207,7 +293,9 @@ static void *check_update_linux_thread(void *arg) {
                     int safe = 1;
                     for (size_t i = 0; i < tl; i++) {
                         char c = tag[i];
-                        if (!((c >= '0' && c <= '9') || c == '.' || c == 'v' || c == 'V')) { safe = 0; break; }
+                        int okc = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+                            || c == '.' || c == '-';
+                        if (!okc) { safe = 0; break; }
                     }
                     if (safe && linux_semver_gt(tag, BD_LINUX_CUR_VER)) {
                         snprintf(uctx->tag, sizeof(uctx->tag), "%s", tag);
@@ -237,14 +325,59 @@ static int apply_update_linux_now(GuiState *st, char *self_path, size_t self_cap
         return 0;
     }
     self_path[n] = '\0';
-    char tmp[520];
+    char tmp[520], sums_tmp[540];
     int tn = snprintf(tmp, sizeof(tmp), "%s.XXXXXX", self_path);
-    char url[256];
+    int sn = snprintf(sums_tmp, sizeof(sums_tmp), "%s.sums.XXXXXX", self_path);
+    char url[256], sums_url[256];
     int un = snprintf(url, sizeof(url),
         "https://github.com/%s/releases/download/%s/" BD_LINUX_ASSET,
         BD_LINUX_REPO, st->update_tag);
+    int sun = snprintf(sums_url, sizeof(sums_url),
+        "https://github.com/%s/releases/download/%s/SHA256SUMS",
+        BD_LINUX_REPO, st->update_tag);
     int rc = -1;
-    int have_tmp = 0;
+    int have_tmp = 0, have_sums = 0;
+    char expected_sha[65] = {0};
+    if (sn > 0 && (size_t)sn < sizeof(sums_tmp) && sun > 0 && (size_t)sun < sizeof(sums_url)) {
+        int sfd = mkstemp(sums_tmp);
+        if (sfd >= 0) {
+            have_sums = 1;
+            close(sfd);
+            pid_t spid = fork();
+            if (spid == 0) {
+                int dn = open("/dev/null", O_RDWR);
+                if (dn >= 0) { dup2(dn, STDIN_FILENO); dup2(dn, STDOUT_FILENO); dup2(dn, STDERR_FILENO); close(dn); }
+                char *sargv[] = { "curl", "--proto", "=https", "--proto-redir", "=https", "-fsSL", "--max-time", "15", "-o", sums_tmp, sums_url, NULL };
+                execvp("curl", sargv);
+                _exit(127);
+            } else if (spid > 0) {
+                int status = 0;
+                pid_t wr;
+                do { wr = waitpid(spid, &status, 0); } while (wr < 0 && errno == EINTR);
+                if (wr == spid && WIFEXITED(status) && WEXITSTATUS(status) == 0) {
+                    FILE *sf = fopen(sums_tmp, "rb");
+                    if (sf) {
+                        char sbuf[65536];
+                        size_t sr = fread(sbuf, 1, sizeof(sbuf) - 1, sf);
+                        fclose(sf);
+                        sbuf[sr] = '\0';
+                        linux_parse_sha256sums(sbuf, BD_LINUX_ASSET, expected_sha);
+                    }
+                }
+            }
+            unlink(sums_tmp);
+            have_sums = 0;
+        }
+    }
+    if (!expected_sha[0]) {
+        fprintf(stderr, "[blooddesk] Update aborted: SHA256SUMS missing or lacks %s\n", BD_LINUX_ASSET);
+        char rel[160];
+        snprintf(rel, sizeof(rel), "https://github.com/%s/releases/tag/%s", BD_LINUX_REPO, st->update_tag);
+        open_browser_url(rel);
+        st->update_busy = 0;
+        return 0;
+    }
+    (void)have_sums;
     if (tn > 0 && (size_t)tn < sizeof(tmp) && un > 0 && (size_t)un < sizeof(url)) {
         int tfd = mkstemp(tmp);
         if (tfd >= 0) {
@@ -280,7 +413,36 @@ static int apply_update_linux_now(GuiState *st, char *self_path, size_t self_cap
             if (fstat(rfd, &sbuf) == 0 && S_ISREG(sbuf.st_mode) && rd == 4 &&
                 elf[0] == 0x7F && elf[1] == 'E' && elf[2] == 'L' && elf[3] == 'F' &&
                 sbuf.st_size >= 400000) {
-                if (fchmod(rfd, 0755) == 0) ok = 1;
+                int hp[2];
+                char sline[256] = {0};
+                if (pipe(hp) == 0) {
+                    pid_t hpid = fork();
+                    if (hpid == 0) {
+                        close(hp[0]);
+                        dup2(hp[1], STDOUT_FILENO);
+                        close(hp[1]);
+                        int dn = open("/dev/null", O_WRONLY);
+                        if (dn >= 0) { dup2(dn, STDERR_FILENO); close(dn); }
+                        char *hargv[] = { "sha256sum", tmp, NULL };
+                        execvp("sha256sum", hargv);
+                        _exit(127);
+                    } else if (hpid > 0) {
+                        close(hp[1]);
+                        ssize_t hn = read(hp[0], sline, sizeof(sline) - 1);
+                        close(hp[0]);
+                        int hst = 0;
+                        pid_t wr;
+                        do { wr = waitpid(hpid, &hst, 0); } while (wr < 0 && errno == EINTR);
+                        if (wr == hpid && WIFEXITED(hst) && WEXITSTATUS(hst) == 0 && hn >= 64 &&
+                            strncasecmp(sline, expected_sha, 64) == 0) {
+                            if (fchmod(rfd, 0755) == 0) ok = 1;
+                        } else {
+                            fprintf(stderr, "[blooddesk] Update aborted: SHA-256 mismatch for %s\n", BD_LINUX_ASSET);
+                        }
+                    } else {
+                        close(hp[0]); close(hp[1]);
+                    }
+                }
             }
             close(rfd);
         }
@@ -592,6 +754,7 @@ int32_t bd_linux_gui_run(int32_t auto_wan) {
     strcpy(st.pair_code, "Click Start Hosting");
     strcpy(st.url, "http://127.0.0.1:21118");
 
+    st.update_nightly = load_linux_channel_nightly();
     UpdateCheckCtx *uctx = NULL;
     const char *autotest = getenv("BLOODDESK_GUI_AUTOTEST");
     int is_autotest = (autotest && autotest[0] == '1');
@@ -601,6 +764,7 @@ int32_t bd_linux_gui_run(int32_t auto_wan) {
         if (uctx) {
             atomic_init(&uctx->ref, 2);
             atomic_init(&uctx->avail, 0);
+            uctx->nightly = st.update_nightly;
             pthread_t utid;
             if (pthread_create(&utid, NULL, check_update_linux_thread, uctx) == 0) {
                 pthread_detach(utid);
@@ -611,8 +775,9 @@ int32_t bd_linux_gui_run(int32_t auto_wan) {
         }
     }
 
-    const Rect btn_update = { W - 216, 18, 130, 28 };
-    const Rect btn_lang   = { W - 76, 18, 52, 28 };
+    const Rect btn_update  = { W - 290, 18, 130, 28 };
+    const Rect btn_channel = { W - 152, 18, 68, 28 };
+    const Rect btn_lang    = { W - 76, 18, 52, 28 };
     const Rect btn_toggle = { 28, 354, 176, 42 };
     const Rect btn_open   = { 216, 354, 134, 42 };
     const Rect btn_copy   = { 362, 354, 114, 42 };
@@ -647,6 +812,12 @@ int32_t bd_linux_gui_run(int32_t auto_wan) {
         fDrawRect(dpy, win, gc, 210, 19, 86, 26);
         const char *st_txt = st.running ? L->live_lbl : L->ready_lbl;
         fDrawStr(dpy, win, gc, 224, 37, st_txt, (int)strlen(st_txt));
+
+        // Update channel toggle (Stable / Nightly)
+        fSetFg(dpy, gc, 0x18181Bul); fFillRect(dpy, win, gc, btn_channel.x, btn_channel.y, (unsigned int)btn_channel.w, (unsigned int)btn_channel.h);
+        fSetFg(dpy, gc, 0x27272Aul); fDrawRect(dpy, win, gc, btn_channel.x, btn_channel.y, (unsigned int)btn_channel.w, (unsigned int)btn_channel.h);
+        const char *chlbl = st.update_nightly ? "Nightly" : "Stable";
+        fSetFg(dpy, gc, 0xE4E4E7ul); fDrawStr(dpy, win, gc, btn_channel.x + 12, btn_channel.y + 19, chlbl, (int)strlen(chlbl));
 
         // Optional 1-click crimson Update button when a newer GitHub Release exists
         if (st.update_avail && st.update_tag[0]) {
@@ -767,6 +938,24 @@ int32_t bd_linux_gui_run(int32_t auto_wan) {
                 int px = ev.xbutton.x, py = ev.xbutton.y;
                 if (pt_in(btn_lang, px, py)) {
                     st.lang = (st.lang + 1) & 7;
+                } else if (!st.update_busy && pt_in(btn_channel, px, py)) {
+                    st.update_nightly = !st.update_nightly;
+                    save_linux_channel_nightly(st.update_nightly);
+                    st.update_avail = 0;
+                    st.update_tag[0] = '\0';
+                    if (uctx) {
+                        if (atomic_fetch_sub_explicit(&uctx->ref, 1, memory_order_acq_rel) == 1) free(uctx);
+                        uctx = NULL;
+                    }
+                    uctx = (UpdateCheckCtx *)calloc(1, sizeof(*uctx));
+                    if (uctx) {
+                        atomic_init(&uctx->ref, 2);
+                        atomic_init(&uctx->avail, 0);
+                        uctx->nightly = st.update_nightly;
+                        pthread_t utid2;
+                        if (pthread_create(&utid2, NULL, check_update_linux_thread, uctx) == 0) pthread_detach(utid2);
+                        else { free(uctx); uctx = NULL; }
+                    }
                 } else if (st.update_avail && !st.update_busy && pt_in(btn_update, px, py)) {
                     char self_path[512] = {0};
                     if (apply_update_linux_now(&st, self_path, sizeof(self_path))) {

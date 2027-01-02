@@ -12,6 +12,22 @@ pub const HEADER_LEN: u64 = 16
 /// Hard cap on a single wire frame payload (16 MiB) to prevent memory exhaustion.
 pub const MAX_PAYLOAD_LEN: u64 = 16_777_216
 
+/// Hard cap on a single clipboard PNG image payload (4 MiB).
+pub const MAX_CLIPBOARD_IMAGE_BYTES: u64 = 4_194_304
+
+/// Returns true iff `src` starts with the standard 8-byte PNG signature.
+pub fn is_valid_png_magic(src: [u8]) -> bool {
+    src.len >= 8
+        && src[0] == 0x89
+        && src[1] == 0x50
+        && src[2] == 0x4E
+        && src[3] == 0x47
+        && src[4] == 0x0D
+        && src[5] == 0x0A
+        && src[6] == 0x1A
+        && src[7] == 0x0A
+}
+
 /// Packet flag bits.
 pub const FLAG_ENCRYPTED: u8 = 0x01
 pub const FLAG_COMPRESSED: u8 = 0x02
@@ -57,6 +73,7 @@ pub enum PacketKind {
     ShellData
     ShellResize
     ShellClose
+    ClipboardImage
     Ping
     Pong
     RendezvousRegister
@@ -130,6 +147,14 @@ pub struct PeerRegistration {
     pub pubkey_hex: str
 }
 
+/// Signed Ed25519 rendezvous peer registration payload (`BDK-REG-V4`).
+@derive(Eq, Show)
+pub struct SignedPeerRegistration {
+    pub reg: PeerRegistration
+    pub ts_ns: u64
+    pub sig: [u8; 64]
+}
+
 /// File transfer offer metadata.
 @derive(Eq, Show)
 pub struct FileOfferInfo {
@@ -178,6 +203,7 @@ pub fn PacketKind.to_u8(k: PacketKind) -> u8 {
         .ShellData => 36
         .ShellResize => 37
         .ShellClose => 38
+        .ClipboardImage => 39
         .Ping => 40
         .Pong => 41
         .RendezvousRegister => 50
@@ -230,6 +256,7 @@ pub fn PacketKind.from_u8(raw: u8) -> PacketKind fails { ProtoError } {
         36 => .ShellData
         37 => .ShellResize
         38 => .ShellClose
+        39 => .ClipboardImage
         40 => .Ping
         41 => .Pong
         50 => .RendezvousRegister
@@ -417,6 +444,52 @@ pub fn decode_peer_reg(src: [u8]) -> PeerRegistration fails { ProtoError } {
     if pk_off + 2 + pk_len > src.len { fail .Truncated }
     let pubkey_hex = std.text.from_utf8_slice(src[(pk_off + 2)..(pk_off + 2 + pk_len)]) catch { _ => fail .MalformedPayload }
     PeerRegistration { device_id, port, host, pubkey_hex }
+}
+
+/// Builds the canonical Ed25519 signing message for `RendezvousRegister`:
+/// `"BDK-REG-V4:" || device_id_u32_le || port_u16_le || host_len_u16_le || host || pk_bytes(32) || ts_ns_u64_le`.
+pub fn build_peer_reg_sign_msg(
+    mut out: std.bytes.Bytes,
+    device_id: u32,
+    port: u16,
+    host: str,
+    pk_bytes: [u8; 32],
+    ts_ns: u64,
+) fails { ProtoError } {
+    let hb = std.bytes.of_str(host)
+    if hb.len() >= 65_536 { fail .PayloadTooLarge { len: hb.len() } }
+    out.clear()
+    out.push_str("BDK-REG-V4:")
+    out.push_u32_le(device_id)
+    out.push_u16_le(port)
+    out.push_u16_le(hb.len().to_u16())
+    out.push_bytes(hb.view_of())
+    out.push_bytes(pk_bytes)
+    out.push_u64_le(ts_ns)
+}
+
+/// Encodes a signed PeerRegistration payload (`PeerRegistration || ts_ns(u64_le) || sig(64)`).
+pub fn encode_signed_peer_reg(
+    mut out: std.bytes.Bytes,
+    reg: PeerRegistration,
+    ts_ns: u64,
+    sig: [u8; 64],
+) fails { ProtoError } {
+    encode_peer_reg(mut out, reg)?
+    out.push_u64_le(ts_ns)
+    out.push_bytes(sig)
+}
+
+/// Decodes a signed PeerRegistration payload, rejecting truncated or trailing bytes.
+pub fn decode_signed_peer_reg(src: [u8]) -> SignedPeerRegistration fails { ProtoError } {
+    if src.len < 10 + 72 { fail .Truncated }
+    let reg = decode_peer_reg(src)?
+    let off = 10 + reg.host.len() + reg.pubkey_hex.len()
+    if off + 72 != src.len { fail .MalformedPayload }
+    let ts_ns = read_u64_le(src, off)?
+    let sig: [u8; 64] = [0; 64]
+    for i in 0..64 { sig[i] = src[off + 8 + i] }
+    SignedPeerRegistration { reg, ts_ns, sig }
 }
 
 /// Encodes a FileOfferInfo payload.

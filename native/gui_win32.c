@@ -63,7 +63,7 @@
 #define WM_UPD_DONE          (WM_USER + 4)
 #define WM_UPD_STOP_CHILDREN (WM_USER + 5)
 
-#define BD_CUR_VERSION  "3.5.2"
+#define BD_CUR_VERSION  "4.0.0"
 #define BD_REPO_SLUG    "Dafenxz0/blooddesk"
 
 extern int32_t bd_win_list_windows(uint8_t *dst, size_t cap);
@@ -315,32 +315,6 @@ static void sha256_block(uint32_t s[8], const uint8_t b[64]) {
     s[0]+=a; s[1]+=bb; s[2]+=c; s[3]+=d; s[4]+=e; s[5]+=f; s[6]+=g; s[7]+=h;
 }
 
-static void sha256_hex(const uint8_t *data, size_t len, char out_hex[65]) {
-    uint32_t s[8] = {
-        0x6a09e667u,0xbb67ae85u,0x3c6ef372u,0xa54ff53au,
-        0x510e527fu,0x9b05688cu,0x1f83d9abu,0x5be0cd19u
-    };
-    size_t i = 0;
-    while (i + 64u <= len) { sha256_block(s, data + i); i += 64u; }
-    uint8_t tail[128];
-    memset(tail, 0, sizeof(tail));
-    size_t rem = len - i;
-    if (rem > 0) memcpy(tail, data + i, rem);
-    tail[rem] = 0x80u;
-    size_t total = (rem < 56u) ? 64u : 128u;
-    uint64_t bits = (uint64_t)len * 8ull;
-    for (int k = 0; k < 8; k++) tail[total - 1u - (size_t)k] = (uint8_t)((bits >> (k * 8)) & 0xFFu);
-    sha256_block(s, tail);
-    if (total == 128u) sha256_block(s, tail + 64);
-    static const char HEX[] = "0123456789abcdef";
-    for (int k = 0; k < 8; k++) {
-        for (int n = 7; n >= 0; n--) {
-            out_hex[k * 8 + (7 - n)] = HEX[(s[k] >> (n * 4)) & 0xFu];
-        }
-    }
-    out_hex[64] = '\0';
-}
-
 typedef enum {
     ACT_NONE = 0,
     ACT_COPY_CODE,
@@ -361,6 +335,7 @@ typedef enum {
     ACT_COPY_URL,
     ACT_CREATE_SHORTCUT,
     ACT_UPDATE,
+    ACT_TOGGLE_CHANNEL,
     ACT_RECENT_BASE = 100,
     ACT_RECENT_DEL_BASE = 200,
     ACT_RECENT_EDIT_BASE = 300
@@ -460,6 +435,7 @@ typedef struct {
 
     int update_avail;
     int update_busy;
+    int update_nightly;
     char update_tag[32];
     HANDLE upd_stop_evt;
 
@@ -1098,8 +1074,192 @@ static void load_config(void) {
     fclose(f);
 }
 
+static void sha256_raw(const uint8_t *data, size_t len, uint8_t out[32]) {
+    uint32_t s[8] = {
+        0x6a09e667u,0xbb67ae85u,0x3c6ef372u,0xa54ff53au,
+        0x510e527fu,0x9b05688cu,0x1f83d9abu,0x5be0cd19u
+    };
+    size_t i = 0;
+    while (i + 64u <= len) { sha256_block(s, data + i); i += 64u; }
+    uint8_t tail[128];
+    memset(tail, 0, sizeof(tail));
+    size_t rem = len - i;
+    if (rem > 0) memcpy(tail, data + i, rem);
+    tail[rem] = 0x80u;
+    size_t total = (rem < 56u) ? 64u : 128u;
+    uint64_t bits = (uint64_t)len * 8ULL;
+    for (int k = 0; k < 8; k++) tail[total - 1u - (size_t)k] = (uint8_t)((bits >> (k * 8)) & 0xFFu);
+    sha256_block(s, tail);
+    if (total == 128u) sha256_block(s, tail + 64);
+    for (int k = 0; k < 8; k++) {
+        out[k * 4 + 0] = (uint8_t)((s[k] >> 24) & 0xFFu);
+        out[k * 4 + 1] = (uint8_t)((s[k] >> 16) & 0xFFu);
+        out[k * 4 + 2] = (uint8_t)((s[k] >> 8) & 0xFFu);
+        out[k * 4 + 3] = (uint8_t)(s[k] & 0xFFu);
+    }
+}
+
+static void hmac_sha256_raw(const uint8_t *key, size_t klen, const uint8_t *msg, size_t mlen, uint8_t out[32]) {
+    uint8_t kpad[64];
+    memset(kpad, 0, 64);
+    if (klen > 64) sha256_raw(key, klen, kpad);
+    else if (klen > 0) memcpy(kpad, key, klen);
+    uint8_t *buf = (uint8_t *)malloc(64u + mlen);
+    if (!buf) { memset(out, 0, 32); return; }
+    for (int i = 0; i < 64; i++) buf[i] = (uint8_t)(kpad[i] ^ 0x36u);
+    if (mlen > 0) memcpy(buf + 64, msg, mlen);
+    uint8_t inner[32];
+    sha256_raw(buf, 64u + mlen, inner);
+    free(buf);
+    uint8_t obuf[96];
+    for (int i = 0; i < 64; i++) obuf[i] = (uint8_t)(kpad[i] ^ 0x5cu);
+    memcpy(obuf + 64, inner, 32);
+    sha256_raw(obuf, 96, out);
+}
+
+static void pbkdf2_hmac_sha256_hex(const char *password, const char *salt_hex, uint32_t iter, char out_hex[65]) {
+    size_t pw_len = password ? strlen(password) : 0;
+    size_t sh_len = strlen(salt_hex);
+    uint8_t sbuf[256];
+    size_t pfx = 12;
+    if (pfx + sh_len + 4 > sizeof(sbuf)) sh_len = sizeof(sbuf) - pfx - 4;
+    memcpy(sbuf, "BDK-PASS-V2:", pfx);
+    memcpy(sbuf + pfx, salt_hex, sh_len);
+    sbuf[pfx + sh_len + 0] = 0;
+    sbuf[pfx + sh_len + 1] = 0;
+    sbuf[pfx + sh_len + 2] = 0;
+    sbuf[pfx + sh_len + 3] = 1;
+    const uint8_t zero = 0;
+    const uint8_t *kp = (pw_len > 0) ? (const uint8_t *)password : &zero;
+    size_t kl = (pw_len > 0) ? pw_len : 1;
+    uint8_t u[32], t[32];
+    hmac_sha256_raw(kp, kl, sbuf, pfx + sh_len + 4, u);
+    memcpy(t, u, 32);
+    for (uint32_t i = 2; i <= iter; i++) {
+        uint8_t next[32];
+        hmac_sha256_raw(kp, kl, u, 32, next);
+        memcpy(u, next, 32);
+        for (int j = 0; j < 32; j++) t[j] ^= u[j];
+    }
+    static const char HEX[] = "0123456789abcdef";
+    for (int i = 0; i < 32; i++) {
+        out_hex[i * 2]     = HEX[(t[i] >> 4) & 0xFu];
+        out_hex[i * 2 + 1] = HEX[t[i] & 0xFu];
+    }
+    out_hex[64] = '\0';
+}
+
+static void get_appdata_config_path(wchar_t out[MAX_PATH]) {
+    wchar_t base[MAX_PATH] = {0};
+    DWORD n = GetEnvironmentVariableW(L"APPDATA", base, MAX_PATH);
+    if (n == 0 || n >= MAX_PATH - 32) {
+        GetEnvironmentVariableW(L"LOCALAPPDATA", base, MAX_PATH);
+    }
+    wchar_t dir[MAX_PATH];
+    _snwprintf(dir, MAX_PATH, L"%ls\\BloodDesk", base[0] ? base : L".");
+    CreateDirectoryW(dir, NULL);
+    _snwprintf(out, MAX_PATH, L"%ls\\config", dir);
+}
+
+static int load_update_channel_nightly(void) {
+    wchar_t path[MAX_PATH];
+    get_appdata_config_path(path);
+    FILE *f = _wfopen(path, L"rb");
+    if (!f) return 0;
+    char buf[256];
+    size_t n = fread(buf, 1, sizeof(buf) - 1, f);
+    fclose(f);
+    buf[n] = '\0';
+    return (strstr(buf, "channel=nightly") != NULL) ? 1 : 0;
+}
+
+static void save_update_channel_nightly(int nightly) {
+    wchar_t path[MAX_PATH];
+    get_appdata_config_path(path);
+    FILE *f = _wfopen(path, L"wb");
+    if (!f) return;
+    fprintf(f, "channel=%s\n", nightly ? "nightly" : "stable");
+    fclose(f);
+}
+
+static int parse_sha256sums_entry(const char *sums_text, const char *asset_name, char out_hex[65]) {
+    if (!sums_text || !asset_name || !asset_name[0]) return 0;
+    size_t alen = strlen(asset_name);
+    const char *p = sums_text;
+    while (*p) {
+        while (*p == '\r' || *p == '\n' || *p == ' ' || *p == '\t') p++;
+        if (!*p) break;
+        const char *eol = p;
+        while (*eol && *eol != '\r' && *eol != '\n') eol++;
+        size_t llen = (size_t)(eol - p);
+        if (llen >= 66) {
+            int ok_hex = 1;
+            for (int i = 0; i < 64; i++) {
+                char c = p[i];
+                if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'))) {
+                    ok_hex = 0; break;
+                }
+            }
+            if (ok_hex && (p[64] == ' ' || p[64] == '\t')) {
+                const char *name = p + 64;
+                while (name < eol && (*name == ' ' || *name == '\t')) name++;
+                if (name < eol && *name == '*') name++;
+                size_t nlen = (size_t)(eol - name);
+                while (nlen > 0 && (name[nlen - 1] == ' ' || name[nlen - 1] == '\t')) nlen--;
+                if (nlen == alen && memcmp(name, asset_name, alen) == 0) {
+                    for (int i = 0; i < 64; i++) {
+                        char c = p[i];
+                        if (c >= 'A' && c <= 'F') c = (char)(c - 'A' + 'a');
+                        out_hex[i] = c;
+                    }
+                    out_hex[64] = '\0';
+                    return 1;
+                }
+            }
+        }
+        p = eol;
+    }
+    return 0;
+}
+
+static int bcrypt_sha256_file_hex(const wchar_t *path, char out_hex[65]) {
+    BCRYPT_ALG_HANDLE hAlg = NULL;
+    BCRYPT_HASH_HANDLE hHash = NULL;
+    DWORD obj_len = 0, cb = 0;
+    uint8_t *obj = NULL;
+    HANDLE hf = INVALID_HANDLE_VALUE;
+    int ok = 0;
+    if (BCryptOpenAlgorithmProvider(&hAlg, BCRYPT_SHA256_ALGORITHM, NULL, 0) != 0) return 0;
+    if (BCryptGetProperty(hAlg, BCRYPT_OBJECT_LENGTH, (PUCHAR)&obj_len, sizeof(obj_len), &cb, 0) != 0) goto done;
+    obj = (uint8_t *)malloc(obj_len);
+    if (!obj) goto done;
+    if (BCryptCreateHash(hAlg, &hHash, obj, obj_len, NULL, 0, 0) != 0) goto done;
+    hf = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (hf == INVALID_HANDLE_VALUE) goto done;
+    uint8_t buf[16384];
+    DWORD got = 0;
+    while (ReadFile(hf, buf, sizeof(buf), &got, NULL) && got > 0) {
+        if (BCryptHashData(hHash, buf, got, 0) != 0) goto done;
+    }
+    uint8_t dig[32];
+    if (BCryptFinishHash(hHash, dig, sizeof(dig), 0) != 0) goto done;
+    static const char HEX[] = "0123456789abcdef";
+    for (int i = 0; i < 32; i++) {
+        out_hex[i * 2]     = HEX[(dig[i] >> 4) & 0xFu];
+        out_hex[i * 2 + 1] = HEX[dig[i] & 0xFu];
+    }
+    out_hex[64] = '\0';
+    ok = 1;
+done:
+    if (hf != INVALID_HANDLE_VALUE) CloseHandle(hf);
+    if (hHash) BCryptDestroyHash(hHash);
+    if (obj) free(obj);
+    if (hAlg) BCryptCloseAlgorithmProvider(hAlg, 0);
+    return ok;
+}
+
 static void make_salted_pass_hash(const char *password, char out[128]) {
-    // 128-bit cryptographic salt from Windows BCryptGenRandom CSPRNG.
+    // 128-bit cryptographic salt from Windows BCryptGenRandom CSPRNG + PBKDF2-HMAC-SHA256 (100,000 iters).
     uint8_t raw_salt[16];
     csprng_bytes(raw_salt, sizeof(raw_salt));
     static const char HEX[] = "0123456789abcdef";
@@ -1110,14 +1270,9 @@ static void make_salted_pass_hash(const char *password, char out[128]) {
     }
     salt[32] = '\0';
 
-    char msg[320];
-    int mlen = snprintf(msg, sizeof(msg), "BDK-PASS-V1:%s:%s", salt, password);
-    if (mlen < 0) mlen = 0;
-    if ((size_t)mlen >= sizeof(msg)) mlen = (int)sizeof(msg) - 1;
-    char digest[65];
-    sha256_hex((const uint8_t *)msg, (size_t)mlen, digest);
-    SecureZeroMemory(msg, sizeof(msg));
-    snprintf(out, 128, "%s:%s", salt, digest);
+    char dk_hex[65];
+    pbkdf2_hmac_sha256_hex(password, salt, 100000u, dk_hex);
+    snprintf(out, 128, "pbkdf2-v1:%s:100000:%s", salt, dk_hex);
 }
 
 static void sanitize_label(char *dst, size_t cap, const char *src) {
@@ -1590,9 +1745,10 @@ static DWORD WINAPI check_update_thread(LPVOID param) {
 
     wchar_t curl_exe[MAX_PATH], cmd[640];
     if (!get_system_curl_path(curl_exe)) { CloseHandle(r); CloseHandle(w); return 0; }
+    const char *endpoint = g_app.update_nightly ? "releases?per_page=1" : "releases/latest";
     _snwprintf(cmd, 640,
-        L"\"%ls\" --proto =https --proto-redir =https -fsSL --max-time 6 -H \"User-Agent: BloodDesk/%hs\" https://api.github.com/repos/%hs/releases/latest",
-        curl_exe, BD_CUR_VERSION, BD_REPO_SLUG);
+        L"\"%ls\" --proto =https --proto-redir =https -fsSL --max-time 6 -H \"User-Agent: BloodDesk/%hs\" https://api.github.com/repos/%hs/%hs",
+        curl_exe, BD_CUR_VERSION, BD_REPO_SLUG, endpoint);
 
     STARTUPINFOW si;
     PROCESS_INFORMATION pi;
@@ -1639,7 +1795,9 @@ static DWORD WINAPI check_update_thread(LPVOID param) {
                 int safe = 1;
                 for (size_t i = 0; i < tl; i++) {
                     char c = tag[i];
-                    if (!((c >= '0' && c <= '9') || c == '.' || c == 'v' || c == 'V')) { safe = 0; break; }
+                    int okc = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+                        || c == '.' || c == '-';
+                    if (!okc) { safe = 0; break; }
                 }
                 if (safe && semver_is_newer(tag, BD_CUR_VERSION)) {
                     snprintf(g_app.update_tag, sizeof(g_app.update_tag), "%s", tag);
@@ -1666,11 +1824,16 @@ static DWORD WINAPI apply_update_thread(LPVOID param) {
     _snwprintf(old_exe, MAX_PATH, L"%ls.old", cur_exe);
     DeleteFileW(new_exe);
 
-    wchar_t curl_exe[MAX_PATH], cmd[896];
+    wchar_t curl_exe[MAX_PATH], cmd[896], sums_cmd[896], sums_path[MAX_PATH];
     if (!get_system_curl_path(curl_exe)) {
         if (IsWindow(target)) PostMessageW(target, WM_UPD_DONE, 0, 0);
         return 0;
     }
+    _snwprintf(sums_path, MAX_PATH, L"%ls.sha256sums", cur_exe);
+    DeleteFileW(sums_path);
+    _snwprintf(sums_cmd, 896,
+        L"\"%ls\" --proto =https --proto-redir =https -fsSL --max-time 15 -o \"%ls\" https://github.com/%hs/releases/download/%hs/SHA256SUMS",
+        curl_exe, sums_path, BD_REPO_SLUG, tag);
     _snwprintf(cmd, 896,
         L"\"%ls\" --proto =https --proto-redir =https -fsSL --max-time 90 -o \"%ls\" https://github.com/%hs/releases/download/%hs/blooddesk-windows-x86_64.exe",
         curl_exe, new_exe, BD_REPO_SLUG, tag);
@@ -1683,7 +1846,41 @@ static DWORD WINAPI apply_update_thread(LPVOID param) {
     si.dwFlags = STARTF_USESHOWWINDOW;
     si.wShowWindow = SW_HIDE;
 
+    int sums_ok = 0;
+    char expected_sha[65] = {0};
+    if (CreateProcessW(curl_exe, sums_cmd, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
+        DWORD wr = WaitForSingleObject(pi.hProcess, 20000);
+        DWORD code = 1;
+        if (wr == WAIT_TIMEOUT) { TerminateProcess(pi.hProcess, 1); WaitForSingleObject(pi.hProcess, 2000); }
+        else GetExitCodeProcess(pi.hProcess, &code);
+        CloseHandle(pi.hProcess);
+        CloseHandle(pi.hThread);
+        if (code == 0) {
+            FILE *sf = _wfopen(sums_path, L"rb");
+            if (sf) {
+                char sbuf[65536];
+                size_t sn = fread(sbuf, 1, sizeof(sbuf) - 1, sf);
+                fclose(sf);
+                sbuf[sn] = '\0';
+                sums_ok = parse_sha256sums_entry(sbuf, "blooddesk-windows-x86_64.exe", expected_sha);
+            }
+        }
+    }
+    DeleteFileW(sums_path);
+    if (!sums_ok) {
+        MessageBoxW(target,
+            L"Update aborted: SHA256SUMS was missing or did not list blooddesk-windows-x86_64.exe.",
+            L"BloodDesk Update Verification Failed", MB_OK | MB_ICONERROR);
+        if (IsWindow(target)) PostMessageW(target, WM_UPD_DONE, 0, 0);
+        return 0;
+    }
+
     int ok = 0;
+    memset(&si, 0, sizeof(si));
+    memset(&pi, 0, sizeof(pi));
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE;
     if (CreateProcessW(curl_exe, cmd, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
         DWORD wr = WaitForSingleObject(pi.hProcess, 95000);
         DWORD code = 1;
@@ -1695,7 +1892,17 @@ static DWORD WINAPI apply_update_thread(LPVOID param) {
         }
         CloseHandle(pi.hProcess);
         CloseHandle(pi.hThread);
-        if (code == 0 && verify_pe_file(new_exe, 500000LL)) ok = 1;
+        if (code == 0 && verify_pe_file(new_exe, 500000LL)) {
+            char actual_sha[65] = {0};
+            if (bcrypt_sha256_file_hex(new_exe, actual_sha) && _stricmp(actual_sha, expected_sha) == 0) {
+                ok = 1;
+            } else {
+                DeleteFileW(new_exe);
+                MessageBoxW(target,
+                    L"Update aborted: downloaded binary SHA-256 digest did not match SHA256SUMS.",
+                    L"BloodDesk Update Verification Failed", MB_OK | MB_ICONERROR);
+            }
+        }
     }
 
     if (ok) {
@@ -2465,8 +2672,9 @@ static void paint_app(HDC hdc) {
     int mx = sb_w + dp(28);
     int mw = W - mx - dp(28);
 
-    // Header + optional 1-click crimson Update button + compact language switcher
-    int hdr_right = dp(68);
+    // Header + optional 1-click crimson Update button + channel toggle + compact language switcher
+    int ch_w = dp(64);
+    int hdr_right = dp(68) + ch_w + dp(6);
     if (g_app.update_avail && g_app.update_tag[0]) {
         int uw = dp(132);
         char upd_lbl[48];
@@ -2475,10 +2683,11 @@ static void paint_app(HDC hdc) {
         } else {
             snprintf(upd_lbl, sizeof(upd_lbl), lp->upd_btn, g_app.update_tag);
         }
-        draw_button(mx + mw - dp(64) - uw, dp(22), uw, dp(28), upd_lbl, ACT_UPDATE, 1, g_app.f_small);
+        draw_button(mx + mw - dp(64) - ch_w - dp(6) - uw, dp(22), uw, dp(28), upd_lbl, ACT_UPDATE, 1, g_app.f_small);
         hdr_right += uw + dp(8);
     }
     draw_text_utf8(lp->connect_title, mx, dp(22), mw - hdr_right, dp(28), g_app.f_h1, C_TEXT, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    draw_button(mx + mw - dp(62) - ch_w, dp(22), ch_w, dp(28), g_app.update_nightly ? "Nightly" : "Stable", ACT_TOGGLE_CHANNEL, 0, g_app.f_small);
     char lang_lbl[16];
     snprintf(lang_lbl, sizeof(lang_lbl), "%s \xE2\x96\xBE", lp->code);
     draw_button(mx + mw - dp(56), dp(22), dp(56), dp(28), lang_lbl, ACT_CYCLE_LANG, 0, g_app.f_small);
@@ -2834,6 +3043,14 @@ static void on_action(ActionId id) {
     } else if (id == ACT_COPY_URL && g_app.web_url[0]) {
         copy_to_clipboard(g_app.web_url);
         show_toast(lp->t_link_copied);
+    } else if (id == ACT_TOGGLE_CHANNEL && !g_app.update_busy) {
+        g_app.update_nightly = !g_app.update_nightly;
+        save_update_channel_nightly(g_app.update_nightly);
+        g_app.update_avail = 0;
+        g_app.update_tag[0] = '\0';
+        show_toast(g_app.update_nightly ? "Channel: Nightly" : "Channel: Stable");
+        HANDLE uth = CreateThread(NULL, 0, check_update_thread, (LPVOID)g_app.hwnd, 0, NULL);
+        if (uth) CloseHandle(uth);
     } else if (id == ACT_UPDATE && g_app.update_avail && !g_app.update_busy) {
         g_app.update_busy = 1;
         show_toast(lp->upd_busy);
@@ -3166,6 +3383,7 @@ int32_t bd_gui_run(int32_t auto_wan) {
     UpdateWindow(g_app.hwnd);
     SetProcessWorkingSetSize(GetCurrentProcess(), (SIZE_T)-1, (SIZE_T)-1);
 
+    g_app.update_nightly = load_update_channel_nightly();
     HANDLE uth = CreateThread(NULL, 0, check_update_thread, (LPVOID)g_app.hwnd, 0, NULL);
     if (uth) CloseHandle(uth);
 

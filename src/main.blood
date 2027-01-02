@@ -330,6 +330,7 @@ priv fn run_cli() -> u8 needs {
             device_id: dev_id
             device_id_label: id_label
             pubkey_hex: pk_hex
+            identity: ident
             public_host
             relay_addr
             relay_key
@@ -759,7 +760,7 @@ priv fn run_password_cli(args: Vec<str>) -> u8 needs {
         let salt_hex = blooddesk.crypto.bytes_to_hex(salt_raw.view_of())
         let pass_hash = blooddesk.crypto.hash_salted_password(salt_hex, secret)
         if blooddesk.platform.DeskPlatform.save_password_hash(pass_hash) {
-            std.sys.Stdio.write_out(std.bytes.of_str("[blooddesk] Unattended password saved (salted SHA-256 hash stored in config.ini).\n").view_of())?
+            std.sys.Stdio.write_out(std.bytes.of_str("[blooddesk] Unattended password saved (PBKDF2-HMAC-SHA256 hash stored in config.ini).\n").view_of())?
             return 0
         }
         std.sys.Stdio.eprintln("[blooddesk] Failed to save unattended password to config.ini")

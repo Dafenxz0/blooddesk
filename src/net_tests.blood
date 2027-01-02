@@ -2,16 +2,35 @@ namespace blooddesk.net
 
 test "rendezvous handler register lookup relay and ping end-to-end" {
     let dir = blooddesk.session.RendezvousDirectory.new()
-    let reg_bytes = std.bytes.Bytes.with_capacity(64)
+    let seed: [u8; 32] = [9; 32]
+    let ident = blooddesk.crypto.PeerIdentity.from_seed(seed)
+    let dev_id = blooddesk.crypto.device_id_from_pubkey(ident.pubkey)
+    let pk_hex = blooddesk.crypto.pubkey_to_hex(ident.pubkey)
     let reg = blooddesk.proto.PeerRegistration {
-        device_id: 512_345_678
+        device_id: dev_id
         port: 21118
         host: "10.0.0.5"
-        pubkey_hex: "0123456789abcdef"
+        pubkey_hex: pk_hex.clone()
     }
-    blooddesk.proto.encode_peer_reg(mut reg_bytes, reg)?
-
     let reply = std.bytes.Bytes.with_capacity(128)
+
+    // Unsigned / legacy PeerRegistration must be rejected!
+    let unsigned_bytes = std.bytes.Bytes.with_capacity(96)
+    blooddesk.proto.encode_peer_reg(mut unsigned_bytes, reg)?
+    let hdr_uns = blooddesk.proto.FrameHeader {
+        kind: .RendezvousRegister
+        flags: 0
+        seq: 0
+        payload_len: unsigned_bytes.len().to_u32()
+    }
+    assert (try handle_rendezvous_message(mut dir, hdr_uns, unsigned_bytes.view_of(), 900, 0, mut reply)) is .Err(_)
+
+    // Valid Ed25519-signed RendezvousRegister succeeds.
+    let sign_msg = std.bytes.Bytes.with_capacity(128)
+    blooddesk.proto.build_peer_reg_sign_msg(mut sign_msg, dev_id, 21118, "10.0.0.5", ident.pubkey, 1000)?
+    let sig = ident.sign(sign_msg.view_of())
+    let reg_bytes = std.bytes.Bytes.with_capacity(224)
+    blooddesk.proto.encode_signed_peer_reg(mut reg_bytes, reg, 1000, sig)?
     let hdr_reg = blooddesk.proto.FrameHeader {
         kind: .RendezvousRegister
         flags: 0
@@ -21,24 +40,52 @@ test "rendezvous handler register lookup relay and ping end-to-end" {
     let k1 = handle_rendezvous_message(mut dir, hdr_reg, reg_bytes.view_of(), 1000, 0, mut reply)?
     assert k1 is .HelloAck
 
+    // Tampered signature must be rejected with AuthReject.
+    let bad_bytes = std.bytes.Bytes.with_capacity(reg_bytes.len())
+    bad_bytes.push_bytes(reg_bytes.view_of())
+    let last_i = bad_bytes.len() - 1
+    bad_bytes.set(last_i, bad_bytes.byte(last_i) ^ 0xff)
+    let k_bad = handle_rendezvous_message(mut dir, hdr_reg, bad_bytes.view_of(), 1000, 0, mut reply)?
+    assert k_bad is .AuthReject
+
+    // Mismatched device_id must be rejected with AuthReject.
+    let bad_reg = blooddesk.proto.PeerRegistration { device_id: dev_id + 1, port: 21118, host: "10.0.0.5", pubkey_hex: pk_hex }
+    let bad_id_msg = std.bytes.Bytes.with_capacity(128)
+    blooddesk.proto.build_peer_reg_sign_msg(mut bad_id_msg, dev_id + 1, 21118, "10.0.0.5", ident.pubkey, 1000)?
+    let bad_id_bytes = std.bytes.Bytes.with_capacity(224)
+    blooddesk.proto.encode_signed_peer_reg(mut bad_id_bytes, bad_reg, 1000, ident.sign(bad_id_msg.view_of()))?
+    let hdr_bid = blooddesk.proto.FrameHeader { kind: .RendezvousRegister, flags: 0, seq: 1, payload_len: bad_id_bytes.len().to_u32() }
+    assert handle_rendezvous_message(mut dir, hdr_bid, bad_id_bytes.view_of(), 1000, 0, mut reply)? is .AuthReject
+
     // Lookup registered peer.
     let lookup_pl = std.bytes.Bytes.with_capacity(4)
-    lookup_pl.push_u32_le(512_345_678)
+    lookup_pl.push_u32_le(dev_id)
     let hdr_lkp = blooddesk.proto.FrameHeader { kind: .RendezvousLookup, flags: 0, seq: 2, payload_len: 4 }
     let k2 = handle_rendezvous_message(mut dir, hdr_lkp, lookup_pl.view_of(), 2000, 0, mut reply)?
     assert k2 is .RendezvousFound
     let found = blooddesk.proto.decode_peer_reg(reply.view_of())?
     assert found.host == "10.0.0.5" && found.port == 21118
 
-    // Allocate relay fallback ticket.
+    // Allocate relay fallback ticket; raw device_id must NEVER be accepted by RelayReady.
+    let raw_id_pl = std.bytes.Bytes.with_capacity(8)
+    raw_id_pl.push_u64_le(dev_id.to_u64())
+    let hdr_raw = blooddesk.proto.FrameHeader { kind: .RelayReady, flags: 0, seq: 2, payload_len: 8 }
+    assert handle_rendezvous_message(mut dir, hdr_raw, raw_id_pl.view_of(), 2500, 0, mut reply)? is .AuthReject
+
     let bind_pl = std.bytes.Bytes.with_capacity(8)
-    bind_pl.push_u32_le(512_345_678)
+    bind_pl.push_u32_le(dev_id)
     bind_pl.push_u32_le(999_111_222)
     let hdr_bind = blooddesk.proto.FrameHeader { kind: .RelayBind, flags: 0, seq: 3, payload_len: 8 }
     let k3 = handle_rendezvous_message(mut dir, hdr_bind, bind_pl.view_of(), 3000, 0x9988_7766_5544_3322, mut reply)?
     assert k3 is .RelayReady
     let token = blooddesk.proto.read_u64_le(reply.view_of(), 0)?
     assert token == 0x9988_7766_5544_3322
+    // Valid issued ticket succeeds once and cannot be reused.
+    let hdr_rdy = blooddesk.proto.FrameHeader { kind: .RelayReady, flags: 0, seq: 4, payload_len: 8 }
+    let tok_pl = std.bytes.Bytes.with_capacity(8)
+    tok_pl.push_u64_le(token)
+    assert handle_rendezvous_message(mut dir, hdr_rdy, tok_pl.view_of(), 3100, 0, mut reply)? is .RelayData
+    assert handle_rendezvous_message(mut dir, hdr_rdy, tok_pl.view_of(), 3100, 0, mut reply)? is .AuthReject
 }
 
 test "simulated socket pair streams BDK1 packet end-to-end" {
@@ -104,8 +151,8 @@ test "BDP pacing window, TCP queue-drain, and BBR queueing-delay bitrate adaptat
     assert compute_effective_window(45, 5, 60, true) == 3
     assert compute_effective_window(120, 60, 60, false) == 11
 
-    // Clean 240ms fiber (queue_ms == 4ms) ramps bitrate smoothly (+250k/tick) instead of falsely choking!
-    assert adapt_h264_bitrate(4_000_000, 4, 1_000_000, 8_000_000) == 4_250_000
+    // Clean 240ms fiber (queue_ms == 4ms) ramps bitrate smoothly (+500k/tick) instead of falsely choking!
+    assert adapt_h264_bitrate(4_000_000, 4, 1_000_000, 8_000_000) == 4_500_000
     // Real bufferbloat (queue_ms == 65ms) backs off 25% decisively to drain queues.
     assert adapt_h264_bitrate(4_000_000, 65, 1_000_000, 8_000_000) == 3_000_000
     // Steady zone (queue_ms == 30ms) holds bitrate completely flat (zero sawtooth).
@@ -434,7 +481,7 @@ test "RendezvousPunch echo, loss-aware bitrate adaptation, and shell target pars
     // Loss-aware adaptation: >5% backs off 25%, 1.5-5% holds flat, clean link delegates to queueing delay.
     assert adapt_h264_bitrate_with_loss(4_000_000, 0, 80, 1_000_000, 8_000_000) == 3_000_000
     assert adapt_h264_bitrate_with_loss(4_000_000, 0, 25, 1_000_000, 8_000_000) == 4_000_000
-    assert adapt_h264_bitrate_with_loss(4_000_000, 5, 0, 1_000_000, 8_000_000) == 4_250_000
+    assert adapt_h264_bitrate_with_loss(4_000_000, 5, 0, 1_000_000, 8_000_000) == 4_500_000
 
     let code = blooddesk.qr.encode_pairing_code(192, 168, 1, 42, 21118, 482917)
     assert resolve_shell_target(code, "") is .Some(("192.168.1.42:21118", "482917"))
@@ -443,8 +490,46 @@ test "RendezvousPunch echo, loss-aware bitrate adaptation, and shell target pars
 }
 
 test "format_auth_mode accurately reports view-only, full control, and restrictions (#160)" {
-    assert format_auth_mode(true, true, true, true, true, true) == "view-only"
-    assert format_auth_mode(true, false, false, false, false, false) == "view-only"
-    assert format_auth_mode(false, true, true, true, true, true) == "full control"
-    assert format_auth_mode(false, false, true, false, true, false) == "restricted: kbd=false clip=true files=false shell=true takeover=false"
+    assert format_auth_mode(AuthModeFlags { view_only: true, allow_kbd: true, allow_clip: true, allow_files: true, allow_shell: true, allow_takeover: true }) == "view-only"
+    assert format_auth_mode(AuthModeFlags { view_only: true, allow_kbd: false, allow_clip: false, allow_files: false, allow_shell: false, allow_takeover: false }) == "view-only"
+    assert format_auth_mode(AuthModeFlags { view_only: false, allow_kbd: true, allow_clip: true, allow_files: true, allow_shell: true, allow_takeover: true }) == "full control"
+    assert format_auth_mode(AuthModeFlags { view_only: false, allow_kbd: false, allow_clip: true, allow_files: false, allow_shell: true, allow_takeover: false }) == "restricted: kbd=false clip=true files=false shell=true takeover=false"
+}
+
+test "AuthGuardTable isolates lockouts per IP and evicts oldest entries" {
+    let g = AuthGuardTable.new()
+    let ip_a: u32 = 0x0a000001
+    let ip_b: u32 = 0x0a000002
+    assert !g.record_failure(ip_a, 1000)
+    assert !g.record_failure(ip_a, 2000)
+    assert g.record_failure(ip_a, 3000)
+    assert g.is_locked(ip_a, 10_000)
+    // Attacking IP A must NOT lock out legitimate owner on IP B.
+    assert !g.is_locked(ip_b, 10_000)
+    // Success clears lockout entry for that IP.
+    g.record_success(ip_a)
+    assert !g.is_locked(ip_a, 10_000)
+}
+
+test "verify_auth_proof strictly requires v4 flags=2 bound proof and rejects legacy flags=1" {
+    let h_sk: [u8; 32] = [3; 32]
+    let c_sk: [u8; 32] = [4; 32]
+    let h_pk = std.crypto.x25519_public(h_sk)
+    let c_pk = std.crypto.x25519_public(c_sk)
+    let nonce: [u8; 32] = [55; 32]
+    let p_pin = blooddesk.crypto.compute_auth_challenge_proof_v4(2, nonce, h_pk, c_pk, std.bytes.of_str("482917").view_of())
+    let p_zero: [u8; 32] = [0; 32]
+    let pl = std.bytes.Bytes.with_capacity(96)
+    pl.push_bytes(c_pk)
+    pl.push_bytes(p_pin)
+    pl.push_bytes(p_zero)
+    let (ok, upg, got_pk, _) = verify_auth_proof(2, pl.view_of(), nonce, h_pk, "482917", "")
+    assert ok && !upg && blooddesk.crypto.ct_eq_bytes(got_pk, c_pk)
+    // Legacy flags=1 (64B) is rejected with upgrade_required=true.
+    let legacy_pl: [u8; 64] = [0; 64]
+    let (lok, lupg, _, _) = verify_auth_proof(1, legacy_pl, nonce, h_pk, "482917", "")
+    assert !lok && lupg
+    // Wrong host_pk binding fails even with same nonce & PIN.
+    let (bok, bupg, _, _) = verify_auth_proof(2, pl.view_of(), nonce, c_pk, "482917", "")
+    assert !bok && !bupg
 }

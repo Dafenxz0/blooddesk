@@ -4,16 +4,20 @@
 
 <p align="center">
   <strong>Control your PC from any browser, desktop, or phone — fast, private, and ridiculously light.</strong><br/>
-  Pure-Blood <strong>BloodRTC</strong> (<strong>H.265/HEVC · 10-bit HDR10 · H.264</strong> + <strong>TWCC</strong> + <strong>2D FlexFEC-03</strong>), <strong>zero-copy VRAM GPU encode</strong> (<code>2.9 ms</code> at <code>3440×1440</code>), <strong>native TLS 1.3 LAN HTTPS/WSS</strong>, <strong>120 FPS native GPU PC viewer</strong> (<code>blooddesk view</code>), <strong>1,455 MiB/s BloodHTTP</strong>, and encrypted <strong>UDP input</strong> in a <code>1.36 MiB</code> desktop binary (or <code>1.28 MiB</code> standalone <strong>CLI edition</strong> with branded darkroom terminal UI), plus <strong>1-click auto-updates</strong>, native <strong>Windows &amp; Linux GUIs</strong>, and a <code>185 KB</code> Android app — in <strong>8 languages</strong>.
+  Pure-Blood <strong>BloodRTC</strong> (<strong>H.265/HEVC · 10-bit HDR10 · H.264</strong> + <strong>TWCC</strong> + <strong>2D FlexFEC-03</strong>), <strong>zero-copy VRAM GPU encode</strong> (<code>2.9 ms</code> at <code>3440×1440</code>), <strong>E2EE v2 on every client</strong> (browser, native viewers, Android &amp; PTY/ConPTY <code>shell</code>), <strong>PBKDF2-HMAC-SHA256</strong>, <strong>TLS 1.3 TOFU pinning</strong>, <strong>SHA-256 verified updates</strong>, <strong>multi-viewer</strong>, <strong>120 FPS native GPU PC viewer</strong> (<code>blooddesk view</code>), <strong>1,455 MiB/s BloodHTTP</strong>, and encrypted <strong>UDP input</strong> in a <code>1.73 MiB</code> desktop binary (plus standalone <strong>CLI edition</strong> with branded darkroom terminal UI), native <strong>Windows &amp; Linux GUIs</strong>, and a <code>197 KB</code> Android app — in <strong>8 languages</strong>.
 </p>
 
 <p align="center">
-  <a href="https://github.com/Dafenxz0/blooddesk/releases/download/v3.5.2/blooddesk-windows-x86_64.exe"><img src="https://img.shields.io/badge/Windows-1.53_MiB-d9143a?style=for-the-badge" alt="Download Windows" /></a>
-  <a href="https://github.com/Dafenxz0/blooddesk/releases/download/v3.5.2/blooddesk-cli-windows-x86_64.exe"><img src="https://img.shields.io/badge/Windows_CLI-1.41_MiB-181a22?style=for-the-badge" alt="Download Windows CLI" /></a>
-  <a href="https://github.com/Dafenxz0/blooddesk/releases/download/v3.5.2/blooddesk-linux-amd64.deb"><img src="https://img.shields.io/badge/Linux_GUI_+.deb_+.pkg-x86__64_+_arm64-111319?style=for-the-badge" alt="Download Linux" /></a>
-  <a href="https://github.com/Dafenxz0/blooddesk/releases/download/v3.5.2/BloodDesk-macos-universal.dmg"><img src="https://img.shields.io/badge/macOS_App-Experimental-111319?style=for-the-badge" alt="Download macOS Universal App (Experimental)" /></a>
-  <a href="https://github.com/Dafenxz0/blooddesk/releases/download/v3.5.2/blooddesk-android.apk"><img src="https://img.shields.io/badge/Android_APK-197_KB-111319?style=for-the-badge" alt="Download Android APK" /></a>
-  <a href="https://github.com/Dafenxz0/blooddesk/releases/tag/v3.5.2"><img src="https://img.shields.io/badge/Release-v3.5.2-111319?style=for-the-badge" alt="Release v3.5.2" /></a>
+  <a href="https://github.com/Dafenxz0/blooddesk/releases/download/v4.0.0/blooddesk-windows-x86_64.exe"><img src="https://img.shields.io/badge/Windows_Stable-1.73_MiB-d9143a?style=for-the-badge" alt="Download Windows" /></a>
+  <a href="https://github.com/Dafenxz0/blooddesk/releases/download/v4.0.0/blooddesk-cli-windows-x86_64.exe"><img src="https://img.shields.io/badge/Windows_CLI-v4.0.0-181a22?style=for-the-badge" alt="Download Windows CLI" /></a>
+  <a href="https://github.com/Dafenxz0/blooddesk/releases/download/v4.0.0/blooddesk-linux-amd64.deb"><img src="https://img.shields.io/badge/Linux_GUI_+.deb_+.pkg-x86__64_+_arm64-111319?style=for-the-badge" alt="Download Linux" /></a>
+  <a href="https://github.com/Dafenxz0/blooddesk/releases/download/v4.0.0/BloodDesk-macos-universal.dmg"><img src="https://img.shields.io/badge/macOS_App-Experimental-111319?style=for-the-badge" alt="Download macOS Universal App (Experimental)" /></a>
+  <a href="https://github.com/Dafenxz0/blooddesk/releases/download/v4.0.0/blooddesk-android.apk"><img src="https://img.shields.io/badge/Android_APK-197_KB-111319?style=for-the-badge" alt="Download Android APK" /></a>
+  <a href="https://github.com/Dafenxz0/blooddesk/releases/tag/v4.0.0"><img src="https://img.shields.io/badge/Stable-v4.0.0-18c97e?style=for-the-badge" alt="Release v4.0.0 Stable" /></a>
+</p>
+
+<p align="center">
+  <sub><strong>Release Channels:</strong> <code>v4.0.0</code> is the first <strong>Stable</strong> release (use <code>--channel nightly</code> in <code>install.sh</code> or the GUI/APK toggle for experimental builds). All releases <code>≤ v3.5.2</code> are marked <strong>Nightly (Experimental)</strong> and are <strong>wire-incompatible</strong> with <code>v4.0.0</code> due to transcript-bound E2EE v4 auth, PBKDF2-HMAC-SHA256, and signed relay tickets. See <a href="SECURITY.md">SECURITY.md</a> and <a href="CONTRIBUTING.md">CONTRIBUTING.md</a>.</sub>
 </p>
 
 <p align="center">
@@ -22,7 +26,7 @@
 
 ## Ready in 10 Seconds
 
-### 1-Line CLI Install (Ultra-Light `1.28 MiB` Windows / `1.17 MiB` Linux · Branded Terminal UI)
+### 1-Line CLI Install (Ultra-Light Standalone Edition · SHA-256 Verified · Branded Terminal UI)
 
 ```powershell
 # Windows (PowerShell) — installs `blooddesk` & `blooddesk-cli` onto PATH
@@ -34,11 +38,11 @@ irm https://raw.githubusercontent.com/Dafenxz0/blooddesk/main/install.ps1 | iex
 curl -fsSL https://raw.githubusercontent.com/Dafenxz0/blooddesk/main/install.sh | sh
 ```
 
-<sub>Want the full Desktop GUI + `<1 ms` GPU Viewer via command line too? Pass `$env:BLOODDESK_EDITION="full"` (Windows) or `sh -s -- --full` (Linux). Uninstall anytime with `-Uninstall` / `--uninstall`.</sub>
+<sub>Want the full Desktop GUI + `<1 ms` GPU Viewer via command line too? Pass `$env:BLOODDESK_EDITION="full"` (Windows) or `sh -s -- --full` (Linux). Opt into experimental builds with `--channel nightly`. Uninstall anytime with `-Uninstall` / `--uninstall`.</sub>
 
 | 1. Open on your PC | 2. Scan QR or Open Link | 3. Control Anything |
 | :--- | :--- | :--- |
-| Run [`blooddesk-windows-x86_64.exe`](https://github.com/Dafenxz0/blooddesk/releases/download/v3.5.2/blooddesk-windows-x86_64.exe) (`1.53 MiB`), the standalone [`blooddesk-cli-windows-x86_64.exe`](https://github.com/Dafenxz0/blooddesk/releases/download/v3.5.2/blooddesk-cli-windows-x86_64.exe) (`1.41 MiB`), Linux [`.deb`](https://github.com/Dafenxz0/blooddesk/releases/download/v3.5.2/blooddesk-linux-amd64.deb) / [Arch `.pkg.tar.zst`](https://github.com/Dafenxz0/blooddesk/releases/download/v3.5.2/blooddesk-linux-x86_64.pkg.tar.zst), or macOS [`BloodDesk-macos-universal.dmg`](https://github.com/Dafenxz0/blooddesk/releases/download/v3.5.2/BloodDesk-macos-universal.dmg) (**Experimental**, `arm64 + x86_64`, host + viewer — run `xattr -dr com.apple.quarantine /Applications/BloodDesk.app` after dragging to `/Applications`). | Connect via **native GPU PC/Mac viewer** (`blooddesk view`, `120 FPS` · `<1 ms` decode on Windows / VideoToolbox universal viewer on macOS, also available standalone as [`blooddesk-view-macos-universal`](https://github.com/Dafenxz0/blooddesk/releases/download/v3.5.2/blooddesk-view-macos-universal)), **any browser** (auto **TLS 1.3 HTTPS/WSS** + **BloodRTC WebRTC** on port `21118` + two-way PC file downloads &amp; folder upload + `Ctrl+V`/`Cmd+V` clipboard paste), or the `197 KB` [`blooddesk-android.apk`](https://github.com/Dafenxz0/blooddesk/releases/download/v3.5.2/blooddesk-android.apk). | **60/120 FPS** `3440×1440` (`H.265` &amp; `HDR10`), **1,455 MiB/s** file transfer (`BloodHTTP`), encrypted **UDP mouse/keyboard**, authenticated **session takeover**, host access limits (`--view-only`, `--no-keyboard`, `--no-clipboard`, `--no-files`, `--no-shell`, `--ask` approval), **headless `blooddesk shell`**, native **HEVC + `waveOut` audio + drag-and-drop upload + reconnect**, **1-click Relay by Device ID**, multi-IP **Tailscale + LAN TLS 1.3 SAN**, Lock-Screen/UAC `SYSTEM` service, Wake-on-LAN, Auto Screen-Match, WASAPI/PipeWire audio, clipboard sync, mobile **radial wheel + WASD pad**, and **1-click updates**. |
+| Run [`blooddesk-windows-x86_64.exe`](https://github.com/Dafenxz0/blooddesk/releases/download/v4.0.0/blooddesk-windows-x86_64.exe) (`1.73 MiB`), the standalone [`blooddesk-cli-windows-x86_64.exe`](https://github.com/Dafenxz0/blooddesk/releases/download/v4.0.0/blooddesk-cli-windows-x86_64.exe), Linux [`.deb`](https://github.com/Dafenxz0/blooddesk/releases/download/v4.0.0/blooddesk-linux-amd64.deb) / [Arch `.pkg.tar.zst`](https://github.com/Dafenxz0/blooddesk/releases/download/v4.0.0/blooddesk-linux-x86_64.pkg.tar.zst), or macOS [`BloodDesk-macos-universal.dmg`](https://github.com/Dafenxz0/blooddesk/releases/download/v4.0.0/BloodDesk-macos-universal.dmg) (**Experimental**, `arm64 + x86_64`, host + viewer — run `xattr -dr com.apple.quarantine /Applications/BloodDesk.app` after dragging to `/Applications`). | Connect via **native GPU PC/Mac viewer** (`blooddesk view`, `120 FPS` · `<1 ms` decode on Windows / HEVC + PipeWire audio on Linux / VideoToolbox universal viewer on macOS, standalone [`blooddesk-view-macos-universal`](https://github.com/Dafenxz0/blooddesk/releases/download/v4.0.0/blooddesk-view-macos-universal)), **any browser** (auto **TLS 1.3 HTTPS/WSS** + **X25519 AES-256-GCM E2EE v4** + **BloodRTC WebRTC** + two-way file manager + PNG/text `Ctrl+V`/`Cmd+V` clipboard), or the `197 KB` [`blooddesk-android.apk`](https://github.com/Dafenxz0/blooddesk/releases/download/v4.0.0/blooddesk-android.apk). | **60/120 FPS** `3440×1440` (`H.265` &amp; `HDR10`), **multi-viewer** (1 controller + 4 view-only spectators), **1,455 MiB/s** `BloodHTTP`, encrypted **UDP input**, **TLS SHA-256 TOFU pinning**, **PBKDF2-HMAC-SHA256** passwords, **Ed25519-signed relay + ticket-only `RelayBind` + WS/WSS `/relay`**, per-IP brute-force protection, **E2EE PTY/ConPTY `blooddesk shell`**, access limits (`--view-only`, `--no-keyboard`, `--no-clipboard`, `--no-files`, `--no-shell`, `--ask`), Lock-Screen/UAC `SYSTEM` service, macOS ScreenCaptureKit audio, Wake-on-LAN, Auto Screen-Match, WASAPI/PipeWire audio, mobile **radial wheel + WASD pad**, and **SHA-256 verified** `Stable`/`Nightly` updates. |
 
 > **macOS Testers Wanted (Experimental):** `BloodDesk.app` (`arm64` + `x86_64`) is ad-hoc signed and smoke-tested on Intel CI, not yet notarized or GUI-tested on physical Macs. Grant **Screen Recording** + **Accessibility** to share a Mac, and report results on [GitHub Issues](https://github.com/Dafenxz0/blooddesk/issues) to help promote macOS to stable.
 
@@ -150,7 +154,7 @@ Standard WebRTC remote desktops rely on **RFC 4588 `RTX` (NACK retransmissions)*
 ./blooddesk server --port 21116
 ./blooddesk bench
 
-# Build & test from source on Blood 0.0.28 (80/80 Blood tests + 0 lint findings)
+# Build & test from source on Blood 0.0.28 (88/88 Blood tests + 0 lint findings)
 blood check --all-errors && blood lint && blood test && blood build --release --opt z --lto full -o blooddesk
 # Or build the standalone ultra-light CLI edition (no GUI/viewer, custom crimson terminal UI)
 powershell -ExecutionPolicy Bypass -File scripts/build-cli.ps1   # Windows (1.28 MiB)
@@ -169,5 +173,5 @@ powershell -ExecutionPolicy Bypass -File android/build.ps1
 <br/>
 
 <p align="center">
-  <sub>All release binaries are built directly by GitHub Actions CI on pinned Blood `0.0.28` (`57/57` Blood tests + cross-platform symlink/reparse regression tests + Linux Xvfb GUI smoke test + standalone CLI smoke test + Android `BdkSelfTest`; Linux binaries target `glibc >= 2.35` / Ubuntu 22.04+ / Debian 12+). Blood is early pre-alpha with unaudited crypto — use over trusted networks or with strong unattended passwords. MIT © <a href="https://github.com/Dafenxz0">Dafenxz0</a> · QR decode via Apache-2.0 <a href="https://github.com/zxing/zxing">ZXing Core</a> · SIMD tile patterns &amp; cross-platform clipboard hardening adapted from MIT <a href="https://github.com/blooddownunder/vein">vein</a> (Copyright © 2026 Upcastr).</sub>
+  <sub>All release binaries are built directly by SHA-pinned GitHub Actions CI on pinned Blood `0.0.28` with published <code>SHA256SUMS</code> (`88/88` Blood tests + cross-platform symlink/reparse regression tests + Linux Xvfb GUI smoke test + standalone CLI smoke test + Android `BdkSelfTest`; Linux binaries target `glibc >= 2.35` / Ubuntu 22.04+ / Debian 12+). Blood is early pre-alpha with unaudited crypto — review <a href="SECURITY.md">SECURITY.md</a> and use over trusted networks or with strong unattended passwords. MIT © <a href="https://github.com/Dafenxz0">Dafenxz0</a> · QR decode via Apache-2.0 <a href="https://github.com/zxing/zxing">ZXing Core</a> · SIMD tile patterns &amp; cross-platform clipboard hardening adapted from MIT <a href="https://github.com/blooddownunder/vein">vein</a> (Copyright © 2026 Upcastr).</sub>
 </p>

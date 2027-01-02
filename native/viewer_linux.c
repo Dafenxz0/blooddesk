@@ -25,6 +25,7 @@
 #include <strings.h>
 #include <sys/select.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/time.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -40,6 +41,7 @@ enum {
     LV_KIND_H264_FRAME     = 14,
     LV_KIND_ENCRYPTED      = 15,
     LV_KIND_MONITOR_INFO   = 16,
+    LV_KIND_AUDIO_FRAME    = 17,
     LV_KIND_UDP_INFO       = 18,
     LV_KIND_MOUSE_MOVE     = 20,
     LV_KIND_MOUSE_BUTTON   = 21,
@@ -49,6 +51,7 @@ enum {
     LV_KIND_SET_QUALITY    = 26,
     LV_KIND_SWITCH_MONITOR = 27,
     LV_KIND_KEY_REQ        = 29,
+    LV_KIND_CLIPBOARD_IMAGE = 39,
     LV_KIND_PING           = 40,
     LV_KIND_PONG           = 41
 };
@@ -246,7 +249,11 @@ typedef void EVP_CIPHER;
 typedef void SSL_CTX;
 typedef void SSL;
 typedef void SSL_METHOD;
+typedef void X509;
 typedef void X509_VERIFY_PARAM;
+typedef X509 *(*pSSL_get_peer_cert)(const SSL *);
+typedef int (*pi2d_X509)(X509 *, unsigned char **);
+typedef void (*pX509_free)(X509 *);
 
 typedef EVP_CIPHER_CTX *(*pEVP_CIPHER_CTX_new)(void);
 typedef void (*pEVP_CIPHER_CTX_free)(EVP_CIPHER_CTX *);
@@ -316,6 +323,9 @@ typedef struct {
     pSSL_get_error fSslGetError;
     pSSL_read fSslRead;
     pSSL_write fSslWrite;
+    pSSL_get_peer_cert fSslGetPeerCert;
+    pi2d_X509 fI2dX509;
+    pX509_free fX509Free;
 } OpenSslApi;
 
 static OpenSslApi g_ossl;
@@ -356,7 +366,13 @@ static int lv_load_openssl(void) {
         g_ossl.fSslGetError = (pSSL_get_error)dlsym(g_ossl.libssl, "SSL_get_error");
         g_ossl.fSslRead = (pSSL_read)dlsym(g_ossl.libssl, "SSL_read");
         g_ossl.fSslWrite = (pSSL_write)dlsym(g_ossl.libssl, "SSL_write");
+        g_ossl.fSslGetPeerCert = (pSSL_get_peer_cert)dlsym(g_ossl.libssl, "SSL_get1_peer_certificate");
+        if (!g_ossl.fSslGetPeerCert) {
+            g_ossl.fSslGetPeerCert = (pSSL_get_peer_cert)dlsym(g_ossl.libssl, "SSL_get_peer_certificate");
+        }
     }
+    g_ossl.fI2dX509 = (pi2d_X509)dlsym(g_ossl.libcrypto, "i2d_X509");
+    g_ossl.fX509Free = (pX509_free)dlsym(g_ossl.libcrypto, "X509_free");
     return (g_ossl.fCtxNew && g_ossl.fAes256Gcm && g_ossl.fEncInit && g_ossl.fDecInit) ? 0 : -1;
 }
 
@@ -485,6 +501,7 @@ typedef struct {
     void *frame;
     void *pkt;
     int is_hw;
+    int is_hevc;
     pAvSendPkt fSend;
     pAvRecvFrame fRecv;
     pAvFrameUnref fFrameUnref;
@@ -496,8 +513,32 @@ typedef struct {
     pAvGetPixFmtName fPixFmtName;
 } LvH264Dec;
 
-static int lv_h264_open(LvH264Dec *d, int sw_only) {
+static int lv_detect_hevc_annexb(const uint8_t *buf, size_t len) {
+    if (!buf || len < 6) return -1;
+    for (size_t i = 0; i + 4 < len; i++) {
+        size_t sc = 0;
+        if (buf[i] == 0 && buf[i+1] == 0 && buf[i+2] == 1) sc = 3;
+        else if (buf[i] == 0 && buf[i+1] == 0 && buf[i+2] == 0 && buf[i+3] == 1) sc = 4;
+        if (!sc) continue;
+        size_t pos = i + sc;
+        if (pos >= len) break;
+        uint8_t b0 = buf[pos];
+        uint8_t h265_type = (uint8_t)((b0 >> 1) & 0x3Fu);
+        if (h265_type == 32u || h265_type == 33u || h265_type == 34u || h265_type == 19u || h265_type == 20u) {
+            return 1; // HEVC VPS/SPS/PPS/IDR
+        }
+        uint8_t h264_type = (uint8_t)(b0 & 0x1Fu);
+        if (h264_type == 7u || h264_type == 8u || h264_type == 5u) {
+            return 0; // H.264 SPS/PPS/IDR
+        }
+        i = pos;
+    }
+    return -1;
+}
+
+static int lv_h264_open(LvH264Dec *d, int sw_only, int is_hevc) {
     memset(d, 0, sizeof(*d));
+    d->is_hevc = is_hevc ? 1 : 0;
     const char *avc_names[] = { "libavcodec.so.62", "libavcodec.so.61", "libavcodec.so.60", "libavcodec.so.59", "libavcodec.so.58", "libavcodec.so" };
     const char *avu_names[] = { "libavutil.so.60", "libavutil.so.59", "libavutil.so.58", "libavutil.so.57", "libavutil.so.56", "libavutil.so" };
     for (int i = 0; i < 6 && !d->lavc; i++) d->lavc = dlopen(avc_names[i], RTLD_LAZY);
@@ -523,12 +564,14 @@ static int lv_h264_open(LvH264Dec *d, int sw_only) {
 
     if (!fById || !fAlloc || !fOpen || !d->fSend || !d->fRecv || !fFrAlloc || !fPkAlloc || !d->fNewPkt || !d->fPixFmtName) return -2;
 
-    // Try hardware-accelerated Linux decoders first (NVDEC / QSV / V4L2-M2M), fallback to low-delay multi-thread SW H.264
+    // Try hardware-accelerated Linux decoders first (NVDEC / QSV / V4L2-M2M), fallback to low-delay multi-thread SW
     if (!sw_only) {
-        const char *hw_cands[] = { "h264_cuvid", "h264_qsv", "h264_v4l2m2m" };
+        const char *h264_cands[] = { "h264_cuvid", "h264_qsv", "h264_v4l2m2m" };
+        const char *hevc_cands[] = { "hevc_cuvid", "hevc_qsv", "hevc_v4l2m2m" };
+        const char **hw_cands = d->is_hevc ? hevc_cands : h264_cands;
         for (int i = 0; i < 3 && !d->ctx && fByName; i++) {
-            if (strcmp(hw_cands[i], "h264_cuvid") == 0) {
-                // FFmpeg 4 (Ubuntu 22.04) crashes in avcodec_open2 when h264_cuvid cannot load the NVIDIA driver.
+            if (strstr(hw_cands[i], "_cuvid") != NULL) {
+                // FFmpeg 4 (Ubuntu 22.04) crashes in avcodec_open2 when cuvid cannot load the NVIDIA driver.
                 void *nv = dlopen("libnvcuvid.so.1", RTLD_LAZY);
                 if (!nv) continue;
                 dlclose(nv);
@@ -543,7 +586,8 @@ static int lv_h264_open(LvH264Dec *d, int sw_only) {
         }
     }
     if (!d->ctx) {
-        const void *codec = fById(27); // AV_CODEC_ID_H264 == 27 across all FFmpeg versions
+        int codec_id = d->is_hevc ? 173 : 27; // AV_CODEC_ID_HEVC == 173, AV_CODEC_ID_H264 == 27
+        const void *codec = fById(codec_id);
         if (!codec) return -3;
         d->ctx = fAlloc(codec);
         if (!d->ctx) return -4;
@@ -1098,6 +1142,87 @@ static int lv_ws_accept_ok(const char *resp, const char *ws_key) {
     return 0;
 }
 
+static int lv_tofu_known_hosts_path(char *out, size_t cap) {
+    const char *xdg = getenv("XDG_CONFIG_HOME");
+    const char *home = getenv("HOME");
+    char dir[512];
+    if (xdg && xdg[0] == '/') {
+        int n = snprintf(dir, sizeof(dir), "%s/blooddesk", xdg);
+        if (n <= 0 || (size_t)n >= sizeof(dir)) return -1;
+    } else if (home && home[0]) {
+        int n = snprintf(dir, sizeof(dir), "%s/.config", home);
+        if (n > 0 && (size_t)n < sizeof(dir)) mkdir(dir, 0700);
+        n = snprintf(dir, sizeof(dir), "%s/.config/blooddesk", home);
+        if (n <= 0 || (size_t)n >= sizeof(dir)) return -1;
+    } else {
+        return -1;
+    }
+    mkdir(dir, 0700);
+    int n = snprintf(out, cap, "%s/known_hosts", dir);
+    return (n > 0 && (size_t)n < cap) ? 0 : -1;
+}
+
+static int lv_tofu_check_cert(SSL *ssl, const char *host, uint16_t port) {
+    if (!g_ossl.fSslGetPeerCert || !g_ossl.fI2dX509 || !g_ossl.fX509Free) {
+        fprintf(stderr, "[blooddesk] TLS TOFU check unavailable (OpenSSL symbols missing)\n");
+        return -1;
+    }
+    X509 *cert = g_ossl.fSslGetPeerCert(ssl);
+    if (!cert) {
+        fprintf(stderr, "[blooddesk] TLS error: server presented no certificate\n");
+        return -1;
+    }
+    int dlen = g_ossl.fI2dX509(cert, NULL);
+    if (dlen <= 0 || dlen > 65536) { g_ossl.fX509Free(cert); return -1; }
+    unsigned char *der = (unsigned char *)malloc((size_t)dlen);
+    if (!der) { g_ossl.fX509Free(cert); return -1; }
+    unsigned char *p = der;
+    int dlen2 = g_ossl.fI2dX509(cert, &p);
+    g_ossl.fX509Free(cert);
+    if (dlen2 != dlen) { free(der); return -1; }
+    uint8_t dig[32];
+    lv_sha256(der, (size_t)dlen2, dig);
+    free(der);
+    char fp[65];
+    for (int i = 0; i < 32; i++) snprintf(fp + i * 2, 3, "%02x", dig[i]);
+
+    char key[220];
+    snprintf(key, sizeof(key), "%s:%u", host, (unsigned)port);
+    size_t klen = strlen(key);
+    char path[560];
+    if (lv_tofu_known_hosts_path(path, sizeof(path)) != 0) return -1;
+    FILE *f = fopen(path, "rb");
+    if (f) {
+        char line[512];
+        while (fgets(line, sizeof(line), f)) {
+            if (strncmp(line, key, klen) == 0 && line[klen] == ' ') {
+                const char *saved = line + klen + 1;
+                if (strlen(saved) >= 64) {
+                    int match = (strncasecmp(saved, fp, 64) == 0);
+                    fclose(f);
+                    if (match) return 0;
+                    fprintf(stderr,
+                        "[blooddesk] ERROR: TLS pin mismatch for %s (saved %.16s... != got %.16s...).\n"
+                        "[blooddesk] If you regenerated the host certificate, remove its line from %s.\n",
+                        key, saved, fp, path);
+                    return -1;
+                }
+            }
+        }
+        fclose(f);
+    }
+    int fd = open(path, O_WRONLY | O_CREAT | O_APPEND, 0600);
+    if (fd >= 0) {
+        chmod(path, 0600);
+        char rec[320];
+        int rn = snprintf(rec, sizeof(rec), "%s %s\n", key, fp);
+        if (rn > 0) { ssize_t w = write(fd, rec, (size_t)rn); (void)w; }
+        close(fd);
+    }
+    fprintf(stderr, "[blooddesk] TOFU pinned %s -> sha256:%.16s... (%s)\n", key, fp, path);
+    return 0;
+}
+
 static int lv_ws_connect(LvConn *c, const LvTarget *t) {
     // Preserve initialized c->ssl_mu across reconnects.
     c->fd = -1;
@@ -1166,6 +1291,7 @@ static int lv_ws_connect(LvConn *c, const LvTarget *t) {
             }
         }
         if (g_ossl.fSslConn(c->ssl) != 1) return -6;
+        if (allow_self_signed && lv_tofu_check_cert(c->ssl, t->host, t->port) != 0) return -11;
     }
 
     char host_hdr[224];
@@ -1456,7 +1582,120 @@ typedef struct {
     int dec_fail_count;
     int dec_got_frame;
     int dec_pkts_sent;
+    int audio_fd;
+    pid_t audio_pid;
+    int audio_disabled;
 } LvApp;
+
+static const int LV_IMA_STEP[89] = {
+    7,8,9,10,11,12,13,14,16,17,19,21,23,25,28,31,34,37,41,45,50,55,60,66,73,80,88,97,107,118,
+    130,143,157,173,190,209,230,253,279,307,337,371,408,449,494,544,598,658,724,796,876,963,
+    1060,1166,1282,1411,1552,1707,1878,2066,2272,2499,2749,3024,3327,3660,4026,4428,4871,5358,
+    5894,6484,7132,7845,8630,9493,10442,11487,12635,13899,15289,16818,18500,20350,22385,24623,
+    27086,29794,32767
+};
+static const int LV_IMA_IDX_TBL[16] = { -1,-1,-1,-1,2,4,6,8,-1,-1,-1,-1,2,4,6,8 };
+
+static void lv_audio_close(LvApp *a) {
+    if (a->audio_fd >= 0) { close(a->audio_fd); a->audio_fd = -1; }
+    if (a->audio_pid > 0) {
+        int st = 0;
+        waitpid(a->audio_pid, &st, WNOHANG);
+        a->audio_pid = 0;
+    }
+}
+
+static int lv_spawn_audio_player(char *const argv[], pid_t *out_pid) {
+    int pfd[2], efd[2];
+    if (pipe(pfd) != 0) return -1;
+    if (pipe(efd) != 0) { close(pfd[0]); close(pfd[1]); return -1; }
+    fcntl(efd[1], F_SETFD, FD_CLOEXEC);
+    pid_t pid = fork();
+    if (pid < 0) { close(pfd[0]); close(pfd[1]); close(efd[0]); close(efd[1]); return -1; }
+    if (pid == 0) {
+        close(pfd[1]); close(efd[0]);
+        dup2(pfd[0], STDIN_FILENO);
+        close(pfd[0]);
+        int dn = open("/dev/null", O_WRONLY);
+        if (dn >= 0) { dup2(dn, STDOUT_FILENO); dup2(dn, STDERR_FILENO); close(dn); }
+        execvp(argv[0], argv);
+        int er = errno;
+        ssize_t w = write(efd[1], &er, sizeof(er));
+        (void)w;
+        _exit(127);
+    }
+    close(pfd[0]); close(efd[1]);
+    int er = 0;
+    ssize_t r = read(efd[0], &er, sizeof(er));
+    close(efd[0]);
+    if (r > 0) {
+        int st = 0;
+        waitpid(pid, &st, 0);
+        close(pfd[1]);
+        return -1;
+    }
+    int fl = fcntl(pfd[1], F_GETFL, 0);
+    if (fl >= 0) fcntl(pfd[1], F_SETFL, fl | O_NONBLOCK);
+    *out_pid = pid;
+    return pfd[1];
+}
+
+static int lv_audio_ensure_open(LvApp *a) {
+    if (a->audio_fd >= 0) return 0;
+    if (a->audio_disabled) return -1;
+    char *const pw_argv[] = { "pw-play", "--rate=24000", "--channels=1", "--format=s16", "-", NULL };
+    char *const pa_argv[] = { "pacat", "--rate=24000", "--channels=1", "--format=s16", "--raw", NULL };
+    char *const al_argv[] = { "aplay", "-f", "S16_LE", "-r", "24000", "-c", "1", "-t", "raw", "-q", "-", NULL };
+    pid_t pid = 0;
+    int fd = lv_spawn_audio_player(pw_argv, &pid);
+    if (fd < 0) fd = lv_spawn_audio_player(pa_argv, &pid);
+    if (fd < 0) fd = lv_spawn_audio_player(al_argv, &pid);
+    if (fd < 0) { a->audio_disabled = 1; return -1; }
+    a->audio_fd = fd;
+    a->audio_pid = pid;
+    return 0;
+}
+
+static void lv_audio_handle_frame(LvApp *a, const uint8_t *pl, size_t plen) {
+    if (plen == 0) { lv_audio_close(a); return; }
+    if (plen <= 4 || pl[0] != 24u) return;
+    if (lv_audio_ensure_open(a) != 0) return;
+    int pred = (int)(int16_t)lv_u16le(pl + 1);
+    int idx = (int)pl[3];
+    if (idx < 0) idx = 0;
+    if (idx > 88) idx = 88;
+    size_t nbytes = plen - 4u;
+    if (nbytes > 16384u) return;
+    int16_t pcm[2048];
+    size_t nsamples = nbytes * 2u;
+    int16_t *out = nsamples <= 2048u ? pcm : (int16_t *)malloc(nsamples * sizeof(int16_t));
+    if (!out) return;
+    for (size_t i = 0; i < nbytes; i++) {
+        uint8_t b = pl[4u + i];
+        for (int s = 0; s < 2; s++) {
+            uint8_t code = (s == 0) ? (b & 0x0Fu) : (uint8_t)((b >> 4) & 0x0Fu);
+            int step = LV_IMA_STEP[idx];
+            int diff = step >> 3;
+            if (code & 4u) diff += step;
+            if (code & 2u) diff += step >> 1;
+            if (code & 1u) diff += step >> 2;
+            pred += (code & 8u) ? -diff : diff;
+            if (pred > 32767) pred = 32767;
+            if (pred < -32768) pred = -32768;
+            idx += LV_IMA_IDX_TBL[code & 0x0Fu];
+            if (idx < 0) idx = 0;
+            if (idx > 88) idx = 88;
+            out[i * 2u + (size_t)s] = (int16_t)pred;
+        }
+    }
+    const uint8_t *bp = (const uint8_t *)out;
+    size_t rem = nsamples * sizeof(int16_t);
+    ssize_t wr = write(a->audio_fd, bp, rem);
+    if (wr < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+        lv_audio_close(a);
+    }
+    if (out != pcm) free(out);
+}
 
 static const char *const LV_JPEG_MSG = "This host sends JPEG instead of H.264 (install ffmpeg on Linux or use the web viewer)";
 
@@ -1577,31 +1816,103 @@ static int lv_send_bdk(LvApp *a, uint8_t kind, uint8_t flags, const uint8_t *pl,
     return rc;
 }
 
-static void lv_compute_proof(const uint8_t nonce[32], const uint8_t *sec, size_t slen, uint8_t out[32]) {
-    uint8_t buf[256]; if (slen > 180) slen = 180;
-    memcpy(buf, "BDK-AUTH-V2:", 12); memcpy(buf + 12, nonce, 32); buf[44] = ':';
-    memcpy(buf + 45, sec, slen);
-    lv_sha256(buf, 45 + slen, out);
+static void lv_set_local_clipboard_png(const uint8_t *src, size_t len) {
+    if (!src || len < 8 || len > 16u * 1024u * 1024u) return;
+    const char *wl = getenv("WAYLAND_DISPLAY");
+    char *const wl_argv[] = { "wl-copy", "--type", "image/png", NULL };
+    char *const xc_argv[] = { "xclip", "-i", "-selection", "clipboard", "-t", "image/png", NULL };
+    if (wl && wl[0]) {
+        if (lv_spawn_clip_tool(wl_argv, src, len) == -1) lv_spawn_clip_tool(xc_argv, src, len);
+    } else {
+        if (lv_spawn_clip_tool(xc_argv, src, len) == -1) lv_spawn_clip_tool(wl_argv, src, len);
+    }
 }
 
-static void lv_derive_keys(const uint8_t sh[32], const uint8_t nonce[32], const uint8_t prf[32], uint8_t c2h[32], uint8_t h2c[32]) {
-    uint8_t salt[64], prk[32];
-    memcpy(salt, nonce, 32); memcpy(salt + 32, prf, 32);
-    lv_hmac_sha256(salt, 64, sh, 32, prk);
-    lv_hkdf_expand32(prk, "bdk2-c2h", c2h);
-    lv_hkdf_expand32(prk, "bdk2-h2c", h2c);
+static void lv_pbkdf2_hmac_sha256(const uint8_t *pw, size_t pw_len, const char *salt_hex, uint32_t iter, uint8_t out[32]) {
+    size_t sh_len = strlen(salt_hex);
+    uint8_t sbuf[256];
+    size_t s_prefix = 12;
+    if (s_prefix + sh_len + 4 > sizeof(sbuf)) sh_len = sizeof(sbuf) - s_prefix - 4;
+    memcpy(sbuf, "BDK-PASS-V2:", s_prefix);
+    memcpy(sbuf + s_prefix, salt_hex, sh_len);
+    sbuf[s_prefix + sh_len + 0] = 0;
+    sbuf[s_prefix + sh_len + 1] = 0;
+    sbuf[s_prefix + sh_len + 2] = 0;
+    sbuf[s_prefix + sh_len + 3] = 1;
+    const uint8_t zero = 0;
+    const uint8_t *kp = (pw_len > 0) ? pw : &zero;
+    size_t kl = (pw_len > 0) ? pw_len : 1;
+    uint8_t u[32], t[32];
+    lv_hmac_sha256(kp, kl, sbuf, s_prefix + sh_len + 4, u);
+    memcpy(t, u, 32);
+    for (uint32_t i = 2; i <= iter; i++) {
+        uint8_t next[32];
+        lv_hmac_sha256(kp, kl, u, 32, next);
+        memcpy(u, next, 32);
+        for (int j = 0; j < 32; j++) t[j] ^= u[j];
+    }
+    memcpy(out, t, 32);
+}
+
+static int lv_parse_pbkdf2_salt(const char *salt, char salt_hex[128], uint32_t *out_iter) {
+    const char *d = strchr(salt, '$');
+    if (!d || d == salt) return 0;
+    size_t sh_len = (size_t)(d - salt);
+    if (sh_len == 0 || sh_len >= 128) return 0;
+    const char *it = d + 1;
+    if (!it[0]) return 0;
+    uint64_t val = 0;
+    for (const char *p = it; *p; p++) {
+        if (*p < '0' || *p > '9') return 0;
+        val = val * 10ULL + (uint64_t)(*p - '0');
+        if (val > 1000000ULL) return 0;
+    }
+    if (val < 10000ULL || val > 1000000ULL) return 0;
+    memcpy(salt_hex, salt, sh_len);
+    salt_hex[sh_len] = '\0';
+    *out_iter = (uint32_t)val;
+    return 1;
+}
+
+static void lv_compute_proof(const uint8_t nonce[32], const uint8_t host_pk[32], const uint8_t cli_pk[32],
+                             const uint8_t *sec, size_t slen, uint8_t out[32]) {
+    uint8_t buf[512];
+    if (slen > 384) slen = 384;
+    memcpy(buf, "BDK-AUTH-V4:", 12);
+    buf[12] = 0x02;
+    memcpy(buf + 13, nonce, 32);
+    memcpy(buf + 45, host_pk, 32);
+    memcpy(buf + 77, cli_pk, 32);
+    if (slen > 0) memcpy(buf + 109, sec, slen);
+    lv_sha256(buf, 109 + slen, out);
+}
+
+static void lv_derive_keys(const uint8_t sh[32], const uint8_t nonce[32], const uint8_t prf[32],
+                           const uint8_t host_pk[32], const uint8_t cli_pk[32],
+                           uint8_t c2h[32], uint8_t h2c[32]) {
+    uint8_t salt[128], prk[32];
+    memcpy(salt, nonce, 32);
+    memcpy(salt + 32, prf, 32);
+    memcpy(salt + 64, host_pk, 32);
+    memcpy(salt + 96, cli_pk, 32);
+    lv_hmac_sha256(salt, 128, sh, 32, prk);
+    lv_hkdf_expand32(prk, "bdk4-c2h", c2h);
+    lv_hkdf_expand32(prk, "bdk4-h2c", h2c);
 }
 
 static void lv_h264_fallback_sw(LvApp *a) {
+    int keep_hevc = a->dec.is_hevc;
     lv_h264_close(&a->dec);
     a->dec_fail_count = 0;
     a->dec_got_frame = 0;
     a->dec_pkts_sent = 0;
-    if (lv_h264_open(&a->dec, 1) == 0) {
-        fprintf(stderr, "[blooddesk-view] HW decoder failed; falling back to software H.264 decoder\n");
+    if (lv_h264_open(&a->dec, 1, keep_hevc) == 0) {
+        fprintf(stderr, "[blooddesk-view] HW decoder failed; falling back to software %s decoder\n",
+                keep_hevc ? "HEVC" : "H.264");
         lv_send_bdk(a, LV_KIND_KEY_REQ, 0, NULL, 0);
     } else {
-        fprintf(stderr, "[blooddesk-view] HW decoder failed and software H.264 decoder could not open\n");
+        fprintf(stderr, "[blooddesk-view] HW decoder failed and software %s decoder could not open\n",
+                keep_hevc ? "HEVC" : "H.264");
     }
 }
 
@@ -1713,26 +2024,43 @@ static void *lv_rx_thread(void *arg) {
                 break;
             }
             challenged = 1;
+            const uint8_t *host_pk = pl + 32;
             uint8_t csk[32], cpk[32], sh[32], base[32] = {9};
             lv_rand_bytes(csk, 32);
             lv_x25519(cpk, csk, base);
-            lv_x25519(sh, csk, pl + 32);
+            lv_x25519(sh, csk, host_pk);
             uint8_t p1[32], p2[32] = {0};
-            lv_compute_proof(pl, (const uint8_t *)a->tgt.pin, strlen(a->tgt.pin), p1);
+            lv_compute_proof(pl, host_pk, cpk, (const uint8_t *)a->tgt.pin, strlen(a->tgt.pin), p1);
             uint8_t slen = pl[64];
             pthread_mutex_lock(&a->tx_mu);
-            if (slen > 0 && 65u + slen <= plen && slen < 96) {
-                char salt[96] = {0}; memcpy(salt, pl + 65, slen);
-                char pm[256]; int pn = snprintf(pm, sizeof(pm), "BDK-PASS-V1:%s:%s", salt, a->tgt.pin);
-                uint8_t pd[32]; lv_sha256((const uint8_t *)pm, (size_t)pn, pd);
-                char phex[65]; for (int i = 0; i < 32; i++) snprintf(phex + i * 2, 3, "%02x", pd[i]);
-                lv_compute_proof(pl, (const uint8_t *)phex, 64, p2);
-                memset(&a->pend_pass, 0, sizeof(a->pend_pass));
-                lv_derive_keys(sh, pl, p2, a->pend_pass.c2h, a->pend_pass.h2c);
-                a->pend_pass.tx_seq = 1; a->pend_pass.active = 1; a->has_pass = 1;
+            if (slen > 0 && 65u + slen <= plen && slen < 128) {
+                char salt[128] = {0}; memcpy(salt, pl + 65, slen);
+                uint8_t pd[32];
+                int pw_ok = 0;
+                if (strchr(salt, '$') != NULL) {
+                    char salt_hex[128];
+                    uint32_t iter = 0;
+                    if (lv_parse_pbkdf2_salt(salt, salt_hex, &iter)) {
+                        lv_pbkdf2_hmac_sha256((const uint8_t *)a->tgt.pin, strlen(a->tgt.pin), salt_hex, iter, pd);
+                        pw_ok = 1;
+                    }
+                } else {
+                    char pm[256]; int pn = snprintf(pm, sizeof(pm), "BDK-PASS-V1:%s:%s", salt, a->tgt.pin);
+                    if (pn < 0) pn = 0;
+                    if ((size_t)pn >= sizeof(pm)) pn = (int)sizeof(pm) - 1;
+                    lv_sha256((const uint8_t *)pm, (size_t)pn, pd);
+                    pw_ok = 1;
+                }
+                if (pw_ok) {
+                    char phex[65]; for (int i = 0; i < 32; i++) snprintf(phex + i * 2, 3, "%02x", pd[i]);
+                    lv_compute_proof(pl, host_pk, cpk, (const uint8_t *)phex, 64, p2);
+                    memset(&a->pend_pass, 0, sizeof(a->pend_pass));
+                    lv_derive_keys(sh, pl, p2, host_pk, cpk, a->pend_pass.c2h, a->pend_pass.h2c);
+                    a->pend_pass.tx_seq = 1; a->pend_pass.active = 1; a->has_pass = 1;
+                }
             }
             memset(&a->pend_pin, 0, sizeof(a->pend_pin));
-            lv_derive_keys(sh, pl, p1, a->pend_pin.c2h, a->pend_pin.h2c);
+            lv_derive_keys(sh, pl, p1, host_pk, cpk, a->pend_pin.c2h, a->pend_pin.h2c);
             a->pend_pin.tx_seq = 1; a->pend_pin.active = 1; a->has_pin = 1;
             pthread_mutex_unlock(&a->tx_mu);
             uint8_t outp[96]; memcpy(outp, cpk, 32); memcpy(outp + 32, p1, 32); memcpy(outp + 64, p2, 32);
@@ -1762,8 +2090,12 @@ static void *lv_rx_thread(void *arg) {
             uint64_t d = lv_now_us() - s;
             a->rtt_ms = (int)((d + 500ULL) / 1000ULL);
             if (a->rtt_ms < 1) a->rtt_ms = 1;
+        } else if (kind == LV_KIND_AUDIO_FRAME) {
+            lv_audio_handle_frame(a, pl, (size_t)plen);
         } else if (kind == LV_KIND_CLIPBOARD && plen > 0) {
             lv_set_local_clipboard(pl, (size_t)plen);
+        } else if (kind == LV_KIND_CLIPBOARD_IMAGE && plen > 0) {
+            lv_set_local_clipboard_png(pl, (size_t)plen);
         } else if (kind == LV_KIND_JPEG_FRAME) {
             if (__atomic_exchange_n(&a->jpeg_warned, 1, __ATOMIC_RELAXED) == 0) {
                 fprintf(stderr, "[blooddesk] %s\n", LV_JPEG_MSG);
@@ -1771,6 +2103,17 @@ static void *lv_rx_thread(void *arg) {
         } else if (kind == LV_KIND_H264_FRAME && plen >= 10) {
             uint8_t ab[4]; lv_put32(ab, seq); lv_send_bdk(a, LV_KIND_FRAME_ACK, 0, ab, 4);
             uint32_t nl = lv_u32le(pl + 6);
+            if (nl > 0 && nl <= 2u * 1024u * 1024u && 10u + (size_t)nl <= (size_t)plen) {
+                int det_hevc = lv_detect_hevc_annexb(pl + 10, (size_t)nl);
+                if (det_hevc >= 0 && det_hevc != a->dec.is_hevc) {
+                    lv_h264_close(&a->dec);
+                    a->dec_fail_count = 0; a->dec_got_frame = 0; a->dec_pkts_sent = 0;
+                    if (lv_h264_open(&a->dec, 0, det_hevc) != 0) {
+                        lv_h264_open(&a->dec, 1, det_hevc);
+                    }
+                    fprintf(stderr, "[blooddesk-view] Switched decoder to %s\n", det_hevc ? "HEVC/H.265" : "H.264");
+                }
+            }
             if (nl > 0 && nl <= 2u * 1024u * 1024u && 10u + (size_t)nl <= (size_t)plen && a->dec.ctx) {
                 if (a->dec.fNewPkt(a->dec.pkt, (int)nl) == 0) {
                     LvAvPktHead *pk = (LvAvPktHead *)a->dec.pkt;
@@ -1835,6 +2178,7 @@ int32_t bd_viewer_run(const uint8_t *target, size_t target_len, const uint8_t *p
     LvApp app;
     memset(&app, 0, sizeof(app));
     app.conn.fd = -1;
+    app.audio_fd = -1;
     if (lv_parse_target(tbuf, pbuf, &app.tgt) != 0) return -1;
     if (lv_load_openssl() != 0) { fprintf(stderr, "[blooddesk] libcrypto.so not found for E2EE viewer\n"); return -2; }
 
@@ -1872,7 +2216,7 @@ int32_t bd_viewer_run(const uint8_t *target, size_t target_len, const uint8_t *p
     LvDisplay *dpy = fOpen(NULL);
     if (!dpy) return -5;
 
-    lv_h264_open(&app.dec, 0);
+    lv_h264_open(&app.dec, 0, 0);
     app.dec_fail_count = 0;
     app.dec_got_frame = 0;
     app.dec_pkts_sent = 0;
@@ -1882,12 +2226,14 @@ int32_t bd_viewer_run(const uint8_t *target, size_t target_len, const uint8_t *p
         const char *why = (conn_rc == -1) ? "DNS lookup failed"
             : (conn_rc == -2) ? "TCP connect failed"
             : (conn_rc == -6) ? "TLS handshake failed"
+            : (conn_rc == -11) ? "TLS certificate pin mismatch"
             : (conn_rc == -9) ? "HTTP upgrade rejected"
             : "handshake failed";
         fprintf(stderr, "[blooddesk] Could not connect to %s:%u (%s)\n", app.tgt.host, (unsigned)app.tgt.port, why);
         lv_conn_close(&app.conn);
         pthread_mutex_destroy(&app.conn.ssl_mu);
-        lv_h264_close(&app.dec);
+        lv_audio_close(&app);
+    lv_h264_close(&app.dec);
         fClose(dpy);
         return -6;
     }
@@ -2289,6 +2635,7 @@ int32_t bd_viewer_run(const uint8_t *target, size_t target_len, const uint8_t *p
 
     if (scaled_img) { scaled_img->data = NULL; free(scaled_img); }
     free(scaled_buf);
+    lv_audio_close(&app);
     lv_h264_close(&app.dec);
     free(disp_buf);
     free(app.bgra);

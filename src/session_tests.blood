@@ -180,7 +180,7 @@ test "rendezvous directory registration lookup relay and ttl eviction" {
     let long_s = std.bytes.Bytes.with_capacity(257)
     for _ in 0..257 { long_s.push_byte('a') }
     let too_long = long_s.to_str()?
-    assert !dir.register(100_000_001, too_long.clone(), 21118, "ab", 1_000)
+    assert !dir.register(100_000_001, too_long, 21118, "ab", 1_000)
     assert !dir.register(100_000_001, "10.0.0.1", 21118, too_long, 1_000)
 
     let found = dir.lookup(482_917_304, 10_000)

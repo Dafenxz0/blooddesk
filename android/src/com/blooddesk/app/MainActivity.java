@@ -242,6 +242,11 @@ public final class MainActivity extends Activity implements BdkClient.Listener,
 
         prefs = new UiPrefs(this);
         deviceStore = new DeviceStore(this);
+        final android.content.SharedPreferences tofuPrefs = getSharedPreferences("bdk_tofu", MODE_PRIVATE);
+        BdkClient.setPinStore(new BdkClient.PinStore() {
+            @Override public String get(String key) { return tofuPrefs.getString(key, null); }
+            @Override public void put(String key, String fp) { tofuPrefs.edit().putString(key, fp).apply(); }
+        });
         client = createClient();
         rootContainer = buildRoot();
         setContentView(rootContainer);
@@ -310,7 +315,7 @@ public final class MainActivity extends Activity implements BdkClient.Listener,
             String vn = getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
             if (vn != null && !vn.isEmpty()) curVer = vn;
         } catch (Exception ignored) {}
-        AppUpdater.checkLatestAsync(curVer, (latestTag, releaseUrl, apkUrl) -> uiHandler.post(() -> {
+        AppUpdater.checkLatestAsync(curVer, prefs.updateChannel, (latestTag, releaseUrl, apkUrl) -> uiHandler.post(() -> {
             availUpdateTag = latestTag;
             availReleaseUrl = releaseUrl;
             availApkUrl = apkUrl;
@@ -1605,6 +1610,15 @@ public final class MainActivity extends Activity implements BdkClient.Listener,
                 () -> {
                     prefs.localCursor = !prefs.localCursor; prefs.save();
                     surfaceView.applyPrefs(prefs);
+                }));
+
+        body.addView(buildLiveCycleRow(
+                I18n.t("Canal", "Update channel"), null,
+                () -> "nightly".equalsIgnoreCase(prefs.updateChannel) ? "Nightly" : "Stable",
+                () -> {
+                    prefs.updateChannel = "nightly".equalsIgnoreCase(prefs.updateChannel) ? "stable" : "nightly";
+                    prefs.save();
+                    startUpdateCheck();
                 }));
 
         presentBottomSheet(I18n.t("Control", "Control"), body);

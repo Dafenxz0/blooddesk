@@ -19,6 +19,7 @@ public final class UiPrefs {
     public boolean showTelemetry = true;
     public boolean gamePadEnabled = false;     // Holdable WASD + Space + L/R + 1-4 gaming overlay
     public String langCode = "";               // "" = auto OS locale, or es/en/fr/de/pt/it/ja/zh
+    public String updateChannel = "stable";    // "stable" or "nightly"
 
     private final SharedPreferences sp;
 
@@ -34,6 +35,7 @@ public final class UiPrefs {
         showTelemetry = sp.getBoolean("show_telemetry", true);
         gamePadEnabled = sp.getBoolean("gamepad", false);
         langCode = sp.getString("lang_code", "");
+        updateChannel = sp.getString("update_channel", "stable");
         I18n.applySavedLang(langCode);
     }
 
@@ -49,6 +51,7 @@ public final class UiPrefs {
                 .putBoolean("show_telemetry", showTelemetry)
                 .putBoolean("gamepad", gamePadEnabled)
                 .putString("lang_code", langCode)
+                .putString("update_channel", updateChannel)
                 .apply();
     }
 
