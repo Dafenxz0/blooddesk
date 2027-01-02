@@ -85,6 +85,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Install Blood 0.0.28
+        shell: bash
         run: |
           set -euo pipefail
           curl -fsSL --retry 5 --retry-delay 3 --retry-all-errors https://raw.githubusercontent.com/anomalyco/blood/01aed1fa1dc78b93e0306b26ffaeac9e769b9b73/tools/install/install.sh -o install.sh
@@ -365,6 +366,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Install Blood 0.0.28
+        shell: bash
         run: |
           set -euo pipefail
           curl -fsSL --retry 5 --retry-delay 3 --retry-all-errors https://raw.githubusercontent.com/anomalyco/blood/01aed1fa1dc78b93e0306b26ffaeac9e769b9b73/tools/install/install.sh -o install.sh
