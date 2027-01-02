@@ -1020,6 +1020,15 @@ public final class BdkSelfTest {
 
         // 5. WebSocket runLoop regression: malformed plen (0x7FFFFFF0, -1) must be skipped without killing session
         testWsMalformedPlenSkipped();
+
+        // 6. Actionable AuthReject & stage-aware EOFException formatting (#178)
+        assertTrue(BdkClient.formatAuthRejectReason("upgrade_required").contains("version mismatch"),
+                "upgrade_required message");
+        assertEq("Connection denied on host", BdkClient.formatAuthRejectReason("denied"), "denied message");
+        assertEq("Invalid session PIN", BdkClient.formatAuthRejectReason("invalid"), "invalid PIN default");
+        String eofMsg = BdkClient.formatDisconnectError(new java.io.EOFException(), "awaiting auth response");
+        assertTrue(eofMsg.contains("awaiting auth response") && eofMsg.contains("EOF"), "stage-aware EOF message");
+        assertEq("boom", BdkClient.formatDisconnectError(new java.io.IOException("boom"), "live"), "non-EOF message");
     }
 
     private static void writeUnmaskedWsBinary(OutputStream os, byte[] payload) throws Exception {

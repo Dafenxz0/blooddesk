@@ -420,7 +420,7 @@ public final class BdkClient {
     public void submitPin(final String pin) {
         if (lastChallengeNonce == null || lastHostX25519Pk == null) return;
         try {
-            String clean = pin.trim();
+            String clean = (pin != null ? pin : "").trim();
             byte[] cliSk = BdkCrypto.generateX25519Private(rng);
             byte[] cliPk = BdkCrypto.x25519Public(cliSk);
             byte[] shared = BdkCrypto.x25519(cliSk, lastHostX25519Pk);
@@ -445,7 +445,13 @@ public final class BdkClient {
             System.arraycopy(pinProof, 0, pl, 32, 32);
             System.arraycopy(passProof, 0, pl, 64, 32);
             enqueueCtrl(new TxItem(0x02, KIND_AUTH_PROOF, 2, pl));
-        } catch (Exception ignored) {}
+        } catch (Throwable t) {
+            if (running && !userDisconnected) {
+                String err = t.getMessage() != null ? t.getMessage() : t.getClass().getSimpleName();
+                closeTransport();
+                if (listener != null) listener.onDisconnected("Auth setup failed: " + err);
+            }
+        }
     }
 
     public void switchMonitor(int idx) {
@@ -699,7 +705,14 @@ public final class BdkClient {
                 long[] s = new long[1];
                 byte[] sealed = ch.seal(inner, s);
                 return encodeBdkPacket(KIND_ENCRYPTED_FRAME, 1, (int) s[0], sealed);
-            } catch (Exception ignored) {}
+            } catch (Throwable t) {
+                if (running && !userDisconnected) {
+                    String err = t.getMessage() != null ? t.getMessage() : t.getClass().getSimpleName();
+                    closeTransport();
+                    if (listener != null) listener.onDisconnected("Encryption failed: " + err);
+                }
+                return null;
+            }
         }
         return inner;
     }
@@ -784,10 +797,11 @@ public final class BdkClient {
                     if (idle) os.flush();
                 }
             } catch (InterruptedException ignored) {
-            } catch (IOException e) {
+            } catch (Throwable t) {
                 if (running && !userDisconnected) {
+                    String err = t.getMessage() != null ? t.getMessage() : t.getClass().getSimpleName();
                     closeTransport();
-                    if (listener != null) listener.onDisconnected("Send failed: " + e.getMessage());
+                    if (listener != null) listener.onDisconnected("Send failed: " + err);
                 }
             }
         }, "blooddesk-tx");
@@ -949,6 +963,7 @@ public final class BdkClient {
 
     private void runLoop(String host, int port, String pin, boolean tls) {
         String reason = "Disconnected";
+        String stage = "connecting";
         connHost = host;
         connPort = port;
         connTls = tls;
@@ -987,6 +1002,7 @@ public final class BdkClient {
             // 1 s read timeout keeps Ping RTT & FPS stats live even when the remote desktop is completely idle!
             s.setSoTimeout(1000);
             startTxThread(os);
+            stage = "waiting for auth challenge";
             // Host immediately sends KIND_AUTH_CHALLENGE (3); client responds with X25519 + SHA-256 AuthProof (no plaintext PIN!).
 
             int frames = 0;
@@ -1112,6 +1128,7 @@ public final class BdkClient {
                         }
                         pendingE2eePin = null;
                         pendingE2eePass = null;
+                        stage = "live";
                         if (listener != null) listener.onAuthOk();
                         lastPing = System.nanoTime();
                         sendPing();
@@ -1148,12 +1165,14 @@ public final class BdkClient {
                             ? new String(data, 16 + 65, slen, StandardCharsets.US_ASCII)
                             : "";
                     submitPin(pin);
+                    stage = "awaiting auth response";
                 } else if (kind == KIND_AUTH_OK) {
                     if ((flags & 1) == 0 || pendingE2eePin == null) {
                         reason = "Host refused E2EE encryption";
                         break;
                     }
                     authOkSeen = true;
+                    stage = "awaiting encrypted stream";
                     if (plen > 0) {
                         httpToken = new String(data, 16, plen, StandardCharsets.UTF_8).trim();
                     }
@@ -1163,12 +1182,7 @@ public final class BdkClient {
                     userDisconnected = true;
                     String msg = plen > 0 ? new String(data, 16, plen, StandardCharsets.UTF_8) : "";
                     if (listener != null) {
-                        String reasonMsg;
-                        if ("locked".equals(msg)) reasonMsg = "Session locked after 3 invalid attempts";
-                        else if ("busy".equals(msg)) reasonMsg = "Another viewer is connected";
-                        else if ("taken_over".equals(msg)) reasonMsg = "Session taken over by another viewer";
-                        else reasonMsg = "Invalid session PIN";
-                        listener.onAuthReject(reasonMsg);
+                        listener.onAuthReject(formatAuthRejectReason(msg));
                     }
                     break;
                 } else if (kind == KIND_MONITOR_INFO && plen >= 2) {
@@ -1270,7 +1284,7 @@ public final class BdkClient {
             if (running && !userDisconnected) reason = "Timeout: " + host + ":" + port;
         } catch (Exception e) {
             if (running && !userDisconnected) {
-                reason = e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName();
+                reason = formatDisconnectError(e, stage);
             }
         } finally {
             boolean notify = running && !userDisconnected;
@@ -1758,7 +1772,26 @@ public final class BdkClient {
         }
     }
 
+    static String formatAuthRejectReason(String msg) {
+        if ("locked".equals(msg)) return "Session locked after 3 invalid attempts";
+        if ("busy".equals(msg)) return "Another viewer is connected";
+        if ("taken_over".equals(msg)) return "Session taken over by another viewer";
+        if ("upgrade_required".equals(msg)) return "Protocol version mismatch — update host and Android app to matching v4.x versions";
+        if ("denied".equals(msg)) return "Connection denied on host";
+        if ("invalid_state".equals(msg)) return "Invalid session state";
+        if ("rng_error".equals(msg)) return "Host RNG error";
+        return "Invalid session PIN";
+    }
+
+    static String formatDisconnectError(Exception e, String stage) {
+        if (e instanceof java.io.EOFException) {
+            return "Connection closed by host during " + stage + " (EOF — verify host and Android versions match)";
+        }
+        return e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName();
+    }
+
     private void writeMaskedWsFramePooled(OutputStream out, int opcode, byte[] payload) throws IOException {
+        if (payload == null) return;
         if (txMaskPos + 4 > txMaskPool.length) {
             rng.nextBytes(txMaskPool);
             txMaskPos = 0;
